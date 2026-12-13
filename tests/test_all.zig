@@ -9,6 +9,7 @@
 //!
 //! | Test module | Main responsibility |
 //! | --- | --- |
+//! | `test_helpers.zig` | Parser differential oracle and normalized AST comparison |
 //! | `test_ast_context.zig` | Finalization, transferred buffers, and cleanup |
 //! | `test_container.zig` | Shared enum/union member storage |
 //! | `test_declaration.zig` | Type aliases, `const`/`var`, and pointer bindings |
@@ -24,7 +25,8 @@
 //!
 //! ## Reading the assertions
 //!
-//! `helpers.zig` centralizes rendering and independently parsed expectations.
+//! `helpers.zig` centralizes rendering, actual-source parsing, normalized AST
+//! comparison, and independently parsed expectations.
 //! Individual tests also inspect AST links, validation errors, borrowed storage,
 //! or allocation failures where relevant. Parsing and formatting do not establish
 //! semantic validity; generated code must be compiled separately for that check.
@@ -34,6 +36,7 @@
 //! documents `src/root.zig`; it does not publish this directory as API pages.
 
 test {
+    _ = @import("test_helpers.zig");
     _ = @import("test_ast_context.zig");
     _ = @import("test_container.zig");
     _ = @import("test_declaration.zig");

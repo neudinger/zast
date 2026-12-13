@@ -1,24 +1,24 @@
-//! Shared rendering helpers for the component test modules (`test_*.zig`).
+//! Shared rendering and parser-differential oracle helpers for component tests (`test_*.zig`).
 //!
 //! ## Emission contract
 //!
 //! Descriptions provide `emit(allocator, context, name, visibility)`, which
 //! appends a complete named declaration and registers its node in the context.
-//!
-//! Rendering builds the AST directly. `expectFormattedSource` parses expected
-//! Zig source for comparison; neither operation type-checks generated source.
+//! Verification helpers independently parse expected and actual Zig source,
+//! reject syntax errors, and compare normalized ASTs alongside formatted text.
+//! Parsing checks **syntax only**, not semantics or types; compile generated
+//! modules separately to verify runtime behavior.
 //!
 //! ## Ownership and errors
 //!
-//! Descriptions and their borrowed data must remain valid until rendering ends.
-//! The supplied allocator owns the temporary AST buffers and the returned text.
-//! Temporary storage is released on success or failure; the caller frees the
-//! returned slice with that allocator. Descriptor storage remains caller-owned.
+//! Borrowed inputs remain valid until rendering returns. The allocator owns
+//! temporary AST buffers, returned source text, and `ParsedAst` storage, and
+//! temporary buffers are freed on both success and failure. Callers free
+//! returned buffers and `ParsedAst` values with the same allocator.
 //!
 //! ## Example
 //!
-//! Place these statements inside a test block in a component test beside this
-//! file. Run the suite with `zig build test` from the `zast` directory.
+//! Place these statements inside a test block beside this file (`zig build test`):
 //!
 //! ```zig
 //! const std = @import("std");
@@ -39,6 +39,38 @@
 
 const std = @import("std");
 const zast = @import("zast");
+const ast_compare = @import("ast_compare.zig");
+const Ast = std.zig.Ast;
+const Token = std.zig.Token;
+
+/// Independently parsed `std.zig.Ast` paired with its owned sentinel-terminated source buffer.
+///
+/// Call `deinit(allocator)` with the creating allocator. Checks syntax only.
+pub const ParsedAst = struct {
+    /// Parsed `std.zig.Ast` borrowing `source`.
+    tree: Ast,
+    /// Owned sentinel-terminated Zig source parsed into `tree`.
+    source: [:0]const u8,
+
+    /// Free `tree` and `source` with the allocator that created them.
+    pub fn deinit(self: *ParsedAst, allocator: std.mem.Allocator) void {
+        self.tree.deinit(allocator);
+        allocator.free(self.source);
+        self.* = undefined;
+    }
+};
+
+/// Serialize a valid `.zig`-mode `std.zig.Ast` into a canonical structural S-expression.
+///
+/// Returns `error.UnsupportedNodeTag` for `.zon` or out-of-scope tags,
+/// `error.DepthLimitExceeded` for cycles/deep nesting, or `error.InvalidNodeIndex`.
+pub const writeCanonicalAst = ast_compare.writeCanonicalAst;
+
+/// Compare two valid `.zig`-mode `std.zig.Ast` trees structurally using canonical forms.
+///
+/// Ignores offsets, comments, commas, qualifier order, and inline vs. out-of-line layouts;
+/// returns `error.AstMismatch`, `error.UnsupportedNodeTag`, `error.DepthLimitExceeded`, or OOM.
+pub const compareNormalizedAst = ast_compare.compareNormalizedAst;
 
 /// Render a description as a public declaration named `Generated`.
 ///
@@ -49,15 +81,8 @@ pub fn renderDescription(allocator: std.mem.Allocator, description: anytype) ![]
 
 /// Emit named declarations into a fresh context, finalize its root, and render.
 ///
-/// Accepts a value or pointer with `emit(allocator, *zast.AstContext, name, visibility)`.
-/// The name must already be valid Zig identifier spelling. Descriptions may
-/// register multiple root declarations.
-///
-/// ### Ownership and errors
-///
-/// The returned source belongs to the caller and must be freed with `allocator`.
-/// Allocation and emission errors propagate; temporary AST buffers are cleaned up
-/// on both success and failure.
+/// Caller owns the returned source slice and must free it with `allocator`.
+/// Temporary AST buffers are cleaned up on both success and failure.
 pub fn renderNamedDescription(
     allocator: std.mem.Allocator,
     description: anytype,
@@ -76,41 +101,113 @@ pub fn renderNamedDescription(
     return tree.renderAlloc(allocator);
 }
 
-/// Parse and format expected Zig, then compare it with already rendered source.
+/// Copy `rendered` into a zero-terminated slice, parse as Zig, and reject syntax errors.
 ///
-/// Both inputs are borrowed; `expected_source` must have a zero sentinel for
-/// `std.zig.Ast`.
-/// Requires no parse errors and releases all temporary storage on either path.
+/// Returns `error.ParseFailed` on parser errors or OOM. Caller frees the returned `ParsedAst`.
+pub fn parseActual(allocator: std.mem.Allocator, rendered: []const u8) !ParsedAst {
+    const sentinel_source = try allocator.dupeSentinel(u8, rendered, 0);
+    errdefer allocator.free(sentinel_source);
+    var parsed_tree = try Ast.parse(allocator, sentinel_source, .{ .mode = .zig });
+    errdefer parsed_tree.deinit(allocator);
+    if (parsed_tree.errors.len != 0) return error.ParseFailed;
+    return .{ .tree = parsed_tree, .source = sentinel_source };
+}
+
+/// Parse expected and actual Zig, compare normalized ASTs, and assert formatted equality.
 ///
-/// This checks syntax and formatting, not semantic validity or generated nodes.
+/// Canonicalizes `expected_source` (parse + render + re-parse) before comparison; returns
+/// `error.ExpectedParseFailed`, `error.ParseFailed`, `compareNormalizedAst` errors, or test diff.
 pub fn expectFormattedSource(
     allocator: std.mem.Allocator,
     expected_source: [:0]const u8,
     rendered: []const u8,
 ) !void {
-    var expected_tree = try std.zig.Ast.parse(allocator, expected_source, .{ .mode = .zig });
-    defer expected_tree.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 0), expected_tree.errors.len);
-    const expected_rendered = try expected_tree.renderAlloc(allocator);
+    const expected_rendered = expected_blk: {
+        var expected_tree = try Ast.parse(allocator, expected_source, .{ .mode = .zig });
+        defer expected_tree.deinit(allocator);
+        if (expected_tree.errors.len != 0) return error.ExpectedParseFailed;
+        break :expected_blk try expected_tree.renderAlloc(allocator);
+    };
     defer allocator.free(expected_rendered);
+
+    var canonical_expected = parseActual(allocator, expected_rendered) catch |failure| {
+        return if (failure == error.ParseFailed) error.ExpectedParseFailed else failure;
+    };
+    defer canonical_expected.deinit(allocator);
+
+    var actual_parsed = try parseActual(allocator, rendered);
+    defer actual_parsed.deinit(allocator);
+
+    try compareNormalizedAst(allocator, &canonical_expected.tree, &actual_parsed.tree);
     try std.testing.expectEqualStrings(expected_rendered, rendered);
 }
 
-/// One independently parsed expected declaration for a generated expression.
+/// Re-parse a constructed AST's raw source and check token tags, token starts, and structure.
 ///
-/// Keeps the expression and its complete expected source beside each other.
+/// Returns `error.ParseFailed`, `error.TokenTagMismatch`, `error.TokenStartMismatch`, or compare
+/// errors.
+pub fn verifyConstructedAst(allocator: std.mem.Allocator, constructed_tree: *const Ast) !void {
+    var parsed_raw = try Ast.parse(allocator, constructed_tree.source, .{ .mode = .zig });
+    defer parsed_raw.deinit(allocator);
+    if (parsed_raw.errors.len != 0) return error.ParseFailed;
+
+    const raw_tags = parsed_raw.tokens.items(.tag);
+    if (!std.mem.eql(Token.Tag, raw_tags, constructed_tree.tokens.items(.tag))) {
+        return error.TokenTagMismatch;
+    }
+    const raw_starts = parsed_raw.tokens.items(.start);
+    if (!std.mem.eql(Ast.ByteOffset, raw_starts, constructed_tree.tokens.items(.start))) {
+        return error.TokenStartMismatch;
+    }
+    try compareNormalizedAst(allocator, &parsed_raw, constructed_tree);
+}
+
+/// Verify raw token/AST parity with `verifyConstructedAst` and format against `expected_source`.
+pub fn expectConstructedAst(
+    allocator: std.mem.Allocator,
+    constructed_tree: *const Ast,
+    expected_source: [:0]const u8,
+) !void {
+    try verifyConstructedAst(allocator, constructed_tree);
+    const rendered = try constructed_tree.renderAlloc(allocator);
+    defer allocator.free(rendered);
+    try expectFormattedSource(allocator, expected_source, rendered);
+}
+
+/// Parse two Zig snippets independently and compare their normalized AST structure.
+///
+/// Returns `error.ParseFailed` on syntax errors, `compareNormalizedAst` errors, or OOM.
+pub fn compareNormalizedSource(
+    allocator: std.mem.Allocator,
+    expected_source: []const u8,
+    actual_source: []const u8,
+) !void {
+    var expected_parsed = try parseActual(allocator, expected_source);
+    defer expected_parsed.deinit(allocator);
+
+    var actual_parsed = try parseActual(allocator, actual_source);
+    defer actual_parsed.deinit(allocator);
+
+    try compareNormalizedAst(allocator, &expected_parsed.tree, &actual_parsed.tree);
+}
+
+/// Independently parsed expected declaration for one generated `Expression`.
 pub const ExpressionCase = struct {
     /// Borrowed expression and children, valid until `expect` returns.
     expression: zast.Expression,
-    /// Expected public declaration named `Generated`; also identifies failures.
+    /// Expected public declaration named `Generated`; printed on failure.
     source: [:0]const u8,
 
     /// Render and compare one case, releasing all temporary allocations.
-    ///
-    /// The source string is printed on any emission, parsing, or match failure.
     pub fn expect(case: ExpressionCase, allocator: std.mem.Allocator) !void {
-        errdefer std.debug.print("Expression case ({s}): {s}\n", .{ @tagName(case.expression), case.source });
-        const rendered = try renderDescription(allocator, zast.Declaration{ .value = case.expression });
+        errdefer std.debug.print(
+            "Expression case ({s}): {s}\n",
+            .{ @tagName(case.expression), case.source },
+        );
+        const rendered = try renderDescription(
+            allocator,
+            zast.Declaration{ .value = case.expression },
+        );
         defer allocator.free(rendered);
         try expectFormattedSource(allocator, case.source, rendered);
     }
