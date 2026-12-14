@@ -2,30 +2,43 @@
 //!
 //! ## Lifecycle
 //!
-//! Start with `var context: AstContext = .{};` and reserve the `.root` node at
-//! index zero before emitting children. Tokens describe source spelling; nodes
-//! describe how the constructs connect. Both must agree for rendering to work.
+//! Prefer `AstContext.init(allocator)` (reserving `.root` at index zero),
+//! `emitChecked` (poisoning `state` to `.failed` on error), and `finishOwned`
+//! (returning single-owner `OwnedAst`). The legacy `.{}` path with manual
+//! `.root` reservation and `finish` remains supported under the same checks.
 //!
-//! `source.items` contains unformatted token text, not the pretty-printed result.
-//! Call `finish` after emission, then render the returned tree with `renderAlloc`.
+//! Tokens describe source spelling; nodes describe how the constructs connect.
+//! Both must agree for rendering to work. `source.items` contains unformatted
+//! token text, not the pretty-printed result. Call `finishOwned` (or `finish`)
+//! after emission, then render the returned tree with `renderAlloc`.
 //!
 //! ## Ownership and errors
 //!
-//! Pass the same allocator to every operation on these buffers, including
-//! `deinit`. Allocating operations can leave partial output on failure; clean up
-//! the context rather than rendering or retrying from that partial state.
+//! Pass the same allocator to every allocating method and to `deinit`.
+//! Descriptions can use a separate arena; AST buffers must remain valid for
+//! the finished tree's lifetime.
 //!
-//! Descriptions can use a separate arena; AST buffers must remain valid for the
-//! finished tree's lifetime.
-//! Buffer growth invalidates pointers and slices into `source`, `tokens`, `nodes`,
-//! and `extra_data`. Keep indexes and reacquire buffer views after child emission;
-//! borrowed spellings and input slices must not alias buffers being grown.
-//! Node, token, source-offset, and extra-data indexes must fit their `u32` storage.
+//! Buffer growth invalidates pointers and slices into `source`, `tokens`,
+//! `nodes`, and `extra_data`. Keep indexes and reacquire buffer views after
+//! recursive emission; borrowed spellings and input slices must not alias
+//! buffers being grown.
+//!
+//! Node, token, source-offset, and extra-data counts must fit their `u32` and
+//! sentinel limits. Checked paths validate root presence, lifecycle state,
+//! and `u32`/sentinel limits. `token` requires an explicit spelling for tags
+//! without a built-in lexeme. The caller is responsible for supplying a valid
+//! Zig spelling for the tag. Checked paths do not parse or compile the
+//! generated syntax.
+//!
+//! Readiness errors leave `state` unchanged. After readiness checks pass,
+//! errors from `emitChecked` or `finishOwned` set `state` to `.failed` without
+//! rolling back partial writes. Clean up a failed context via `deinit` rather
+//! than retrying or rendering. Direct writes to public buffer fields can
+//! bypass `emitChecked` guarantees.
 //!
 //! ## Complete example
 //!
-//! Generate, finalize, render, and release a declaration.
-//! Save this example as `example_test.zig` in the `zast/` package directory, then run
+//! Save as `example_test.zig` in `zast/` and run
 //! `zig test --dep zast -Mroot=example_test.zig -Mzast=src/root.zig`.
 //!
 //! ```zig
@@ -35,21 +48,17 @@
 //!
 //! test "render a generated declaration" {
 //!     const allocator = std.testing.allocator;
-//!     var context: AstContext = .{};
+//!     var context = try AstContext.init(allocator);
 //!     defer context.deinit(allocator);
-//!     _ = try context.addNode(allocator, .root, 0, undefined);
 //!
 //!     const answer: Declaration = .{
 //!         .value = .{ .integer_literal = "42" },
 //!     };
-//!     try answer.emit(allocator, &context, "answer", .public);
+//!     try context.emitChecked(allocator, answer, "answer", .public);
 //!
-//!     var tree = try context.finish(allocator);
-//!     // Ast borrows source; save it before tree.deinit invalidates the tree.
-//!     const owned_source = tree.source;
-//!     defer allocator.free(owned_source);
-//!     defer tree.deinit(allocator);
-//!     const rendered_source = try tree.renderAlloc(allocator);
+//!     var owned = try context.finishOwned(allocator);
+//!     defer owned.deinit(allocator);
+//!     const rendered_source = try owned.renderAlloc(allocator);
 //!     defer allocator.free(rendered_source);
 //!     try std.testing.expectEqualStrings(
 //!         "pub const answer = 42;\n",
@@ -60,98 +69,352 @@
 //!
 //! ### Expected output
 //!
-//! The formatted source is stored in `rendered_source`:
+//! Formatted source in `rendered_source`:
 //!
 //! ```zig
 //! pub const answer = 42;
 //! ```
 
 const std = @import("std");
-/// The file itself is the AstContext struct; no allocator is stored in it.
+const errors = @import("errors.zig");
+const Declaration = @import("Declaration.zig");
+const Ast = std.zig.Ast;
+const Token = std.zig.Token;
+const Allocator = std.mem.Allocator;
+const ResultError = Allocator.Error || Error;
+/// The file itself is the `AstContext` struct; no allocator is stored in it.
 const Self = @This();
 
-/// Owned, growable token text. `token` separates spellings with spaces.
-/// Add the zero sentinel only when transferring this buffer into an Ast.
+/// Lifecycle state enforcing fail-closed checked emission and single finalization.
+pub const LifecycleState = enum {
+    /// Default zero-initialized (`.{}`) or `init`-created context accepting emissions,
+    /// direct appends, and finalization.
+    building,
+    /// Poisoned after a failed `emitChecked` or `finishOwned`; all mutating or
+    /// finalizing operations return `error.InvalidLifecycle` and only `deinit` is valid.
+    failed,
+    /// Buffers transferred to an `Ast` or `OwnedAst`; all mutating or finalizing
+    /// operations return `error.InvalidLifecycle` and only `deinit` is valid.
+    finalized,
+};
+
+/// Errors reported by `AstContext` lifecycle, root, spelling, and capacity checks.
+///
+/// Alias of `zast.ContextError` (`MissingRootNode`, `InvalidRootNode`,
+/// `InvalidLifecycle`, `IndexOverflow`, `MissingTokenSpelling`).
+pub const Error = errors.ContextError;
+
+/// Single-owner wrapper packaging `std.zig.Ast` and its separately freed source buffer.
+///
+/// `tree` borrows `source`. Calling `deinit` frees `tree` before `source` with the
+/// creating allocator, then invalidates `self`; never use `tree` after `deinit`.
+pub const OwnedAst = struct {
+    /// Finalized Zig syntax tree borrowing `source`.
+    tree: Ast,
+    /// Owned sentinel-terminated token source text freed by `deinit`.
+    source: [:0]const u8,
+
+    /// Free `tree` and `source` in required order using the creating allocator.
+    ///
+    /// Call at most once; invalidates `self.* = undefined`.
+    pub fn deinit(self: *OwnedAst, allocator: Allocator) void {
+        self.tree.deinit(allocator);
+        allocator.free(self.source);
+        self.* = undefined;
+    }
+
+    /// Format this syntax tree as newly allocated Zig source owned by the caller.
+    ///
+    /// Formats syntax only without compiling or type-checking. Caller frees the
+    /// returned slice with `allocator`; propagates `Allocator.Error`.
+    pub fn renderAlloc(self: *const OwnedAst, allocator: Allocator) Allocator.Error![]u8 {
+        return self.tree.renderAlloc(allocator);
+    }
+};
+
+// Return the largest element count `<= sentinel_limit` whose `List.growCapacity`
+// byte size cannot overflow `usize` inside `std.MultiArrayList.capacityInBytes`.
+fn maxMultiArrayCount(comptime List: type, comptime sentinel_limit: u32) u32 {
+    return comptime limit_blk: {
+        const max_capacity = std.math.maxInt(usize) / List.capacityInBytes(1);
+        var low: usize = 0;
+        var high: usize = @min(@as(usize, sentinel_limit), max_capacity);
+        while (low < high) {
+            const mid = low + (high - low + 1) / 2;
+            if (List.growCapacity(mid) <= max_capacity) low = mid else high = mid - 1;
+        }
+        break :limit_blk @intCast(low);
+    };
+}
+
+/// Maximum `nodes.len` leaving `Ast.Node.OptionalIndex.none` unaliased and
+/// `Ast.NodeList` growth byte sizes within `usize` (equals `0xffffffff` on 64-bit).
+pub const max_node_count: u32 = maxMultiArrayCount(
+    Ast.NodeList,
+    @backingInt(Ast.Node.OptionalIndex.none),
+);
+/// Maximum `tokens.len` leaving `Ast.OptionalTokenIndex.none` unaliased and
+/// `Ast.TokenList` growth byte sizes within `usize` (equals `0xffffffff` on 64-bit).
+pub const max_token_count: u32 = maxMultiArrayCount(
+    Ast.TokenList,
+    @backingInt(Ast.OptionalTokenIndex.none),
+);
+/// Maximum `source` byte length, including any separating space and trailing NUL.
+pub const max_source_bytes: u32 = std.math.maxInt(Ast.ByteOffset);
+/// Maximum `extra_data` and `declarations` count fitting `u32` indexes and ranges.
+pub const max_extra_words: u32 = std.math.maxInt(u32);
+
+/// Owned, growable token text. `token` separates non-`.eof` spellings with spaces.
+/// Add the zero sentinel only when transferring this buffer into an `Ast`.
 source: std.ArrayList(u8) = .empty,
 /// Token tags and byte offsets into `source`; token indexes address this list.
-tokens: std.zig.Ast.TokenList = .empty,
+tokens: Ast.TokenList = .empty,
 /// Syntax nodes and their links. Node zero must be the file's `.root` node.
-nodes: std.zig.Ast.NodeList = .empty,
-/// Packed u32 payloads used by node layouts that cannot store all data inline.
+nodes: Ast.NodeList = .empty,
+/// Packed `u32` payloads used by node layouts that cannot store all data inline.
 /// A node's tag determines whether entries hold indexes, ranges, or other data.
 extra_data: std.ArrayList(u32) = .empty,
 /// Root declaration node indexes, in source order. Finalization copies these
 /// into `extra_data` and assigns that range to the root node.
 declarations: std.ArrayList(u32) = .empty,
+/// Current lifecycle phase; defaults to `.building` for `.{}` compatibility.
+/// Direct writes to public buffer fields bypass checked guards.
+state: LifecycleState = .building,
+
+/// Create a context in `.building` state with node zero reserved as `.root`.
+///
+/// Uses `allocator` for the initial node slot and leaves no allocations behind on
+/// `error.OutOfMemory`. Release the returned context with `deinit(allocator)` on
+/// both success and failure (including after `finishOwned` or `finish`).
+pub fn init(allocator: Allocator) Allocator.Error!Self {
+    var context: Self = .{};
+    try context.nodes.append(allocator, .{ .tag = .root, .main_token = 0, .data = undefined });
+    return context;
+}
 
 /// Release buffers still owned here with the allocator used to allocate them.
 ///
-/// Buffers moved out by `finish` are no longer owned here: the `std.zig.Ast` frees
-/// its tokens, nodes, and extra data; the caller separately frees its source.
-/// Do not use the context again without reinitializing it to `.{}`.
-pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+/// Buffers moved out by `finishOwned` or `finish` are no longer owned here:
+/// release them via `OwnedAst.deinit`, or on the legacy `finish` path free
+/// `tree` and its saved `source` separately. Still call `deinit` after
+/// finalization because `declarations` remains owned here. Sets `self.* =
+/// undefined`; do not reuse without reinitializing via `init` or `.{}`.
+pub fn deinit(self: *Self, allocator: Allocator) void {
     inline for (.{ "source", "tokens", "nodes", "extra_data", "declarations" }) |field_name| {
         @field(self, field_name).deinit(allocator);
     }
+    self.* = undefined;
 }
 
-/// Connect the root declarations, append EOF, and transfer buffers into an AST.
+/// Return `current_len + added_len` as `u32`, rejecting sums above `max_end`.
+///
+/// Pure check: allocates nothing and performs no mutations.
+///
+/// ### Errors
+///
+/// Returns `error.IndexOverflow` on `usize` addition overflow or when the sum
+/// exceeds `max_end`.
+///
+/// ### Example
+///
+/// Inside a test with `std` and `const AstContext = @import("zast").AstContext;`:
+///
+/// ```zig
+/// try std.testing.expectEqual(@as(u32, 15), try AstContext.checkedEnd(10, 5, 100));
+/// try std.testing.expectError(
+///     error.IndexOverflow,
+///     AstContext.checkedEnd(AstContext.max_node_count, 1, AstContext.max_node_count),
+/// );
+/// ```
+///
+/// ### Expected result
+///
+/// No text is printed. First call returns `15`; second returns `error.IndexOverflow`.
+pub fn checkedEnd(
+    current_len: usize,
+    added_len: usize,
+    max_end: u32,
+) errors.IndexError!u32 {
+    const end = std.math.add(usize, current_len, added_len) catch return error.IndexOverflow;
+    if (end > max_end) return error.IndexOverflow;
+    return @intCast(end);
+}
+
+/// Check that `lexeme_len` bytes, optional space, and trailing NUL fit `max_source_bytes`.
+///
+/// Reserves `current_len + lexeme_len + 2` bytes for non-`.eof` tokens (accounting for
+/// the separating space and NUL sentinel) or `current_len + lexeme_len + 1` for `.eof`.
+/// Pure check: allocates nothing and performs no mutations.
+///
+/// ### Errors
+///
+/// Returns `error.IndexOverflow` if any intermediate sum overflows `usize` or
+/// exceeds `max_source_bytes`.
+///
+/// ### Example
+///
+/// Inside a test with `std` and `const AstContext = @import("zast").AstContext;`:
+///
+/// ```zig
+/// try std.testing.expectEqual(
+///     @as(u32, 15),
+///     try AstContext.checkedSourceEnd(10, 3, .identifier),
+/// );
+/// try std.testing.expectEqual(@as(u32, 11), try AstContext.checkedSourceEnd(10, 0, .eof));
+/// ```
+///
+/// ### Expected result
+///
+/// No text is printed. Returns `15` for `.identifier` and `11` for `.eof`.
+pub fn checkedSourceEnd(
+    current_len: usize,
+    lexeme_len: usize,
+    tag: Token.Tag,
+) errors.IndexError!u32 {
+    const after_lexeme = try checkedEnd(current_len, lexeme_len, max_source_bytes);
+    const trailing: usize = @as(usize, @intFromBool(tag != .eof)) + 1;
+    return checkedEnd(after_lexeme, trailing, max_source_bytes);
+}
+
+/// Validate `.building` state, `.root` at node zero, and absence of a trailing `.eof`.
+fn validateReady(self: *const Self) Error!void {
+    if (self.state != .building) return error.InvalidLifecycle;
+    if (self.nodes.len == 0) return error.MissingRootNode;
+    if (self.nodes.items(.tag)[0] != .root) return error.InvalidRootNode;
+    if (self.tokens.len != 0 and self.tokens.items(.tag)[self.tokens.len - 1] == .eof) {
+        return error.InvalidLifecycle;
+    }
+}
+
+/// Emit one named root declaration, poisoning `state` to `.failed` on error.
 ///
 /// ### Preconditions and errors
 ///
-/// Call once after all emission, with a `.root` node reserved at index zero.
-/// Does not parse or validate syntax. Allocation errors leave partial state;
-/// call `deinit` instead of retrying or continuing emission.
+/// `description` must implement `emit(allocator, *AstContext, name, visibility)`.
+/// Readiness checks run first and leave `state` and buffers untouched on
+/// `error.InvalidLifecycle`, `error.MissingRootNode`, or `error.InvalidRootNode`.
+/// Any error returned by `description.emit` (allocation, `AstContext.Error`, or
+/// descriptor validation) transitions `state` to `.failed` without rolling back
+/// partial writes; call `deinit(allocator)` rather than retrying or finalizing.
+///
+/// ### Example
+///
+/// With `Declaration = @import("zast").Declaration`, an `allocator`, and
+/// `var context = try AstContext.init(allocator);`:
+///
+/// ```zig
+/// const answer: Declaration = .{ .value = .{ .integer_literal = "42" } };
+/// try context.emitChecked(allocator, answer, "answer", .public);
+/// ```
+///
+/// ### Expected result
+///
+/// Emits tokens and nodes for `pub const answer = 42;` and registers its root
+/// declaration, leaving `context.state == .building`. See module example to render.
+pub fn emitChecked(
+    context: *Self,
+    allocator: Allocator,
+    description: anytype,
+    name: []const u8,
+    visibility: Declaration.Visibility,
+) !void {
+    try context.validateReady();
+    errdefer context.state = .failed;
+    try description.emit(allocator, context, name, visibility);
+}
+
+/// Connect root declarations, append `.eof`, and transfer storage into `OwnedAst`.
+///
+/// ### Preconditions and errors
+///
+/// Call once after all emission, in `.building` state with `.root` at node zero
+/// and no trailing `.eof`. Does not parse or validate syntax. Readiness checks
+/// leave `state` untouched; errors during finalization (`error.OutOfMemory`,
+/// `error.IndexOverflow`, `error.InvalidLifecycle`) transition `state` to `.failed`
+/// and may leave partial writes — call `deinit` instead of retrying.
 ///
 /// ### Ownership after success
 ///
-/// - Save `tree.source` before calling `tree.deinit(allocator)`.
-/// - Free the saved source slice separately with the same allocator.
-/// - Call the context's `deinit` on both success and failure; it still owns
-///   its declarations buffer after successful finalization.
-/// - Do not emit into or finish the context again. The returned tree owns its
-///   transferred buffers; context cleanup does not release those buffers.
+/// - `state` transitions to `.finalized`; future mutating or finalization calls
+///   return `error.InvalidLifecycle`.
+/// - Free the returned value via `owned.deinit(allocator)` using the same allocator.
+/// - Call `context.deinit(allocator)` on both success and failure; `context` still
+///   owns `declarations` after finalization.
 ///
-/// The module example demonstrates the required cleanup order.
-pub fn finish(context: *Self, allocator: std.mem.Allocator) !std.zig.Ast {
+/// The module's complete example demonstrates finalization, rendering, and cleanup.
+pub fn finishOwned(context: *Self, allocator: Allocator) ResultError!OwnedAst {
+    try context.validateReady();
+    errdefer context.state = .failed;
+
     // Root members follow any extra data already written by child constructs.
     const declarations_start = try context.addExtra(allocator, context.declarations.items);
+    const declarations_end: u32 = @intCast(context.extra_data.items.len);
     context.nodes.items(.data)[0] = .{ .extra_range = .{
         .start = declarations_start,
-        .end = @fromBackingInt(@intCast(context.extra_data.items.len)),
+        .end = @fromBackingInt(declarations_end),
     } };
     _ = try context.token(allocator, .eof, "");
 
     const source = try context.source.toOwnedSliceSentinel(allocator, 0);
     errdefer allocator.free(source);
     const extra_data = try context.extra_data.toOwnedSlice(allocator);
+    context.state = .finalized;
     return .{
+        .tree = .{
+            .source = source,
+            .tokens = context.tokens.toOwnedSlice(),
+            .nodes = context.nodes.toOwnedSlice(),
+            .extra_data = extra_data,
+            .errors = &.{},
+        },
         .source = source,
-        .tokens = context.tokens.toOwnedSlice(),
-        .nodes = context.nodes.toOwnedSlice(),
-        .extra_data = extra_data,
-        .errors = &.{},
     };
 }
 
-/// Append a syntax node and return its index in this context.
+/// Connect root declarations, append `.eof`, and transfer storage into `std.zig.Ast`.
+///
+/// Prefer `finishOwned`. Delegates directly to `finishOwned` and returns `.tree`.
+///
+/// ### Preconditions and errors
+///
+/// Enforces the same readiness checks, error set, and `.finalized`/`.failed` state
+/// transitions as `finishOwned`. Errors after readiness checks poison `state` to
+/// `.failed`; call `deinit` instead of retrying or continuing emission.
+///
+/// ### Ownership after success
+///
+/// - Save `tree.source` before calling `tree.deinit(allocator)`.
+/// - Free the saved source slice separately with the same allocator.
+/// - Call the context's `deinit` on both success and failure; it still owns its
+///   declarations buffer after successful finalization.
+/// - Do not emit into or finish the context again; the returned tree owns its
+///   transferred buffers.
+pub fn finish(context: *Self, allocator: Allocator) ResultError!Ast {
+    return (try context.finishOwned(allocator)).tree;
+}
+
+/// Append a syntax node and return its index without registering it at root.
 ///
 /// - `main_token` identifies its principal token, not necessarily its first one.
 /// - `data` must use the layout documented for `tag` in `std.zig.Ast.Node.Tag`.
 /// - Use `undefined` only where that tag ignores data, such as an identifier,
-///   or for the reserved root that will be filled before rendering.
+///   or for the reserved `.root` that will be filled during finalization.
 ///
 /// This does not append tokens or register a root declaration.
 ///
+/// ### Errors
+///
+/// Returns `error.InvalidLifecycle` if `state != .building`, `error.InvalidRootNode`
+/// if appending `.root` when `nodes.len != 0`, `error.IndexOverflow` at
+/// `max_node_count`, or `error.OutOfMemory` (leaving `nodes` unchanged on error).
+///
 /// ### Example
 ///
-/// With an allocator and a context whose root is reserved:
+/// With an allocator and a context from `AstContext.init(allocator)`:
 ///
 /// ```zig
 /// const number_token = try context.token(allocator, .number_literal, "42");
-/// const number_node = try context.addNode(
-///     allocator, .number_literal, number_token, undefined,
-/// );
+/// const number_node = try context.addNode(allocator, .number_literal, number_token, undefined);
 /// // The enclosing expression or declaration must attach number_node.
 /// ```
 ///
@@ -167,20 +430,20 @@ pub fn finish(context: *Self, allocator: std.mem.Allocator) !std.zig.Ast {
 /// This fragment is not yet a complete file that can be rendered.
 pub fn addNode(
     context: *Self,
-    allocator: std.mem.Allocator,
-    tag: std.zig.Ast.Node.Tag,
-    main_token: std.zig.Ast.TokenIndex,
-    data: std.zig.Ast.Node.Data,
-) !std.zig.Ast.Node.Index {
-    const index: std.zig.Ast.Node.Index = @fromBackingInt(
-        @as(u32, @intCast(context.nodes.len)),
-    );
+    allocator: Allocator,
+    tag: Ast.Node.Tag,
+    main_token: Ast.TokenIndex,
+    data: Ast.Node.Data,
+) ResultError!Ast.Node.Index {
+    if (context.state != .building) return error.InvalidLifecycle;
+    if (tag == .root and context.nodes.len != 0) return error.InvalidRootNode;
+    const node_end = try checkedEnd(context.nodes.len, 1, max_node_count);
     try context.nodes.append(allocator, .{
         .tag = tag,
         .main_token = main_token,
         .data = data,
     });
-    return index;
+    return @fromBackingInt(node_end - 1);
 }
 
 /// Append a token and its spelling, returning its index in `tokens`.
@@ -192,11 +455,19 @@ pub fn addNode(
 /// - Pass `.eof, ""` when finalizing. Every other token adds one separating space.
 ///
 /// Spelling bytes are copied; this does not validate them or create any nodes.
-/// A `null` spelling is valid only for tags whose `lexeme()` is non-null.
+///
+/// ### Errors
+///
+/// Returns `error.InvalidLifecycle` if `state != .building` or if a `.eof` token
+/// was already appended, `error.MissingTokenSpelling` when `spelling == null` for a
+/// tag whose `lexeme()` is `null`, `error.IndexOverflow` if token/source bounds would
+/// exceed `max_token_count` or `max_source_bytes`, or `error.OutOfMemory`. Reserves
+/// `source` capacity before appending to `tokens` so errors never partially mutate
+/// either buffer.
 ///
 /// ### Example
 ///
-/// With an allocator and a context whose root is reserved:
+/// With an allocator and a context from `AstContext.init(allocator)`:
 ///
 /// ```zig
 /// const const_token = try context.token(allocator, .keyword_const, null);
@@ -215,48 +486,93 @@ pub fn addNode(
 /// No nodes are created; the declaration is still incomplete.
 pub fn token(
     context: *Self,
-    allocator: std.mem.Allocator,
-    tag: std.zig.Token.Tag,
+    allocator: Allocator,
+    tag: Token.Tag,
     spelling: ?[]const u8,
-) !std.zig.Ast.TokenIndex {
-    const index: std.zig.Ast.TokenIndex = @intCast(context.tokens.len);
-    try context.tokens.append(allocator, .{
-        .tag = tag,
-        .start = @intCast(context.source.items.len),
-    });
-    try context.source.appendSlice(allocator, spelling orelse tag.lexeme().?);
-    if (tag != .eof) try context.source.append(allocator, ' ');
-    return index;
+) ResultError!Ast.TokenIndex {
+    if (context.state != .building) return error.InvalidLifecycle;
+    if (context.tokens.len != 0 and context.tokens.items(.tag)[context.tokens.len - 1] == .eof) {
+        return error.InvalidLifecycle;
+    }
+    const lexeme = spelling orelse tag.lexeme() orelse return error.MissingTokenSpelling;
+    const token_end = try checkedEnd(context.tokens.len, 1, max_token_count);
+    _ = try checkedSourceEnd(context.source.items.len, lexeme.len, tag);
+
+    const separator: usize = @intFromBool(tag != .eof);
+    // Reserve source capacity before tokens.append so partial mutation never occurs on OOM.
+    try context.source.ensureUnusedCapacity(allocator, lexeme.len + separator);
+    const start: Ast.ByteOffset = @intCast(context.source.items.len);
+    try context.tokens.append(allocator, .{ .tag = tag, .start = start });
+    context.source.appendSliceAssumeCapacity(lexeme);
+    if (tag != .eof) context.source.appendAssumeCapacity(' ');
+    return token_end - 1;
 }
 
 /// Append an identifier token and expression node, returning the node index.
 ///
 /// `spelling` must be a complete Zig identifier such as `u32`, `Status`, or
 /// `@"error"`; the method copies it without checking or escaping it.
-/// Use `Expression.field_access` for a qualified name such as
-/// `schema.Tag`.
-///
+/// Use `Expression.field_access` for a qualified name such as `schema.Tag`.
 /// The returned node must be attached by the enclosing construct.
+///
+/// ### Errors
+///
+/// Delegates to `token` then `addNode`, propagating `error.InvalidLifecycle`,
+/// `error.IndexOverflow`, or `error.OutOfMemory`. An `addNode` error leaves the
+/// appended identifier token in `tokens` and `source`.
 pub fn identifierExpression(
     context: *Self,
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     spelling: []const u8,
-) !std.zig.Ast.Node.Index {
+) ResultError!Ast.Node.Index {
     const identifier_token = try context.token(allocator, .identifier, spelling);
     return context.addNode(allocator, .identifier, identifier_token, undefined);
 }
 
-/// Append encoded extra-data words and return their first index.
+/// Append encoded `extra_data` words in order and return their starting index.
 ///
-/// Copies the slice; the node tag still determines the record layout.
-/// The input must not alias `extra_data`, which may reallocate during the copy.
-/// No padding or type conversion is added. Allocation errors propagate.
+/// Copies `words`; the node tag still determines the record layout. `words` must
+/// not alias `extra_data`, which may reallocate during the copy. No padding or
+/// type conversion is added.
 ///
 /// For an empty buffer, `addExtra(allocator, &.{ 10, 20 })` returns index zero
 /// and stores the two words in that order. A node must attach the resulting
 /// range or record; appending words alone creates no syntax nodes.
-pub fn addExtra(context: *Self, allocator: std.mem.Allocator, words: []const u32) !std.zig.Ast.ExtraIndex {
-    const extra_index: std.zig.Ast.ExtraIndex = @fromBackingInt(@intCast(context.extra_data.items.len));
+///
+/// ### Errors
+///
+/// Returns `error.InvalidLifecycle` if `state != .building`, `error.IndexOverflow`
+/// if `extra_data` would exceed `max_extra_words`, or `error.OutOfMemory`.
+pub fn addExtra(
+    context: *Self,
+    allocator: Allocator,
+    words: []const u32,
+) ResultError!Ast.ExtraIndex {
+    if (context.state != .building) return error.InvalidLifecycle;
+    _ = try checkedEnd(context.extra_data.items.len, words.len, max_extra_words);
+    const extra_start: u32 = @intCast(context.extra_data.items.len);
     try context.extra_data.appendSlice(allocator, words);
-    return extra_index;
+    return @fromBackingInt(extra_start);
+}
+
+/// Register a top-level declaration node index in root declaration order.
+///
+/// `finishOwned` and `finish` copy `declarations` into `extra_data` and assign
+/// that range to root node zero. Does not verify that `declaration_node` exists
+/// in `nodes` or names a valid root member.
+///
+/// ### Errors
+///
+/// Returns `error.InvalidLifecycle` if `state != .building`, `error.InvalidRootNode`
+/// if `declaration_node == .root`, `error.IndexOverflow` if `declarations` would
+/// exceed `max_extra_words`, or `error.OutOfMemory`.
+pub fn addDeclaration(
+    context: *Self,
+    allocator: Allocator,
+    declaration_node: Ast.Node.Index,
+) ResultError!void {
+    if (context.state != .building) return error.InvalidLifecycle;
+    if (declaration_node == .root) return error.InvalidRootNode;
+    _ = try checkedEnd(context.declarations.items.len, 1, max_extra_words);
+    try context.declarations.append(allocator, @backingInt(declaration_node));
 }

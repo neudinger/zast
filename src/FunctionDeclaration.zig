@@ -174,6 +174,7 @@
 //! for a standalone generic function combining a local variable, assignment, and `try`.
 
 const std = @import("std");
+const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
 const ChildNodes = @import("ChildNodes.zig");
 const InitResult = @import("InitResult.zig").InitResult;
@@ -340,7 +341,7 @@ pub fn init(
 /// can change parameters after init. Unnamed parameters remain valid for emitType.
 /// Does not check identifier spelling, duplicates, type validity, or body semantics.
 /// Enclosing containers call this to reject invalid methods before writing headers.
-pub fn validateParameters(self: *const Self) error{MissingParameterName}!void {
+pub fn validateParameters(self: *const Self) errors.FunctionError!void {
     for (self.parameters) |parameter| {
         if (parameter.name == null) return error.MissingParameterName;
     }
@@ -485,7 +486,7 @@ pub fn emit(
     visibility: Declaration.Visibility,
 ) !void {
     const declaration_node = try self.emitNode(allocator, context, name, visibility);
-    try context.declarations.append(allocator, @backingInt(declaration_node));
+    try context.addDeclaration(allocator, declaration_node);
 }
 
 /// Share prototype construction between anonymous types and named definitions.
@@ -507,7 +508,7 @@ fn emitPrototype(
     _ = try context.token(allocator, .l_paren, null);
     for (self.parameters, 0..) |parameter, parameter_index| {
         if (parameter_index != 0) _ = try context.token(allocator, .comma, null);
-        children.set(context, parameter_index, try parameter.emit(allocator, context));
+        children.appendAssumeCapacity(context, try parameter.emit(allocator, context));
     }
     _ = try context.token(allocator, .r_paren, null);
     const return_node = try self.return_type.emit(allocator, context);

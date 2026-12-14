@@ -2,31 +2,32 @@
 //!
 //! Up to two indexes fit inline; callers choose a limit of zero, one, or two
 //! according to their node layout. Larger lists reserve a contiguous range
-//! before recursive emission.
+//! initialized to `Ast.Node.OptionalIndex.none` before recursive emission.
 //!
 //! Only indexes are retained, so buffer growth cannot invalidate this description.
 //! `AstContext` owns all allocated storage. Tokens, node tags, and the final
-//! `Node.Data` layout remain caller decisions.
+//! `Node.Data` layout remain caller decisions. Callers append every child in order via
+//! `appendAssumeCapacity` before reading `range`, `inline_nodes`, or calling `appendRange`.
 //!
 //! This helper is internal and is not exported by `@import("zast")`. Generator
 //! implementations import it as `@import("ChildNodes.zig")`.
 //!
 //! ## Example
 //!
-//! With that import, `AstContext`, an allocator, and node zero reserved as `.root`
-//! in a fresh context:
+//! With that import, `AstContext`, an allocator, and a fresh context initialized via
+//! `AstContext.init(allocator)` (node zero reserved as `.root`):
 //!
 //! ```zig
 //! var children = try ChildNodes.init(allocator, &context, 3, 2);
-//! for ([_][]const u8{ "first", "second", "third" }, 0..) |name, index| {
+//! for ([_][]const u8{ "first", "second", "third" }) |name| {
 //!     const node = try context.identifierExpression(allocator, name);
-//!     children.set(&context, index, node);
+//!     children.appendAssumeCapacity(&context, node);
 //! }
 //! const range_index = try children.appendRange(allocator, &context);
 //! // Attach range_index to a node whose layout expects a SubRange record.
 //! ```
 //!
-//! ## Expected output
+//! ## Expected result
 //!
 //! No complete source file is emitted. With no earlier extra data, the first
 //! three words contain the child node indexes; the final two encode `[0, 3)`:
@@ -37,52 +38,100 @@
 //! ```
 
 const std = @import("std");
-const Ast = std.zig.Ast;
+const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
+const Ast = std.zig.Ast;
+const ResultError = std.mem.Allocator.Error || errors.ContextError;
 const Self = @This();
 
-/// Optional child slots for the small node layouts; unused slots stay empty.
+// Sentinel written to newly reserved `extra_data` slots so unfilled slots after
+// an early child emission error remain deterministic `.none` rather than `undefined`.
+const empty_slot: u32 = @backingInt(Ast.Node.OptionalIndex.none);
+
+/// Optional child slots for inline node layouts (`!uses_extra`); unused slots stay `.none`.
 inline_nodes: [2]Ast.Node.OptionalIndex = @splat(.none),
 /// Child range in `extra_data`; storage is reserved only when `uses_extra` is true.
 /// Empty lists have a valid empty range; nonempty inline lists do not use it.
 range: Ast.Node.SubRange,
-/// Whether children belong in the reserved range rather than inline slots.
+/// Total number of child slots expected by this list.
+count: u32,
+/// Number of child nodes written via `appendAssumeCapacity`; reaches `count` when complete.
+len: u32 = 0,
+/// Whether children belong in the reserved `extra_data` range rather than `inline_nodes`.
 uses_extra: bool,
 
-/// Reserve out-of-line slots before emitting children.
+/// Reserve out-of-line slots filled with `Ast.Node.OptionalIndex.none` before child emission.
 ///
-/// The limit may be runtime data, as typed and inferred initializers have
-/// different inline capacities. It must be at most two. Counts and resulting
-/// extra-data offsets must fit `u32`; reserved slots are initially undefined.
-/// Allocation errors propagate; discard the enclosing context after failure.
-pub fn init(allocator: std.mem.Allocator, context: *AstContext, count: usize, inline_capacity: usize) !Self {
+/// `inline_capacity` may be runtime data, as typed and inferred initializers have different inline
+/// capacities. Asserts `inline_capacity <= 2`, and reserves `count` slots in `extra_data` only when
+/// `count > inline_capacity`. Counts and resulting extra-data offsets must fit `u32`.
+///
+/// ### Errors
+///
+/// Returns `error.InvalidLifecycle` if `context.state != .building`, `error.IndexOverflow` if
+/// `extra_data` would exceed `AstContext.max_extra_words`, or `error.OutOfMemory` on allocation
+/// failure. Discard and `deinit` the enclosing context after failure.
+pub fn init(
+    allocator: std.mem.Allocator,
+    context: *AstContext,
+    count: usize,
+    inline_capacity: usize,
+) ResultError!Self {
     std.debug.assert(inline_capacity <= 2);
-    const start: u32 = @intCast(context.extra_data.items.len);
-    const end = start + @as(u32, @intCast(count));
+    if (context.state != .building) return error.InvalidLifecycle;
     const uses_extra = count > inline_capacity;
-    if (uses_extra) try context.extra_data.resize(allocator, end);
+    const end = try AstContext.checkedEnd(
+        context.extra_data.items.len,
+        if (uses_extra) count else 0,
+        AstContext.max_extra_words,
+    );
+    const start: u32 = @intCast(context.extra_data.items.len);
+    if (uses_extra) try context.extra_data.appendNTimes(allocator, empty_slot, count);
     return .{
         .range = .{ .start = @fromBackingInt(start), .end = @fromBackingInt(end) },
+        .count = @intCast(count),
         .uses_extra = uses_extra,
     };
 }
 
-/// Store an emitted child at its original list position without allocating.
-/// Reacquire the destination by index after any recursive buffer growth.
-/// Use the same context passed to `init`, with `index` less than the original
-/// count. Set every child slot before attaching or rendering the enclosing node.
-pub fn set(self: *Self, context: *AstContext, index: usize, node: Ast.Node.Index) void {
+/// Store the next emitted child node in source order without allocating.
+///
+/// Reacquires `extra_data` by index after any recursive child buffer growth. Use the same
+/// `context` passed to `init` with its reserved range intact. Asserts `self.len < self.count` and
+/// that `node` does not alias `Ast.Node.OptionalIndex.none` (via `toOptional()`). Callers must
+/// write all `count` children via `appendAssumeCapacity` before reading `range`, `inline_nodes`,
+/// or calling `appendRange`.
+pub fn appendAssumeCapacity(self: *Self, context: *AstContext, node: Ast.Node.Index) void {
+    std.debug.assert(self.len < self.count);
+    const optional_node = node.toOptional();
     if (self.uses_extra) {
-        context.extra_data.items[@backingInt(self.range.start) + index] = @backingInt(node);
+        context.extra_data.items[@backingInt(self.range.start) + self.len] = @backingInt(node);
     } else {
-        self.inline_nodes[index] = node.toOptional();
+        self.inline_nodes[self.len] = optional_node;
     }
+    self.len += 1;
 }
 
 /// Append a `SubRange` record for layouts whose other slot holds another node.
 ///
-/// Direct-range layouts use `range` instead. Call after all children are stored.
-/// Only ranged or empty lists have a valid extra-data range to append.
-pub fn appendRange(self: Self, allocator: std.mem.Allocator, context: *AstContext) !Ast.ExtraIndex {
-    return context.addExtra(allocator, &.{ @backingInt(self.range.start), @backingInt(self.range.end) });
+/// Direct-range layouts read `range` instead; only ranged (`uses_extra == true`) or empty
+/// (`count == 0`) lists have a valid extra-data range to append. Asserts `self.len == self.count`
+/// and `self.uses_extra or self.count == 0`.
+///
+/// ### Errors
+///
+/// Delegates to `AstContext.addExtra`, returning `error.InvalidLifecycle` if `context.state !=
+/// .building`, `error.IndexOverflow` if `extra_data` would exceed `AstContext.max_extra_words`, or
+/// `error.OutOfMemory`.
+pub fn appendRange(
+    self: Self,
+    allocator: std.mem.Allocator,
+    context: *AstContext,
+) ResultError!Ast.ExtraIndex {
+    std.debug.assert(self.len == self.count);
+    std.debug.assert(self.uses_extra or self.count == 0);
+    return context.addExtra(
+        allocator,
+        &.{ @backingInt(self.range.start), @backingInt(self.range.end) },
+    );
 }

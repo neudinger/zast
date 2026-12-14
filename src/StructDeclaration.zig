@@ -109,6 +109,7 @@
 //! only its type; the enclosing member supplies its name, visibility, and `;`.
 
 const std = @import("std");
+const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
 const InitResult = @import("InitResult.zig").InitResult;
 const Field = @import("Field.zig");
@@ -218,7 +219,7 @@ pub fn init(allocator: std.mem.Allocator, layout: Layout, members: anytype) !Ini
 /// Recheck borrowed members at emission because aliases may have changed them.
 /// Layout/type compatibility, duplicate names, and expression semantics remain
 /// with Zig. MissingFieldType, NonContiguousFields, or MissingParameterName can fail.
-fn validateMembers(self: *const Self) error{ MissingFieldType, NonContiguousFields, MissingParameterName }!void {
+fn validateMembers(self: *const Self) errors.StructError!void {
     var fields_seen = false;
     var fields_ended = false;
     for (self.members) |member| {

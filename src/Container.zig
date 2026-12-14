@@ -190,11 +190,11 @@ pub fn emitMembers(
     var children = try ChildNodes.init(allocator, context, member_count, 0);
 
     _ = try context.token(allocator, .l_brace, null);
-    for (members, 0..) |member_description, member_index| {
-        children.set(context, member_index, try member_description.emit(allocator, context));
+    for (members) |member_description| {
+        children.appendAssumeCapacity(context, try member_description.emit(allocator, context));
     }
     if (container.trailing_field) |field_description| {
-        children.set(context, members.len, try field_description.emit(allocator, context));
+        children.appendAssumeCapacity(context, try field_description.emit(allocator, context));
     }
     _ = try context.token(allocator, .r_brace, null);
 

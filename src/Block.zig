@@ -141,18 +141,20 @@ statements: []const Statement = &.{},
 pub fn emit(body: Self, allocator: std.mem.Allocator, context: *AstContext) anyerror!Ast.Node.Index {
     var children = try ChildNodes.init(allocator, context, body.statements.len, 2);
     const opening_token = try context.token(allocator, .l_brace, null);
-    for (body.statements, 0..) |statement, statement_index| {
-        children.set(context, statement_index, try statement.emit(allocator, context));
+    for (body.statements) |statement| {
+        children.appendAssumeCapacity(context, try statement.emit(allocator, context));
     }
     _ = try context.token(allocator, .r_brace, null);
     const trailing_semicolon = body.statements.len != 0 and
         body.statements[body.statements.len - 1] != .block;
     if (!children.uses_extra) {
-        return context.addNode(allocator, if (trailing_semicolon) .block_two_semicolon else .block_two, opening_token, .{
+        const tag: Ast.Node.Tag = if (trailing_semicolon) .block_two_semicolon else .block_two;
+        return context.addNode(allocator, tag, opening_token, .{
             .opt_node_and_opt_node = .{ children.inline_nodes[0], children.inline_nodes[1] },
         });
     }
-    return context.addNode(allocator, if (trailing_semicolon) .block_semicolon else .block, opening_token, .{
+    const tag: Ast.Node.Tag = if (trailing_semicolon) .block_semicolon else .block;
+    return context.addNode(allocator, tag, opening_token, .{
         .extra_range = children.range,
     });
 }

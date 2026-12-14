@@ -52,6 +52,7 @@
 //! ```
 
 const std = @import("std");
+const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
 const InitResult = @import("InitResult.zig").InitResult;
 
@@ -151,7 +152,7 @@ pub fn init(
 /// This check is deliberately repeated at emission because fields may be changed
 /// after init, either through a mutable descriptor or through a borrowed alias.
 /// It does not validate field type annotations, names, duplicates, or value ranges.
-fn validateBackingType(self: *const Self) error{MissingBackingType}!void {
+fn validateBackingType(self: *const Self) errors.EnumError!void {
     if (self.backing_type != null) return;
     if (self.non_exhaustive) return error.MissingBackingType;
     for (self.fields) |enum_field| {

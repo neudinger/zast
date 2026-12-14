@@ -6,10 +6,11 @@
 //! Start with the complete, runnable example in `AstContext`, which covers
 //! declaration emission, finalization, formatted output, and cleanup.
 //!
-//! 1. Create an `AstContext` and reserve node zero as `.root`.
+//! 1. Create an `AstContext` via `AstContext.init(allocator)` (reserving `.root`).
 //! 2. Describe the desired types, values, fields, and declarations.
-//! 3. Emit those descriptions into the shared context, passing its allocator.
-//! 4. Call `AstContext.finish`, then render the returned tree with `renderAlloc`.
+//! 3. Emit via `emitChecked` (fail-closed) or direct `emit`, passing the allocator.
+//! 4. Finalize with `finishOwned` (returns single-owner `OwnedAst`) and `renderAlloc`.
+//!    Legacy `.{}` setup with manual `.root` reservation and `finish` remains supported.
 //!
 //! Use exactly the Zig version required by `build.zig.zon` and checked by
 //! `build.zig`; the emitters construct that compiler's AST layouts directly.
@@ -46,32 +47,43 @@
 //! ## Ownership and scope
 //!
 //! Descriptions borrow their inputs until emission finishes. Components receive
-//! allocators explicitly; `AstContext` owns the generated buffers. Follow its
-//! cleanup example: the finished tree borrows its separately owned source text.
+//! allocators explicitly; `AstContext` owns generated buffers. Prefer `finishOwned`,
+//! which packages the `std.zig.Ast` and its separately allocated `source` into one
+//! `OwnedAst` freed together by `OwnedAst.deinit`. On the legacy `finish` path, save
+//! `tree.source` before `tree.deinit` and free both separately.
 //! Keep borrowed inputs outside buffers that emission can grow. Reallocation
 //! invalidates pointers and slices into context buffers; retain node/token indexes
-//! and reacquire buffer views after recursive emission.
+//! and reacquire buffer views after recursive emission. Direct writes to public context
+//! buffers can bypass `emitChecked` guarantees.
 //!
 //! ## Validation and errors
 //!
 //! | Component | Checks performed before its own syntax is written |
 //! | --- | --- |
+//! | `AstContext` (lifecycle) | `MissingRootNode`, `InvalidRootNode`, `InvalidLifecycle` |
+//! | `AstContext` (storage) | `IndexOverflow`, `MissingTokenSpelling` |
 //! | `EnumDeclaration` | `MissingBackingType` for explicit values or a catch-all without a backing type |
 //! | `UnionDeclaration` | `MissingFieldType` for an untagged union field without a payload type |
 //! | `StructDeclaration` | `MissingFieldType`, `NonContiguousFields`, and named methods' `MissingParameterName` |
 //! | `FunctionDeclaration` | `MissingParameterName` for named definitions; unnamed parameters work in `emitType` |
 //!
-//! Constructors allocate without validating. Emitters recheck current borrowed
-//! inputs, but do not validate the entire child graph before writing a parent.
-//! Allocation and child validation errors can therefore leave partial output;
-//! discard and clean up that context. `Declaration`, `Field`, and `Container`
+//! Constructors allocate without validating. All public non-allocation error sets
+//! live in `errors.zig` and are re-exported here (`IndexError`, `ContextError`,
+//! `EnumError`, `UnionError`, `FunctionError`, `StructError`, `DescriptorError`,
+//! and `Error`). Emitters recheck current borrowed inputs, but do not validate
+//! the entire child graph before writing a parent. Allocation and child validation
+//! errors can therefore leave partial output; discard and clean up that context.
+//! `AstContext.emitChecked` poisons `state` to `.failed` on emission failure so
+//! partial contexts cannot be finalized. `Declaration`, `Field`, and `Container`
 //! supply syntax without additional semantic validation.
 //!
 //! Input formats such as JSON belong to the calling application. These
 //! components accept Zig descriptions independently of how they were obtained.
 //! Rendering formats syntax; compile the generated Zig to check its semantics.
 
-/// Owned AST buffers with explicit finalization and separate source cleanup.
+const errors = @import("errors.zig");
+
+/// Owned AST buffers with checked lifecycle, `OwnedAst` cleanup, and bounds guards.
 pub const AstContext = @import("AstContext.zig");
 /// Borrowed value and type expressions with automatic precedence grouping.
 pub const Expression = @import("Expression.zig").Expression;
@@ -91,3 +103,23 @@ pub const UnionDeclaration = @import("UnionDeclaration.zig");
 pub const FunctionDeclaration = @import("FunctionDeclaration.zig");
 /// Struct descriptions composing fields, functions, and named bindings.
 pub const StructDeclaration = @import("StructDeclaration.zig");
+
+/// Capacity and index-bound error set (`IndexOverflow`).
+pub const IndexError = errors.IndexError;
+/// `AstContext` lifecycle, root-node, spelling, and bounds error set (`IndexOverflow`,
+/// `MissingRootNode`, `InvalidRootNode`, `InvalidLifecycle`, `MissingTokenSpelling`).
+pub const ContextError = errors.ContextError;
+/// Enum descriptor validation error set (`MissingBackingType`).
+pub const EnumError = errors.EnumError;
+/// Union descriptor validation error set (`MissingFieldType`).
+pub const UnionError = errors.UnionError;
+/// Function descriptor validation error set (`MissingParameterName`).
+pub const FunctionError = errors.FunctionError;
+/// Struct descriptor validation error set (`MissingFieldType`, `NonContiguousFields`,
+/// `MissingParameterName`).
+pub const StructError = errors.StructError;
+/// Combined descriptor validation error set (`MissingBackingType`, `MissingFieldType`,
+/// `NonContiguousFields`, `MissingParameterName`).
+pub const DescriptorError = errors.DescriptorError;
+/// Combined non-allocation error set (`ContextError || DescriptorError`).
+pub const Error = errors.Error;

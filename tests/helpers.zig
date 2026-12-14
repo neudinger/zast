@@ -45,20 +45,9 @@ const Token = std.zig.Token;
 
 /// Independently parsed `std.zig.Ast` paired with its owned sentinel-terminated source buffer.
 ///
-/// Call `deinit(allocator)` with the creating allocator. Checks syntax only.
-pub const ParsedAst = struct {
-    /// Parsed `std.zig.Ast` borrowing `source`.
-    tree: Ast,
-    /// Owned sentinel-terminated Zig source parsed into `tree`.
-    source: [:0]const u8,
-
-    /// Free `tree` and `source` with the allocator that created them.
-    pub fn deinit(self: *ParsedAst, allocator: std.mem.Allocator) void {
-        self.tree.deinit(allocator);
-        allocator.free(self.source);
-        self.* = undefined;
-    }
-};
+/// Reuses `zast.AstContext.OwnedAst`, forwarding its `tree` and `source` fields and its
+/// `deinit(allocator)` and `renderAlloc(allocator)` methods. Checks syntax only.
+pub const ParsedAst = zast.AstContext.OwnedAst;
 
 /// Serialize a valid `.zig`-mode `std.zig.Ast` into a canonical structural S-expression.
 ///
@@ -81,24 +70,28 @@ pub fn renderDescription(allocator: std.mem.Allocator, description: anytype) ![]
 
 /// Emit named declarations into a fresh context, finalize its root, and render.
 ///
-/// Caller owns the returned source slice and must free it with `allocator`.
-/// Temporary AST buffers are cleaned up on both success and failure.
+/// Accepts a value or pointer with `emit(allocator, *zast.AstContext, name, visibility)`.
+/// The name must already be valid Zig identifier spelling. Descriptions may register
+/// multiple root declarations.
+///
+/// ### Ownership and errors
+///
+/// Uses `AstContext.init`, `emitChecked`, and `finishOwned`. The returned source belongs
+/// to the caller and must be freed with `allocator`. Allocation and emission errors
+/// propagate; temporary AST buffers are cleaned up on both success and failure.
 pub fn renderNamedDescription(
     allocator: std.mem.Allocator,
     description: anytype,
     name: []const u8,
     visibility: zast.Declaration.Visibility,
 ) ![]u8 {
-    var context: zast.AstContext = .{};
+    var context = try zast.AstContext.init(allocator);
     defer context.deinit(allocator);
-    _ = try context.addNode(allocator, .root, 0, undefined);
-    try description.emit(allocator, &context, name, visibility);
+    try context.emitChecked(allocator, description, name, visibility);
 
-    var tree = try context.finish(allocator);
-    const owned_source = tree.source;
-    defer allocator.free(owned_source);
-    defer tree.deinit(allocator);
-    return tree.renderAlloc(allocator);
+    var owned = try context.finishOwned(allocator);
+    defer owned.deinit(allocator);
+    return owned.renderAlloc(allocator);
 }
 
 /// Copy `rendered` into a zero-terminated slice, parse as Zig, and reject syntax errors.

@@ -2,51 +2,446 @@
 //!
 //! ## Coverage
 //!
-//! - Empty files and files containing one named declaration.
-//! - Root declaration counts, the EOF token, and the source's zero sentinel.
-//! - Rendering after context cleanup, with the expected source checked exactly.
-//! - Separate release of the finished tree and its borrowed source buffer.
-//! - Cleanup at every injected allocation failure.
+//! - Empty and populated files on both legacy `.{}` + `finish` and checked
+//!   `init` + `emitChecked` + `finishOwned` paths.
+//! - Root and `.eof` validation (`MissingRootNode`, `InvalidRootNode`, `InvalidLifecycle`).
+//! - Fail-closed lifecycle poisoning after failed `emitChecked` or `finishOwned`,
+//!   plus repeat-finalization and post-finalization rejections.
+//! - Missing token spelling checks without buffer mutation.
+//! - Isolated `u32` and sentinel overflow bounds (`checkedEnd`, `checkedSourceEnd`).
+//! - `ChildNodes` sentinel fill on mid-child failure and sequential child emission.
+//! - Centralized error-set exports (`zast.IndexError`, `ContextError`, `EnumError`,
+//!   `UnionError`, `FunctionError`, `StructError`, `DescriptorError`, `Error`).
+//! - Separate and unified `OwnedAst` cleanup at every injected allocation failure.
 //!
 //! ## Allocation setup
 //!
-//! The scenario disables allocator resizing to force owned-slice fallbacks.
-//! This makes allocation-failure coverage deterministic without changing the
-//! production context's allocator behavior.
+//! Allocation scenarios set `resize_fail_index = 0` to disable allocator
+//! resizing and force owned-slice fallbacks. This makes allocation-failure
+//! coverage deterministic without changing `AstContext` allocation behavior.
 //!
 //! Run `zig build test` from the `zast` directory.
 
 const std = @import("std");
+const testing = std.testing;
 const zast = @import("zast");
+const helpers = @import("helpers.zig");
+const AstContext = zast.AstContext;
 
-fn finishAllocationScenario(backing_allocator: std.mem.Allocator, emit_declaration: bool) !void {
-    // Force owned-slice fallbacks so every allocation can fail deterministically.
-    var allocator_state = std.testing.FailingAllocator.init(backing_allocator, .{ .resize_fail_index = 0 });
-    const allocator = allocator_state.allocator();
-    var tree = finished: {
-        var context: zast.AstContext = .{};
-        defer context.deinit(allocator);
-        _ = try context.addNode(allocator, .root, 0, undefined);
-        if (emit_declaration) {
-            const declaration: zast.Declaration = .{ .value = .{ .integer_literal = "42" } };
-            try declaration.emit(allocator, &context, "answer", .public);
-        }
-        break :finished try context.finish(allocator);
-    };
-    const source = tree.source;
-    defer allocator.free(source);
-    defer tree.deinit(allocator);
+const answer_declaration: zast.Declaration = .{
+    .value = .{ .integer_literal = "42" },
+};
 
-    try std.testing.expectEqual(@as(usize, @intFromBool(emit_declaration)), tree.rootDecls().len);
-    try std.testing.expectEqual(.eof, tree.tokens.items(.tag)[tree.tokens.len - 1]);
-    try std.testing.expectEqual(@as(u8, 0), source[source.len]);
-    const rendered = try tree.renderAlloc(allocator);
-    defer allocator.free(rendered);
-    try std.testing.expectEqualStrings(if (emit_declaration) "pub const answer = 42;\n" else "", rendered);
+// Emits one token and node before failing to test mid-emission context poisoning.
+const FailingEmitter = struct {
+    pub fn emit(
+        _: @This(),
+        allocator: std.mem.Allocator,
+        context: *AstContext,
+        _: []const u8,
+        _: zast.Declaration.Visibility,
+    ) !void {
+        const keyword_token = try context.token(allocator, .keyword_const, null);
+        _ = try context.addNode(allocator, .identifier, keyword_token, undefined);
+        return error.InjectedFailure;
+    }
+};
+
+// Verifies a `.failed` or `.finalized` context rejects all mutating/finalizing calls.
+fn expectPoisonedOrFinalized(
+    allocator: std.mem.Allocator,
+    context: *AstContext,
+    expected_state: AstContext.LifecycleState,
+) !void {
+    const token_before = context.tokens.len;
+    const extra_before = context.extra_data.items.len;
+    const one_stmt_block: zast.Block = .{ .statements = &.{.{ .return_value = null }} };
+
+    try testing.expectEqual(expected_state, context.state);
+    try testing.expectError(error.InvalidLifecycle, context.finishOwned(allocator));
+    try testing.expectError(error.InvalidLifecycle, context.finish(allocator));
+    try testing.expectError(
+        error.InvalidLifecycle,
+        context.emitChecked(allocator, answer_declaration, "answer", .public),
+    );
+    try testing.expectError(
+        error.InvalidLifecycle,
+        context.addNode(allocator, .identifier, 0, undefined),
+    );
+    try testing.expectError(error.InvalidLifecycle, context.token(allocator, .semicolon, null));
+    try testing.expectError(error.InvalidLifecycle, context.addExtra(allocator, &.{1}));
+    try testing.expectError(
+        error.InvalidLifecycle,
+        context.addDeclaration(allocator, @fromBackingInt(1)),
+    );
+    try testing.expectError(error.InvalidLifecycle, one_stmt_block.emit(allocator, context));
+    try testing.expectEqual(token_before, context.tokens.len);
+    try testing.expectEqual(extra_before, context.extra_data.items.len);
+    try testing.expectEqual(expected_state, context.state);
 }
 
-test "finish transfers empty and populated trees and cleans up allocation failures" {
-    for ([_]bool{ false, true }) |emit_declaration| {
-        try std.testing.checkAllAllocationFailures(std.testing.allocator, finishAllocationScenario, .{emit_declaration});
+// Checks root count, `.eof`, NUL terminator, raw token parity, and formatted output.
+fn verifyTreeAndSource(
+    allocator: std.mem.Allocator,
+    tree: *const std.zig.Ast,
+    source: [:0]const u8,
+    emit_declaration: bool,
+) !void {
+    try testing.expectEqual(@as(usize, @intFromBool(emit_declaration)), tree.rootDecls().len);
+    try testing.expectEqual(.eof, tree.tokens.items(.tag)[tree.tokens.len - 1]);
+    try testing.expectEqual(@as(u8, 0), source[source.len]);
+
+    const expected: [:0]const u8 = if (emit_declaration) "pub const answer = 42;\n" else "";
+    if (emit_declaration) {
+        try helpers.expectConstructedAst(allocator, tree, expected);
+    } else {
+        const rendered = try tree.renderAlloc(allocator);
+        defer allocator.free(rendered);
+        try testing.expectEqualStrings(expected, rendered);
+    }
+}
+
+// Exercises legacy `finish` or checked `finishOwned` under injected allocation failures.
+fn finishAllocationScenario(
+    backing_allocator: std.mem.Allocator,
+    checked_api: bool,
+    emit_declaration: bool,
+) !void {
+    // Force owned-slice fallbacks so every allocation can fail deterministically.
+    var allocator_state = testing.FailingAllocator.init(
+        backing_allocator,
+        .{ .resize_fail_index = 0 },
+    );
+    const allocator = allocator_state.allocator();
+
+    if (checked_api) {
+        var owned = finished_blk: {
+            var context = try AstContext.init(allocator);
+            defer context.deinit(allocator);
+            if (emit_declaration) {
+                try context.emitChecked(allocator, answer_declaration, "answer", .public);
+            }
+            break :finished_blk try context.finishOwned(allocator);
+        };
+        defer owned.deinit(allocator);
+        try verifyTreeAndSource(allocator, &owned.tree, owned.source, emit_declaration);
+    } else {
+        var tree = finished_blk: {
+            var context: AstContext = .{};
+            defer context.deinit(allocator);
+            _ = try context.addNode(allocator, .root, 0, undefined);
+            if (emit_declaration) {
+                try answer_declaration.emit(allocator, &context, "answer", .public);
+            }
+            break :finished_blk try context.finish(allocator);
+        };
+        const source = tree.source;
+        defer allocator.free(source);
+        defer tree.deinit(allocator);
+        try verifyTreeAndSource(allocator, &tree, source, emit_declaration);
+    }
+}
+
+test "legacy finish and checked finishOwned handle empty/populated trees and OOM sweeps" {
+    for ([_]bool{ false, true }) |checked_api| {
+        for ([_]bool{ false, true }) |emit_declaration| {
+            try testing.checkAllAllocationFailures(
+                testing.allocator,
+                finishAllocationScenario,
+                .{ checked_api, emit_declaration },
+            );
+        }
+    }
+}
+
+test "root, duplicate root, declaration root, and trailing eof guards" {
+    const allocator = testing.allocator;
+
+    var empty_context: AstContext = .{};
+    defer empty_context.deinit(allocator);
+    try testing.expectError(
+        error.MissingRootNode,
+        empty_context.emitChecked(allocator, answer_declaration, "answer", .public),
+    );
+    try testing.expectEqual(AstContext.LifecycleState.building, empty_context.state);
+    try testing.expectError(error.MissingRootNode, empty_context.finishOwned(allocator));
+    try testing.expectError(error.MissingRootNode, empty_context.finish(allocator));
+
+    var non_root_context: AstContext = .{};
+    defer non_root_context.deinit(allocator);
+    _ = try non_root_context.addNode(allocator, .identifier, 0, undefined);
+    try testing.expectError(
+        error.InvalidRootNode,
+        non_root_context.emitChecked(allocator, answer_declaration, "answer", .public),
+    );
+    try testing.expectError(error.InvalidRootNode, non_root_context.finishOwned(allocator));
+
+    var ready_context = try AstContext.init(allocator);
+    defer ready_context.deinit(allocator);
+    try testing.expectError(
+        error.InvalidRootNode,
+        ready_context.addNode(allocator, .root, 0, undefined),
+    );
+    try testing.expectError(error.InvalidRootNode, ready_context.addDeclaration(allocator, .root));
+
+    _ = try ready_context.token(allocator, .eof, "");
+    try testing.expectError(error.InvalidLifecycle, ready_context.token(allocator, .eof, ""));
+    try testing.expectError(
+        error.InvalidLifecycle,
+        ready_context.emitChecked(allocator, answer_declaration, "answer", .public),
+    );
+    try testing.expectError(error.InvalidLifecycle, ready_context.finishOwned(allocator));
+}
+
+test "repeat finalization and failed emitChecked/finishOwned enforce lifecycle state" {
+    const allocator = testing.allocator;
+
+    var finalized_context = try AstContext.init(allocator);
+    defer finalized_context.deinit(allocator);
+    try finalized_context.emitChecked(allocator, answer_declaration, "answer", .public);
+    var owned = try finalized_context.finishOwned(allocator);
+    defer owned.deinit(allocator);
+    try expectPoisonedOrFinalized(allocator, &finalized_context, .finalized);
+
+    var validation_failed = try AstContext.init(allocator);
+    defer validation_failed.deinit(allocator);
+    const invalid_enum: zast.EnumDeclaration = .{ .backing_type = null, .non_exhaustive = true };
+    try testing.expectError(
+        error.MissingBackingType,
+        validation_failed.emitChecked(allocator, invalid_enum, "Status", .public),
+    );
+    try expectPoisonedOrFinalized(allocator, &validation_failed, .failed);
+
+    var partial_failed = try AstContext.init(allocator);
+    defer partial_failed.deinit(allocator);
+    try testing.expectError(
+        error.InjectedFailure,
+        partial_failed.emitChecked(allocator, FailingEmitter{}, "broken", .private),
+    );
+    try testing.expect(partial_failed.nodes.len > 1);
+    try expectPoisonedOrFinalized(allocator, &partial_failed, .failed);
+
+    var oom_context = try AstContext.init(allocator);
+    defer oom_context.deinit(allocator);
+    try oom_context.emitChecked(allocator, answer_declaration, "answer", .public);
+    var failing_state = testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, oom_context.finishOwned(failing_state.allocator()));
+    try expectPoisonedOrFinalized(allocator, &oom_context, .failed);
+}
+
+test "token rejects missing spelling for dynamic tags without mutating buffers" {
+    const allocator = testing.allocator;
+    var context = try AstContext.init(allocator);
+    defer context.deinit(allocator);
+
+    const token_before = context.tokens.len;
+    const source_before = context.source.items.len;
+    for ([_]std.zig.Token.Tag{ .identifier, .number_literal }) |tag| {
+        try testing.expectError(error.MissingTokenSpelling, context.token(allocator, tag, null));
+    }
+    try testing.expectEqual(token_before, context.tokens.len);
+    try testing.expectEqual(source_before, context.source.items.len);
+}
+
+test "checkedEnd and checkedSourceEnd enforce u32 and sentinel bounds" {
+    const Ast = std.zig.Ast;
+    inline for (.{
+        .{ Ast.NodeList, AstContext.max_node_count, @backingInt(Ast.Node.OptionalIndex.none) },
+        .{ Ast.TokenList, AstContext.max_token_count, @backingInt(Ast.OptionalTokenIndex.none) },
+    }) |entry| {
+        comptime {
+            const List = entry[0];
+            const limit: u32 = entry[1];
+            const sentinel_limit: u32 = entry[2];
+            const elem_bytes = List.capacityInBytes(1);
+            std.debug.assert(limit > 0 and limit <= sentinel_limit);
+            if (@sizeOf(usize) >= 8) std.debug.assert(limit == sentinel_limit);
+            const grown = List.growCapacity(limit);
+            _ = std.math.mul(usize, grown, elem_bytes) catch unreachable;
+            if (limit < sentinel_limit) {
+                const over_grown = List.growCapacity(@as(usize, limit) + 1);
+                std.debug.assert(std.math.mul(usize, over_grown, elem_bytes) == error.Overflow);
+            }
+        }
+    }
+
+    for ([_]u32{
+        AstContext.max_node_count,
+        AstContext.max_token_count,
+        AstContext.max_extra_words,
+    }) |limit| {
+        try testing.expectEqual(limit, try AstContext.checkedEnd(limit - 1, 1, limit));
+        try testing.expectError(error.IndexOverflow, AstContext.checkedEnd(limit, 1, limit));
+        try testing.expectError(
+            error.IndexOverflow,
+            AstContext.checkedEnd(std.math.maxInt(usize), 1, limit),
+        );
+    }
+
+    const max_bytes = AstContext.max_source_bytes;
+    const SourceBoundCase = struct {
+        current_len: usize,
+        lexeme_len: usize,
+        tag: std.zig.Token.Tag,
+        expected: ?u32,
+    };
+    for ([_]SourceBoundCase{
+        .{ .current_len = max_bytes - 1, .lexeme_len = 0, .tag = .eof, .expected = max_bytes },
+        .{ .current_len = max_bytes, .lexeme_len = 0, .tag = .eof, .expected = null },
+        .{
+            .current_len = max_bytes - 5,
+            .lexeme_len = 3,
+            .tag = .identifier,
+            .expected = max_bytes,
+        },
+        .{ .current_len = max_bytes - 4, .lexeme_len = 3, .tag = .identifier, .expected = null },
+        .{
+            .current_len = 1,
+            .lexeme_len = std.math.maxInt(usize),
+            .tag = .identifier,
+            .expected = null,
+        },
+    }) |case| {
+        const result = AstContext.checkedSourceEnd(case.current_len, case.lexeme_len, case.tag);
+        if (case.expected) |expected| {
+            try testing.expectEqual(expected, try result);
+        } else {
+            try testing.expectError(error.IndexOverflow, result);
+        }
+    }
+}
+
+test "child slot reservations enforce sentinel fill and sequential emission" {
+    const allocator = testing.allocator;
+    const empty_slot: u32 = @backingInt(std.zig.Ast.Node.OptionalIndex.none);
+
+    var failed_context = try AstContext.init(allocator);
+    defer failed_context.deinit(allocator);
+    const FailingType = struct {
+        pub fn emitType(
+            _: *const @This(),
+            _: std.mem.Allocator,
+            _: *AstContext,
+        ) !std.zig.Ast.Node.Index {
+            return error.InjectedFailure;
+        }
+    };
+    const failing_type: FailingType = .{};
+    const callee: zast.Expression = .{ .identifier = "combine" };
+    const failed_call: zast.Declaration = .{
+        .value = .{ .call = .{
+            .callee = &callee,
+            .arguments = &.{
+                .{ .identifier = "first" },
+                zast.Expression.fromType(&failing_type),
+                .{ .identifier = "third" },
+            },
+        } },
+    };
+
+    try testing.expectError(
+        error.InjectedFailure,
+        failed_context.emitChecked(allocator, failed_call, "broken", .private),
+    );
+    try testing.expectEqual(@as(usize, 3), failed_context.extra_data.items.len);
+    try testing.expect(failed_context.extra_data.items[0] != empty_slot);
+    try testing.expectEqual(empty_slot, failed_context.extra_data.items[1]);
+    try testing.expectEqual(empty_slot, failed_context.extra_data.items[2]);
+    try expectPoisonedOrFinalized(allocator, &failed_context, .failed);
+
+    var valid_context = try AstContext.init(allocator);
+    defer valid_context.deinit(allocator);
+    const three_stmt_fn: zast.FunctionDeclaration = .{
+        .parameters = &.{.{ .name = "value", .type_expression = .{ .identifier = "u32" } }},
+        .return_type = .{ .identifier = "u32" },
+        .body = .{ .statements = &.{
+            .{ .declaration = .{
+                .name = "first",
+                .declaration = .{ .value = .{ .identifier = "value" } },
+            } },
+            .{ .declaration = .{
+                .name = "second",
+                .declaration = .{ .value = .{ .identifier = "first" } },
+            } },
+            .{ .return_value = .{ .identifier = "second" } },
+        } },
+    };
+    try valid_context.emitChecked(allocator, three_stmt_fn, "forward", .public);
+    var owned = try valid_context.finishOwned(allocator);
+    defer owned.deinit(allocator);
+
+    try helpers.expectConstructedAst(
+        allocator,
+        &owned.tree,
+        \\pub fn forward(value: u32) u32 {
+        \\    const first = value;
+        \\    const second = first;
+        \\    return second;
+        \\}
+        ,
+    );
+}
+
+fn ReturnErrorSet(comptime target_fn: anytype) type {
+    return @typeInfo(@typeInfo(@TypeOf(target_fn)).@"fn".return_type.?).error_union.error_set;
+}
+
+fn expectErrorSetNames(comptime ErrorSet: type, expected_names: []const []const u8) !void {
+    const actual_names = @typeInfo(ErrorSet).error_set.error_names.?;
+    try testing.expectEqual(expected_names.len, actual_names.len);
+    for (expected_names) |expected_name| {
+        var match_count: usize = 0;
+        for (actual_names) |actual_name| {
+            if (std.mem.eql(u8, actual_name, expected_name)) match_count += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), match_count);
+    }
+}
+
+test "centralized error sets expose exact domain members and aliases" {
+    try comptime testing.expect(zast.AstContext.Error == zast.ContextError);
+    try comptime testing.expect(ReturnErrorSet(AstContext.checkedEnd) == zast.IndexError);
+    try comptime testing.expect(ReturnErrorSet(AstContext.checkedSourceEnd) == zast.IndexError);
+    try comptime testing.expect(
+        ReturnErrorSet(zast.FunctionDeclaration.validateParameters) == zast.FunctionError,
+    );
+
+    const expected_cases = .{
+        .{ zast.IndexError, &.{"IndexOverflow"} },
+        .{ zast.ContextError, &.{
+            "IndexOverflow",
+            "MissingRootNode",
+            "InvalidRootNode",
+            "InvalidLifecycle",
+            "MissingTokenSpelling",
+        } },
+        .{ zast.EnumError, &.{"MissingBackingType"} },
+        .{ zast.UnionError, &.{"MissingFieldType"} },
+        .{ zast.FunctionError, &.{"MissingParameterName"} },
+        .{ zast.StructError, &.{
+            "MissingFieldType",
+            "NonContiguousFields",
+            "MissingParameterName",
+        } },
+        .{ zast.DescriptorError, &.{
+            "MissingBackingType",
+            "MissingFieldType",
+            "NonContiguousFields",
+            "MissingParameterName",
+        } },
+        .{ zast.Error, &.{
+            "IndexOverflow",
+            "MissingRootNode",
+            "InvalidRootNode",
+            "InvalidLifecycle",
+            "MissingTokenSpelling",
+            "MissingBackingType",
+            "MissingFieldType",
+            "NonContiguousFields",
+            "MissingParameterName",
+        } },
+    };
+    inline for (expected_cases) |error_case| {
+        try expectErrorSetNames(error_case[0], error_case[1]);
     }
 }

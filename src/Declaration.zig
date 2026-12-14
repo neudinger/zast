@@ -99,7 +99,7 @@ pub fn emit(
     visibility: Visibility,
 ) !void {
     const declaration_node = try declaration.emitNode(allocator, context, name, visibility);
-    try context.declarations.append(allocator, @backingInt(declaration_node));
+    try context.addDeclaration(allocator, declaration_node);
 }
 
 /// Emit the declaration and return its node without registering it at root.
@@ -197,5 +197,5 @@ pub fn emitTypeDeclaration(
     const declaration_node = try context.addNode(allocator, .simple_var_decl, declaration_token, .{
         .opt_node_and_opt_node = .{ .none, type_node.toOptional() },
     });
-    try context.declarations.append(allocator, @backingInt(declaration_node));
+    try context.addDeclaration(allocator, declaration_node);
 }

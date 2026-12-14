@@ -710,7 +710,7 @@ pub const Expression = union(enum) {
                         _ = try context.token(allocator, .equal, null);
                     }
                     const value = if (kind == .struct_init) entry.value else entry;
-                    children.set(context, entry_index, try value.emit(allocator, context));
+                    children.appendAssumeCapacity(context, try value.emit(allocator, context));
                 }
                 const trailing = initializer.trailing_comma and entries.len != 0;
                 if (trailing) _ = try context.token(allocator, .comma, null);
@@ -723,16 +723,27 @@ pub const Expression = union(enum) {
                     initializerTag(kind, "_dot", trailing)
                 else
                     initializerTag(kind, "_dot_two", trailing);
-                if (!children.uses_extra) return context.addNode(allocator, node_tag, opening_token, if (type_node) |explicit_type|
-                    (if (kind == .array_init and entries.len != 0)
-                        .{ .node_and_node = .{ explicit_type, children.inline_nodes[0].unwrap().? } }
+                if (!children.uses_extra) {
+                    const node_data: std.zig.Ast.Node.Data = if (type_node) |explicit_type|
+                        (if (kind == .array_init and entries.len != 0)
+                            .{ .node_and_node = .{
+                                explicit_type,
+                                children.inline_nodes[0].unwrap().?,
+                            } }
+                        else
+                            .{ .node_and_opt_node = .{ explicit_type, children.inline_nodes[0] } })
                     else
-                        .{ .node_and_opt_node = .{ explicit_type, children.inline_nodes[0] } })
-                else
-                    .{ .opt_node_and_opt_node = .{ children.inline_nodes[0], children.inline_nodes[1] } });
+                        .{ .opt_node_and_opt_node = .{
+                            children.inline_nodes[0],
+                            children.inline_nodes[1],
+                        } };
+                    return context.addNode(allocator, node_tag, opening_token, node_data);
+                }
                 if (type_node) |explicit_type| {
                     const range_index = try children.appendRange(allocator, context);
-                    return context.addNode(allocator, node_tag, opening_token, .{ .node_and_extra = .{ explicit_type, range_index } });
+                    return context.addNode(allocator, node_tag, opening_token, .{
+                        .node_and_extra = .{ explicit_type, range_index },
+                    });
                 }
                 return context.addNode(allocator, node_tag, opening_token, .{
                     .extra_range = children.range,
@@ -748,13 +759,21 @@ pub const Expression = union(enum) {
                 var children = try ChildNodes.init(allocator, context, invocation.arguments.len, if (is_builtin) 2 else 1);
                 for (invocation.arguments, 0..) |argument, argument_index| {
                     if (argument_index != 0) _ = try context.token(allocator, .comma, null);
-                    children.set(context, argument_index, try argument.emit(allocator, context));
+                    children.appendAssumeCapacity(context, try argument.emit(allocator, context));
                 }
                 _ = try context.token(allocator, .r_paren, null);
-                if (!children.uses_extra) return context.addNode(allocator, if (is_builtin) .builtin_call_two else .call_one, main_token, if (is_builtin)
-                    .{ .opt_node_and_opt_node = .{ children.inline_nodes[0], children.inline_nodes[1] } }
-                else
-                    .{ .node_and_opt_node = .{ callee_node.?, children.inline_nodes[0] } });
+                if (!children.uses_extra) return context.addNode(
+                    allocator,
+                    if (is_builtin) .builtin_call_two else .call_one,
+                    main_token,
+                    if (is_builtin)
+                        .{ .opt_node_and_opt_node = .{
+                            children.inline_nodes[0],
+                            children.inline_nodes[1],
+                        } }
+                    else
+                        .{ .node_and_opt_node = .{ callee_node.?, children.inline_nodes[0] } },
+                );
                 if (is_builtin) return context.addNode(allocator, .builtin_call, main_token, .{
                     .extra_range = children.range,
                 });
