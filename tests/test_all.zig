@@ -3,8 +3,8 @@
 //! ## Run the suite
 //!
 //! Run `zig build test` from the `zast` directory. The build supplies the `zast`
-//! library, JSON example modules, and the actual generated Reading declarations
-//! and operator smoke module.
+//! library, JSON example modules, the generated Reading declarations, and the
+//! generated smoke module.
 //!
 //! ## Coverage map
 //!
@@ -19,6 +19,7 @@
 //! | `test_call_expression.zig` | Ordinary and builtin calls |
 //! | `test_initializer_expression.zig` | Enum literals and value initializers |
 //! | `test_operator_expression.zig` | Binary/unary operators, precedence, and compiled smoke |
+//! | `test_access_expression.zig` | Indexing, slicing, dereference, unwrap, and lvalue smoke |
 //! | `test_type_composition.zig` | Nested and borrowed type descriptions |
 //! | `test_function_declaration.zig` | Parameters, bodies, methods, and error propagation |
 //! | `test_struct_declaration.zig` | Layouts, members, and struct validation |
@@ -47,6 +48,7 @@ test {
     _ = @import("test_call_expression.zig");
     _ = @import("test_initializer_expression.zig");
     _ = @import("test_operator_expression.zig");
+    _ = @import("test_access_expression.zig");
     _ = @import("test_type_composition.zig");
     _ = @import("test_function_declaration.zig");
     _ = @import("test_struct_declaration.zig");

@@ -1,8 +1,8 @@
 //! Composable descriptions for Zig values and types.
 //!
 //! See `Expression` for ownership rules, context setup, and examples covering
-//! precedence, binary and unary operators, compound types, calls, builtins,
-//! and initializers.
+//! precedence, binary and unary operators, indexing and slicing, compound
+//! types, calls, builtins, and initializers.
 
 const std = @import("std");
 const AstContext = @import("AstContext.zig");
@@ -124,6 +124,50 @@ const Token = std.zig.Token;
 /// `.mod` always emits Zig's `%` remainder operator verbatim rather than
 /// rewriting to `@mod` or `@rem`. Legacy `.shift_left`, `.negate`, and
 /// `.address_of` remain equivalent shorthands.
+///
+/// ## Indexing, slicing, dereference, and unwrap
+///
+/// Postfix `.array_access`, `.slice`, `.deref`, and `.unwrap_optional` share
+/// `.suffix` precedence with `.field_access` and `.call`, so chains stay flat
+/// while lower-precedence bases group automatically. Writable forms such as
+/// `.array_access`, `.deref`, and chained targets (for example `data[0..2][0]`
+/// or `maybe.?.*`) work in `Block.Statement.assignment`; a bare `.slice` is a
+/// value expression, not directly assignable. With the context setup above
+/// (assuming `row`, `start`, `end`, `ptr`, and `maybe` exist in scope):
+///
+/// ```zig
+/// const Declaration = @import("zast").Declaration;
+/// const row: Expression = .{ .identifier = "row" };
+/// const index: Expression = .{ .integer_literal = "0" };
+/// const start: Expression = .{ .identifier = "start" };
+/// const end: Expression = .{ .identifier = "end" };
+/// const ptr: Expression = .{ .identifier = "ptr" };
+/// const maybe: Expression = .{ .identifier = "maybe" };
+/// const element: Expression = .{ .array_access = .{ .base = &row, .index = &index } };
+/// const window: Expression = .{ .slice = .{
+///     .base = &row,
+///     .start = &start,
+///     .end = &end,
+///     .sentinel = &index,
+/// } };
+/// const value: Expression = .{ .deref = &ptr };
+/// const unwrapped: Expression = .{ .unwrap_optional = &maybe };
+/// try (Declaration{ .value = element }).emit(allocator, &context, "element", .public);
+/// try (Declaration{ .value = window }).emit(allocator, &context, "window", .public);
+/// try (Declaration{ .value = value }).emit(allocator, &context, "value", .public);
+/// try (Declaration{ .value = unwrapped }).emit(allocator, &context, "unwrapped", .public);
+/// ```
+///
+/// ### Expected output
+///
+/// After finalizing and rendering the context:
+///
+/// ```zig
+/// pub const element = row[0];
+/// pub const window = row[start..end :0];
+/// pub const value = ptr.*;
+/// pub const unwrapped = maybe.?;
+/// ```
 ///
 /// ## Compound types
 ///
@@ -422,6 +466,36 @@ pub const Expression = union(enum) {
         /// Complete identifier spelling after the period; no leading `.`.
         name: []const u8,
     },
+    /// Element indexing `base[index]`, such as `current[offset + 1]` or
+    /// `trace[row][col]`. Chains at `.suffix` precedence and works as a
+    /// writable target in `Block.Statement.assignment`.
+    array_access: struct {
+        /// Indexed expression before `[`, grouped when below `.suffix`.
+        base: *const Expression,
+        /// Index expression inside `[...]`, emitted at `Precedence.lowest`.
+        index: *const Expression,
+    },
+    /// Sub-slice `base[start..]`, `base[start..end]`, `base[start.. :sentinel]`,
+    /// or `base[start..end :sentinel]`. Selects `.slice_open`, `.slice`, or
+    /// `.slice_sentinel` from `end` and `sentinel`.
+    slice: struct {
+        /// Sliced expression before `[`, grouped when below `.suffix`.
+        base: *const Expression,
+        /// Lower bound expression before `..`, emitted at `Precedence.lowest`.
+        start: *const Expression,
+        /// Optional exclusive upper bound after `..`; `null` emits an open slice.
+        /// Dot-leading bounds are grouped automatically so `..` and `.` never
+        /// render as `...`.
+        end: ?*const Expression = null,
+        /// Optional terminator expression after `:`; `null` omits `:sentinel`.
+        sentinel: ?*const Expression = null,
+    },
+    /// Postfix pointer dereference `base.*`. Emits `.period_asterisk` and chains
+    /// at `.suffix` precedence; valid as a writable assignment target.
+    deref: *const Expression,
+    /// Postfix optional unwrap `base.?`. Emits `.period` followed by
+    /// `.question_mark` and chains at `.suffix` precedence.
+    unwrap_optional: *const Expression,
     /// Named initializer `.{ .required = true }` or `Options{ .required = true }`.
     /// This constructs a value, including a tagged-union payload, not a type.
     struct_init: struct {
@@ -717,7 +791,8 @@ pub const Expression = union(enum) {
         /// `E!T`). Borrowed type emitters use this conservatively: e.g. a function
         /// type's return type must not consume a following member access or call.
         type_prefix,
-        /// Ordinary calls and member access, such as `read().value`.
+        /// Calls, member access, indexing, slicing, dereference, and optional
+        /// unwrap, such as `read()[0].value.*.?`.
         suffix,
         /// Literals, identifiers, inferred initializers, builtins, and grouped expressions.
         primary,
@@ -740,7 +815,7 @@ pub const Expression = union(enum) {
             .error_union_type,
             .type_description,
             => .type_prefix,
-            .field_access, .call => .suffix,
+            .field_access, .array_access, .slice, .deref, .unwrap_optional, .call => .suffix,
             inline .struct_init,
             .array_init,
             => |initializer| if (initializer.type_expression != null) .initializer else .primary,
@@ -840,6 +915,22 @@ pub const Expression = union(enum) {
     fn initializerTag(comptime kind: std.meta.Tag(Expression), comptime suffix: []const u8, trailing: bool) std.zig.Ast.Node.Tag {
         const tag_name = @tagName(kind) ++ suffix;
         return if (trailing) @field(std.zig.Ast.Node.Tag, tag_name ++ "_comma") else @field(std.zig.Ast.Node.Tag, tag_name);
+    }
+
+    /// Report whether emitting `expression` starts with a `.` token that Zig's
+    /// slice renderer could merge with a preceding `..` into `...`.
+    fn startsWithPeriod(expression: Expression) bool {
+        return switch (expression) {
+            .enum_literal => true,
+            inline .struct_init, .array_init => |init_expr| init_expr.type_expression == null or
+                init_expr.type_expression.?.startsWithPeriod(),
+            inline .binary, .shift_left => |operands| operands.left.startsWithPeriod(),
+            .error_union_type => |error_union| error_union.error_set.startsWithPeriod(),
+            inline .field_access, .array_access, .slice => |access| access.base.startsWithPeriod(),
+            .deref, .unwrap_optional => |operand| operand.startsWithPeriod(),
+            .call => |invocation| invocation.callee.startsWithPeriod(),
+            else => false,
+        };
     }
 
     /// Return the underlying binary operator for `.binary` and legacy `.shift_left`.
@@ -1026,13 +1117,68 @@ pub const Expression = union(enum) {
                     .node_and_node = .{ left_node, right_node },
                 });
             },
-            .field_access => |access| {
-                const base_node = try emitAtPrecedence(access.base.*, allocator, context, .suffix);
+            inline .field_access, .unwrap_optional => |payload, kind| {
+                const base = if (kind == .field_access) payload.base.* else payload.*;
+                const base_node = try emitAtPrecedence(base, allocator, context, .suffix);
                 const period_token = try context.token(allocator, .period, null);
-                const member_token = try context.token(allocator, .identifier, access.name);
-                return context.addNode(allocator, .field_access, period_token, .{
-                    .node_and_token = .{ base_node, member_token },
+                const trailing = try context.token(
+                    allocator,
+                    if (kind == .field_access) .identifier else .question_mark,
+                    if (kind == .field_access) payload.name else null,
+                );
+                const tag = @field(Ast.Node.Tag, @tagName(kind));
+                return context.addNode(allocator, tag, period_token, .{
+                    .node_and_token = .{ base_node, trailing },
                 });
+            },
+            inline .array_access, .slice => |access, kind| {
+                const base_node = try emitAtPrecedence(access.base.*, allocator, context, .suffix);
+                const opening_token = try context.token(allocator, .l_bracket, null);
+                const first = if (kind == .array_access) access.index else access.start;
+                const first_node = try first.emit(allocator, context);
+                if (kind == .array_access) {
+                    _ = try context.token(allocator, .r_bracket, null);
+                    return context.addNode(allocator, .array_access, opening_token, .{
+                        .node_and_node = .{ base_node, first_node },
+                    });
+                }
+                _ = try context.token(allocator, .ellipsis2, null);
+                const end_node: Ast.Node.OptionalIndex = if (access.end) |end|
+                    (try emitWithGrouping(
+                        end.*,
+                        allocator,
+                        context,
+                        end.startsWithPeriod(),
+                    )).toOptional()
+                else
+                    .none;
+                const sent_node = try emitOptional(
+                    access.sentinel,
+                    allocator,
+                    context,
+                    &.{.colon},
+                    &.{},
+                );
+                _ = try context.token(allocator, .r_bracket, null);
+                // Slice stores (start, end); SliceSentinel stores (start, opt_end, sentinel).
+                const extra_words: []const u32 = if (sent_node.unwrap()) |sentinel|
+                    &.{ @backingInt(first_node), @backingInt(end_node), @backingInt(sentinel) }
+                else if (end_node.unwrap()) |end|
+                    &.{ @backingInt(first_node), @backingInt(end) }
+                else
+                    return context.addNode(allocator, .slice_open, opening_token, .{
+                        .node_and_node = .{ base_node, first_node },
+                    });
+                const extra_index = try context.addExtra(allocator, extra_words);
+                const tag: Ast.Node.Tag = if (sent_node != .none) .slice_sentinel else .slice;
+                return context.addNode(allocator, tag, opening_token, .{
+                    .node_and_extra = .{ base_node, extra_index },
+                });
+            },
+            .deref => |operand| {
+                const base_node = try emitAtPrecedence(operand.*, allocator, context, .suffix);
+                const deref_token = try context.token(allocator, .period_asterisk, null);
+                return context.addNode(allocator, .deref, deref_token, .{ .node = base_node });
             },
             inline .struct_init, .array_init => |initializer, kind| {
                 const type_node: ?std.zig.Ast.Node.Index = if (initializer.type_expression) |type_expression|

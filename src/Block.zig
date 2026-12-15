@@ -80,7 +80,8 @@ pub const Statement = union(enum) {
     /// Example: `.{ .assignment = .{ .target = .{ .identifier = "count" },
     /// .value = .{ .integer_literal = "42" } } }` emits `count = 42;`.
     assignment: struct {
-        /// Writable expression, such as a local variable or a field access.
+        /// Writable expression, such as a local variable, field access, array
+        /// index, pointer dereference, or unwrapped optional.
         target: Expression,
         /// New value, which can include a call or a `try` expression.
         value: Expression,

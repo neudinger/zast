@@ -77,21 +77,20 @@ pub fn build(builder: *Build) void {
         "reading.zig",
     );
     host_options.imports = &.{.{ .name = "zast", .module = host_zast }};
-    const operator_smoke_source = generateHostSource(
+    const smoke_source = generateHostSource(
         builder,
-        "zast-operator-smoke",
-        builder.path("tests/generate_operator_smoke.zig"),
+        "zast-test-smoke",
+        builder.path("tests/generate_smoke.zig"),
         host_options,
-        "operator_smoke.zig",
+        "test_smoke.zig",
     );
-    const operator_smoke = module(builder, operator_smoke_source, options);
     var test_options = options;
     test_options.imports = &.{
         .{ .name = "zast", .module = zast },
         .{ .name = "reflection", .module = reflection },
         .{ .name = "flatbuf_json", .module = flatbuf_json },
         .{ .name = "generated_reading", .module = module(builder, reading_source, options) },
-        .{ .name = "generated_operator_smoke", .module = operator_smoke },
+        .{ .name = "generated_smoke", .module = module(builder, smoke_source, options) },
     };
     const tests = builder.addTest(.{
         .root_module = module(builder, builder.path("tests/test_all.zig"), test_options),

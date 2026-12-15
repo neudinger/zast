@@ -10,14 +10,14 @@
 //! - All 4 `TypeExpr` annotation paths (`Declaration`, `Field`, `FunctionDeclaration.Parameter`,
 //!   and function return types) plus local block declarations and ungrouped normal types.
 //! - Monotonic `Expression.Precedence` ordering and `Precedence.lowest`.
-//! - Runtime behavioral assertions against the compiled `generated_operator_smoke` module.
+//! - Runtime behavioral assertions against the compiled `generated_smoke` module.
 //! - Deterministic allocation-failure cleanup (`resize_fail_index = 0`) over a deeply
 //!   nested multi-tier operator tree.
 //!
 //! ## Running
 //!
 //! Run `zig build test` from `zast` via `test_all.zig`. Syntax tests isolate grammar and
-//! grouping with intentionally unresolved identifiers; `generated_operator_smoke` verifies
+//! grouping with intentionally unresolved identifiers; `generated_smoke` verifies
 //! compiled runtime semantics separately.
 
 const std = @import("std");
@@ -26,7 +26,7 @@ const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const Token = std.zig.Token;
 const zast = @import("zast");
-const generated_operator_smoke = @import("generated_operator_smoke");
+const generated_smoke = @import("generated_smoke");
 const helpers = @import("helpers.zig");
 const AstContext = zast.AstContext;
 const OwnedAst = AstContext.OwnedAst;
@@ -815,7 +815,7 @@ test "Expression.Precedence ordering is strictly monotonic across all twelve tie
 }
 
 test "generated operator smoke module compiles and evaluates precedence accurately" {
-    const smoke = generated_operator_smoke;
+    const smoke = generated_smoke;
     try testing.expectEqual(@as(i64, 8), smoke.subRight(10, 4, 2));
     try testing.expectEqual(@as(i64, 4), smoke.subLeft(10, 4, 2));
     try testing.expect(smoke.subRight(10, 4, 2) != smoke.subLeft(10, 4, 2));
