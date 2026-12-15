@@ -1,11 +1,14 @@
 //! Composable descriptions for Zig values and types.
 //!
 //! See `Expression` for ownership rules, context setup, and examples covering
-//! precedence, compound types, calls, builtins, and initializers.
+//! precedence, binary and unary operators, compound types, calls, builtins,
+//! and initializers.
 
 const std = @import("std");
 const AstContext = @import("AstContext.zig");
 const ChildNodes = @import("ChildNodes.zig");
+const Ast = std.zig.Ast;
+const Token = std.zig.Token;
 
 /// A borrowed, acyclic description of a Zig value expression or type expression.
 ///
@@ -60,6 +63,67 @@ const ChildNodes = @import("ChildNodes.zig");
 /// ```zig
 /// -(1 << 4)
 /// ```
+///
+/// ## Binary and unary operators
+///
+/// General `.binary` and `.unary` expressions cover the operators listed in
+/// `BinaryOperator` and `UnaryOperator` (excluding `orelse`, `catch`, and
+/// `try`, which uses `.@"try"`), inserting parentheses when needed to preserve
+/// precedence, associativity, non-chainable comparisons, and mixed bitwise
+/// chains. With the context setup above:
+///
+/// ```zig
+/// const Declaration = @import("zast").Declaration;
+/// const left: Expression = .{ .identifier = "left" };
+/// const middle: Expression = .{ .identifier = "middle" };
+/// const right: Expression = .{ .identifier = "right" };
+/// const difference: Expression = .{ .binary = .{
+///     .operator = .sub,
+///     .left = &middle,
+///     .right = &right,
+/// } };
+/// const right_nested: Expression = .{ .binary = .{
+///     .operator = .sub,
+///     .left = &left,
+///     .right = &difference,
+/// } };
+/// const masked: Expression = .{ .binary = .{
+///     .operator = .bit_and,
+///     .left = &left,
+///     .right = &middle,
+/// } };
+/// const inverted: Expression = .{ .unary = .{
+///     .operator = .bit_not,
+///     .operand = &right,
+/// } };
+/// const combined: Expression = .{ .binary = .{
+///     .operator = .bit_or,
+///     .left = &masked,
+///     .right = &inverted,
+/// } };
+/// const remainder: Expression = .{ .binary = .{
+///     .operator = .mod,
+///     .left = &left,
+///     .right = &right,
+/// } };
+/// try (Declaration{ .value = right_nested }).emit(allocator, &context, "difference", .public);
+/// try (Declaration{ .value = combined }).emit(allocator, &context, "combined", .public);
+/// try (Declaration{ .value = remainder }).emit(allocator, &context, "remainder", .public);
+/// ```
+///
+/// ### Expected output
+///
+/// After finalizing and rendering the context:
+///
+/// ```zig
+/// pub const difference = left - (middle - right);
+/// pub const combined = (left & middle) | ~right;
+/// pub const remainder = left % right;
+/// ```
+///
+/// `.mod` always emits Zig's `%` remainder operator verbatim rather than
+/// rewriting to `@mod` or `@rem`. Legacy `.shift_left`, `.negate`, and
+/// `.address_of` remain equivalent shorthands.
 ///
 /// ## Compound types
 ///
@@ -241,6 +305,14 @@ pub const Expression = union(enum) {
         emit_type: *const fn (*const anyopaque, std.mem.Allocator, *AstContext) anyerror!std.zig.Ast.Node.Index,
     },
 
+    /// Prefix unary expression `op operand` for any `UnaryOperator`.
+    /// Operands below `.prefix` precedence are grouped automatically.
+    unary: struct {
+        /// Prefix unary operator emitted before `operand`.
+        operator: UnaryOperator,
+        /// Borrowed operand expression, grouped automatically when needed.
+        operand: *const Expression,
+    },
     /// `-operand`; the child is grouped automatically when needed.
     negate: *const Expression,
     /// Pointer value `&value`; the child must be addressable in generated Zig.
@@ -325,6 +397,17 @@ pub const Expression = union(enum) {
         /// Borrowed expression resolving to the success payload type.
         payload_type: *const Expression,
     },
+    /// Binary expression `left op right` for any `BinaryOperator`.
+    /// Operands are grouped automatically to preserve precedence, associativity,
+    /// non-chainable comparisons, and mixed bitwise chains.
+    binary: struct {
+        /// Binary operator emitted between `left` and `right`.
+        operator: BinaryOperator,
+        /// Borrowed left-hand operand expression, grouped automatically when needed.
+        left: *const Expression,
+        /// Borrowed right-hand operand expression, grouped automatically when needed.
+        right: *const Expression,
+    },
     /// `left << right`, with automatic grouping of nested operands.
     shift_left: struct {
         /// Value expression to shift.
@@ -385,6 +468,149 @@ pub const Expression = union(enum) {
     },
     /// Explicit `(expression)` even when precedence would not require grouping.
     grouped: *const Expression,
+
+    /// Zig binary operator connecting two expressions in `Expression.binary`.
+    ///
+    /// Variant names match `std.zig.Ast.Node.Tag` one-to-one for the 27
+    /// supported `.node_and_node` binary operators (excluding `orelse` and
+    /// `catch`). Use `precedence` to inspect grouping strength.
+    pub const BinaryOperator = enum {
+        /// Logical OR (`left or right`).
+        bool_or,
+        /// Logical AND (`left and right`).
+        bool_and,
+        /// Equality comparison (`left == right`); non-chainable without grouping.
+        equal_equal,
+        /// Inequality comparison (`left != right`); non-chainable without grouping.
+        bang_equal,
+        /// Less-than comparison (`left < right`); non-chainable without grouping.
+        less_than,
+        /// Less-than-or-equal comparison (`left <= right`); non-chainable without grouping.
+        less_or_equal,
+        /// Greater-than comparison (`left > right`); non-chainable without grouping.
+        greater_than,
+        /// Greater-than-or-equal comparison (`left >= right`); non-chainable without grouping.
+        greater_or_equal,
+        /// Bitwise AND (`left & right`).
+        bit_and,
+        /// Bitwise exclusive OR (`left ^ right`).
+        bit_xor,
+        /// Bitwise OR (`left | right`).
+        bit_or,
+        /// Left bit shift (`left << right`).
+        shl,
+        /// Saturating left bit shift (`left <<| right`).
+        shl_sat,
+        /// Right bit shift (`left >> right`).
+        shr,
+        /// Addition (`left + right`).
+        add,
+        /// Subtraction (`left - right`).
+        sub,
+        /// Wrapping addition (`left +% right`).
+        add_wrap,
+        /// Wrapping subtraction (`left -% right`).
+        sub_wrap,
+        /// Saturating addition (`left +| right`).
+        add_sat,
+        /// Saturating subtraction (`left -| right`).
+        sub_sat,
+        /// Compile-time array concatenation (`left ++ right`).
+        array_cat,
+        /// Multiplication (`left * right`).
+        mul,
+        /// Division (`left / right`).
+        div,
+        /// Remainder (`left % right`); emits Zig's `%` operator verbatim and never
+        /// rewrites to `@mod` or `@rem`.
+        mod,
+        /// Wrapping multiplication (`left *% right`).
+        mul_wrap,
+        /// Saturating multiplication (`left *| right`).
+        mul_sat,
+        /// Error-set union (`ErrorA || ErrorB`).
+        merge_error_sets,
+
+        /// Return the `Precedence` tier used to group this operator's operands.
+        pub fn precedence(operator: BinaryOperator) Precedence {
+            return operator.metadata()[1];
+        }
+
+        fn tokenTag(operator: BinaryOperator) Token.Tag {
+            return operator.metadata()[0];
+        }
+
+        fn nodeTag(operator: BinaryOperator) Ast.Node.Tag {
+            return switch (operator) {
+                inline else => |tag| @field(Ast.Node.Tag, @tagName(tag)),
+            };
+        }
+
+        fn metadata(operator: BinaryOperator) struct { Token.Tag, Precedence } {
+            return switch (operator) {
+                .bool_or => .{ .keyword_or, .bool_or },
+                .bool_and => .{ .keyword_and, .bool_and },
+                .equal_equal => .{ .equal_equal, .comparison },
+                .bang_equal => .{ .bang_equal, .comparison },
+                .less_than => .{ .angle_bracket_left, .comparison },
+                .less_or_equal => .{ .angle_bracket_left_equal, .comparison },
+                .greater_than => .{ .angle_bracket_right, .comparison },
+                .greater_or_equal => .{ .angle_bracket_right_equal, .comparison },
+                .bit_and => .{ .ampersand, .bitwise },
+                .bit_xor => .{ .caret, .bitwise },
+                .bit_or => .{ .pipe, .bitwise },
+                .shl => .{ .angle_bracket_angle_bracket_left, .shift },
+                .shl_sat => .{ .angle_bracket_angle_bracket_left_pipe, .shift },
+                .shr => .{ .angle_bracket_angle_bracket_right, .shift },
+                .add => .{ .plus, .addition },
+                .sub => .{ .minus, .addition },
+                .add_wrap => .{ .plus_percent, .addition },
+                .sub_wrap => .{ .minus_percent, .addition },
+                .add_sat => .{ .plus_pipe, .addition },
+                .sub_sat => .{ .minus_pipe, .addition },
+                .array_cat => .{ .plus_plus, .addition },
+                .mul => .{ .asterisk, .multiplication },
+                .div => .{ .slash, .multiplication },
+                .mod => .{ .percent, .multiplication },
+                .mul_wrap => .{ .asterisk_percent, .multiplication },
+                .mul_sat => .{ .asterisk_pipe, .multiplication },
+                .merge_error_sets => .{ .pipe_pipe, .multiplication },
+            };
+        }
+    };
+
+    /// Zig value prefix unary operator applied to one expression in `Expression.unary`.
+    ///
+    /// Variant names match `std.zig.Ast.Node.Tag` one-to-one for the five
+    /// supported value prefix unary operators; use `.@"try"` for `try`.
+    pub const UnaryOperator = enum {
+        /// Arithmetic negation (`-operand`).
+        negation,
+        /// Wrapping arithmetic negation (`-%operand`).
+        negation_wrap,
+        /// Boolean negation (`!operand`).
+        bool_not,
+        /// Bitwise NOT (`~operand`).
+        bit_not,
+        /// Address-of (`&operand`); the operand must be addressable in generated Zig.
+        address_of,
+
+        fn tokenTag(operator: UnaryOperator) Token.Tag {
+            return switch (operator) {
+                .negation => .minus,
+                .negation_wrap => .minus_percent,
+                .bool_not => .bang,
+                .bit_not => .tilde,
+                .address_of => .ampersand,
+            };
+        }
+
+        fn nodeTag(operator: UnaryOperator) Ast.Node.Tag {
+            return switch (operator) {
+                inline else => |tag| @field(Ast.Node.Tag, @tagName(tag)),
+            };
+        }
+    };
 
     /// A borrowed `.name = value` assignment inside a struct/union initializer.
     ///
@@ -468,30 +694,65 @@ pub const Expression = union(enum) {
     /// Binding strength of the supported expression forms, weakest to strongest.
     /// Used internally for grouping; ordinary callers can just use `emit`.
     pub const Precedence = enum(u8) {
-        /// Binary left shift, `left << right`.
+        /// Logical OR, `left or right`.
+        bool_or,
+        /// Logical AND, `left and right`.
+        bool_and,
+        /// Non-chainable comparisons: `==`, `!=`, `<`, `<=`, `>`, and `>=`.
+        comparison,
+        /// Bitwise operators `&`, `^`, and `|`; mixed left chains are grouped.
+        bitwise,
+        /// Bit shifts: `<<`, `<<|`, and `>>` (including legacy `.shift_left`).
         shift,
+        /// Additive operators `+`, `-`, `+%`, `-%`, `+|`, `-|`, and `++`.
+        addition,
+        /// Multiplicative operators `*`, `/`, `%`, `*%`, `*|`, and error-set `||`.
+        multiplication,
         /// Typed `T{ ... }`; group in prefix/type and suffix operands so its
         /// braces cannot attach to a different type or escape a suffix chain.
         initializer,
-        /// Prefix operators and type constructors, including explicit error unions.
-        /// Borrowed type emitters use this conservatively: e.g. a function type's
-        /// return type must not consume a following member access or call.
+        /// Value prefix operators: `-`, `-%`, `!`, `~`, `&`, and `try`.
         prefix,
+        /// Type constructors and explicit error unions (`?T`, `*T`, `[]T`, `[N]T`,
+        /// `E!T`). Borrowed type emitters use this conservatively: e.g. a function
+        /// type's return type must not consume a following member access or call.
+        type_prefix,
         /// Ordinary calls and member access, such as `read().value`.
         suffix,
         /// Literals, identifiers, inferred initializers, builtins, and grouped expressions.
         primary,
+
+        /// Weakest expression precedence, used as the top-level and grouped floor.
+        pub const lowest: Precedence = .bool_or;
     };
 
     /// Return the binding strength used when placing this expression in a parent.
     /// This is grouping metadata, not a check of the expression's Zig type or validity.
     pub fn precedence(expression: Expression) Precedence {
         return switch (expression) {
+            .binary => |operation| operation.operator.precedence(),
             .shift_left => .shift,
-            .negate, .address_of, .@"try", .optional_type, .array_type, .pointer_type, .slice_type, .error_union_type, .type_description => .prefix,
+            .unary, .negate, .address_of, .@"try" => .prefix,
+            .optional_type,
+            .array_type,
+            .pointer_type,
+            .slice_type,
+            .error_union_type,
+            .type_description,
+            => .type_prefix,
             .field_access, .call => .suffix,
-            inline .struct_init, .array_init => |initializer| if (initializer.type_expression != null) .initializer else .primary,
-            .integer_literal, .string_literal, .char_literal, .identifier, .enum_literal, .error_set_type, .builtin_call, .grouped => .primary,
+            inline .struct_init,
+            .array_init,
+            => |initializer| if (initializer.type_expression != null) .initializer else .primary,
+            .integer_literal,
+            .string_literal,
+            .char_literal,
+            .identifier,
+            .enum_literal,
+            .error_set_type,
+            .builtin_call,
+            .grouped,
+            => .primary,
         };
     }
 
@@ -510,7 +771,30 @@ pub const Expression = union(enum) {
         allocator: std.mem.Allocator,
         context: *AstContext,
     ) anyerror!std.zig.Ast.Node.Index {
-        return emitAtPrecedence(expression, allocator, context, .shift);
+        return emitAtPrecedence(expression, allocator, context, Precedence.lowest);
+    }
+
+    /// Emit this expression in a Zig `TypeExpr` grammar slot, returning its node index.
+    ///
+    /// Enforces `.type_prefix` precedence so lower-precedence expressions (such as
+    /// binary `First || Second`, unary `!T`, or `try getType()`) are grouped in
+    /// parentheses, matching Zig's grammar for variable annotations, container
+    /// fields, function parameters, and function return types.
+    ///
+    /// Adds grouping when needed but no `:`, `,`, or `;`. The enclosing construct
+    /// must attach the returned node in the same context. Pass the context's buffer
+    /// allocator; descriptions remain borrowed only until this call returns.
+    ///
+    /// ### Errors
+    ///
+    /// Propagates allocation errors and borrowed type emitters' validation errors.
+    /// No partial-output rollback; discard the context after an emission failure.
+    pub fn emitTypeExpression(
+        expression: Expression,
+        allocator: std.mem.Allocator,
+        context: *AstContext,
+    ) anyerror!std.zig.Ast.Node.Index {
+        return emitAtPrecedence(expression, allocator, context, .type_prefix);
     }
 
     /// Emit a present optional expression between fixed prefix and suffix tokens.
@@ -558,6 +842,15 @@ pub const Expression = union(enum) {
         return if (trailing) @field(std.zig.Ast.Node.Tag, tag_name ++ "_comma") else @field(std.zig.Ast.Node.Tag, tag_name);
     }
 
+    /// Return the underlying binary operator for `.binary` and legacy `.shift_left`.
+    fn binaryOperator(expression: Expression) ?BinaryOperator {
+        return switch (expression) {
+            .binary => |operation| operation.operator,
+            .shift_left => .shl,
+            else => null,
+        };
+    }
+
     /// Emit an operand, inserting parentheses below its parent's binding strength.
     /// An explicit `.grouped` always emits its own pair of parentheses.
     fn emitAtPrecedence(
@@ -565,17 +858,26 @@ pub const Expression = union(enum) {
         allocator: std.mem.Allocator,
         context: *AstContext,
         minimum_precedence: Precedence,
-    ) anyerror!std.zig.Ast.Node.Index {
-        const grouped_operand: ?Expression = switch (expression) {
-            .grouped => |operand| operand.*,
-            else => if (@backingInt(expression.precedence()) < @backingInt(minimum_precedence))
-                expression
-            else
-                null,
-        };
-        if (grouped_operand) |operand| {
+    ) anyerror!Ast.Node.Index {
+        return emitWithGrouping(
+            expression,
+            allocator,
+            context,
+            @backingInt(expression.precedence()) < @backingInt(minimum_precedence),
+        );
+    }
+
+    /// Emit an expression, wrapping in parentheses when explicit or required by parent.
+    fn emitWithGrouping(
+        expression: Expression,
+        allocator: std.mem.Allocator,
+        context: *AstContext,
+        needs_parens: bool,
+    ) anyerror!Ast.Node.Index {
+        if (expression == .grouped or needs_parens) {
+            const operand = if (expression == .grouped) expression.grouped.* else expression;
             const opening_token = try context.token(allocator, .l_paren, null);
-            const operand_node = try emitAtPrecedence(operand, allocator, context, .shift);
+            const operand_node = try operand.emit(allocator, context);
             const closing_token = try context.token(allocator, .r_paren, null);
             return context.addNode(allocator, .grouped_expression, opening_token, .{
                 .node_and_token = .{ operand_node, closing_token },
@@ -596,24 +898,35 @@ pub const Expression = union(enum) {
                 const main_token = try context.token(allocator, token_tag, spelling);
                 return context.addNode(allocator, node_tag, main_token, undefined);
             },
-            inline .negate, .address_of, .@"try", .optional_type => |operand, kind| {
-                const token_tag: std.zig.Token.Tag, const node_tag: std.zig.Ast.Node.Tag = comptime switch (kind) {
-                    .negate => .{ .minus, .negation },
-                    .address_of => .{ .ampersand, .address_of },
+            inline .unary, .negate, .address_of, .@"try", .optional_type => |payload, kind| {
+                const token_tag: Token.Tag, const node_tag: Ast.Node.Tag = switch (kind) {
+                    .unary => .{ payload.operator.tokenTag(), payload.operator.nodeTag() },
+                    .negate => .{
+                        UnaryOperator.negation.tokenTag(),
+                        UnaryOperator.negation.nodeTag(),
+                    },
+                    .address_of => .{
+                        UnaryOperator.address_of.tokenTag(),
+                        UnaryOperator.address_of.nodeTag(),
+                    },
                     .@"try" => .{ .keyword_try, .@"try" },
                     .optional_type => .{ .question_mark, .optional_type },
                     else => unreachable,
                 };
+                const operand = if (kind == .unary) payload.operand.* else payload.*;
+                const floor: Precedence = if (kind == .optional_type) .type_prefix else .prefix;
                 const operator_token = try context.token(allocator, token_tag, null);
-                const operand_node = try emitAtPrecedence(operand.*, allocator, context, .prefix);
-                return context.addNode(allocator, node_tag, operator_token, .{ .node = operand_node });
+                const operand_node = try emitAtPrecedence(operand, allocator, context, floor);
+                return context.addNode(allocator, node_tag, operator_token, .{
+                    .node = operand_node,
+                });
             },
             .array_type => |array| {
                 const opening_token = try context.token(allocator, .l_bracket, null);
                 const length_node = try array.length.emit(allocator, context);
                 const sentinel_node = try emitOptional(array.sentinel, allocator, context, &.{.colon}, &.{});
                 _ = try context.token(allocator, .r_bracket, null);
-                const child_node = try emitAtPrecedence(array.child_type.*, allocator, context, .prefix);
+                const child_node = try array.child_type.emitTypeExpression(allocator, context);
                 if (sentinel_node.unwrap()) |sentinel| {
                     // ArrayTypeSentinel stores the sentinel and element type, in order.
                     const extra_index = try context.addExtra(allocator, &.{ @backingInt(sentinel), @backingInt(child_node) });
@@ -645,7 +958,10 @@ pub const Expression = union(enum) {
                 const alignment_node = try emitOptional(type_description.alignment, allocator, context, &.{ .keyword_align, .l_paren }, &.{.r_paren});
                 if (type_description.is_const) _ = try context.token(allocator, .keyword_const, null);
                 if (type_description.is_volatile) _ = try context.token(allocator, .keyword_volatile, null);
-                const child_node = try emitAtPrecedence(type_description.child_type.*, allocator, context, .prefix);
+                const child_node = try type_description.child_type.emitTypeExpression(
+                    allocator,
+                    context,
+                );
                 if (sentinel_node != .none and alignment_node != .none) {
                     // PtrType needs three slots: sentinel, alignment, and absent address space.
                     const extra_index = try context.addExtra(allocator, &.{
@@ -672,15 +988,41 @@ pub const Expression = union(enum) {
                     .token_and_token = .{ opening_token, closing_token },
                 });
             },
-            inline .shift_left, .error_union_type => |operands, kind| {
-                const is_shift = kind == .shift_left;
-                const left_operand = if (is_shift) operands.left else operands.error_set;
-                const right_operand = if (is_shift) operands.right else operands.payload_type;
-                const left_node = try emitAtPrecedence(left_operand.*, allocator, context, if (is_shift) .shift else .suffix);
-                const operator_token = try context.token(allocator, if (is_shift) .angle_bracket_angle_bracket_left else .bang, null);
-                // Shifts group a right-hand shift; error unions require a suffix expression on the left.
-                const right_node = try emitAtPrecedence(right_operand.*, allocator, context, .prefix);
-                return context.addNode(allocator, if (is_shift) .shl else .error_union, operator_token, .{
+            .error_union_type => |error_union| {
+                const error_set = try emitAtPrecedence(
+                    error_union.error_set.*,
+                    allocator,
+                    context,
+                    .suffix,
+                );
+                const operator_token = try context.token(allocator, .bang, null);
+                const payload = try error_union.payload_type.emitTypeExpression(allocator, context);
+                return context.addNode(allocator, .error_union, operator_token, .{
+                    .node_and_node = .{ error_set, payload },
+                });
+            },
+            inline .binary, .shift_left => |operands, kind| {
+                const operator: BinaryOperator = if (kind == .binary) operands.operator else .shl;
+                const parent_tier = operator.precedence();
+                const left_tier = operands.left.precedence();
+                const group_same_left = parent_tier == .comparison or
+                    (parent_tier == .bitwise and operands.left.binaryOperator() != operator);
+                const left_needs_parens = @backingInt(left_tier) < @backingInt(parent_tier) or
+                    (left_tier == parent_tier and group_same_left);
+                const left_node = try emitWithGrouping(
+                    operands.left.*,
+                    allocator,
+                    context,
+                    left_needs_parens,
+                );
+                const operator_token = try context.token(allocator, operator.tokenTag(), null);
+                const right_node = try emitWithGrouping(
+                    operands.right.*,
+                    allocator,
+                    context,
+                    @backingInt(operands.right.precedence()) <= @backingInt(parent_tier),
+                );
+                return context.addNode(allocator, operator.nodeTag(), operator_token, .{
                     .node_and_node = .{ left_node, right_node },
                 });
             },
@@ -694,7 +1036,7 @@ pub const Expression = union(enum) {
             },
             inline .struct_init, .array_init => |initializer, kind| {
                 const type_node: ?std.zig.Ast.Node.Index = if (initializer.type_expression) |type_expression|
-                    try emitAtPrecedence(type_expression.*, allocator, context, .prefix)
+                    try type_expression.emitTypeExpression(allocator, context)
                 else
                     null;
                 if (type_node == null) _ = try context.token(allocator, .period, null);

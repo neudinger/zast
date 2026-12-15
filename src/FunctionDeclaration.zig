@@ -252,7 +252,7 @@ pub const Parameter = struct {
             _ = try context.token(allocator, .identifier, name);
             _ = try context.token(allocator, .colon, null);
         }
-        return parameter.type_expression.emit(allocator, context);
+        return parameter.type_expression.emitTypeExpression(allocator, context);
     }
 };
 
@@ -511,7 +511,7 @@ fn emitPrototype(
         children.appendAssumeCapacity(context, try parameter.emit(allocator, context));
     }
     _ = try context.token(allocator, .r_paren, null);
-    const return_node = try self.return_type.emit(allocator, context);
+    const return_node = try self.return_type.emitTypeExpression(allocator, context);
     if (!children.uses_extra) {
         return context.addNode(allocator, .fn_proto_simple, function_token, .{
             .opt_node_and_opt_node = .{ children.inline_nodes[0], return_node.toOptional() },

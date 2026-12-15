@@ -108,9 +108,9 @@ value: ?Expression = null,
 /// and may leave partial output on failure.
 pub fn emit(field_description: Self, allocator: std.mem.Allocator, context: *AstContext) anyerror!std.zig.Ast.Node.Index {
     const field_token = try context.token(allocator, .identifier, field_description.name);
-    const type_node = if (field_description.type_expression) |type_expression| field_type: {
+    const type_node = if (field_description.type_expression) |type_expression| field_type_blk: {
         _ = try context.token(allocator, .colon, null);
-        break :field_type try type_expression.emit(allocator, context);
+        break :field_type_blk try type_expression.emitTypeExpression(allocator, context);
     } else try context.addNode(allocator, .identifier, field_token, undefined);
 
     const value_node = try Expression.emitOptional(field_description.value, allocator, context, &.{.equal}, &.{});

@@ -20,6 +20,18 @@ fn module(builder: *Build, source: Build.LazyPath, options: Module.CreateOptions
     return builder.createModule(configuration);
 }
 
+fn generateHostSource(
+    builder: *Build,
+    name: []const u8,
+    source: Build.LazyPath,
+    host_options: Module.CreateOptions,
+    basename: []const u8,
+) Build.LazyPath {
+    const root_module = module(builder, source, host_options);
+    const executable = builder.addExecutable(.{ .name = name, .root_module = root_module });
+    return builder.addRunArtifact(executable).captureStdOut(.{ .basename = basename });
+}
+
 pub fn build(builder: *Build) void {
     const options: Module.CreateOptions = .{
         .root_source_file = builder.path("src/root.zig"),
@@ -48,29 +60,38 @@ pub fn build(builder: *Build) void {
         .install_subdir = "docs",
     });
 
-    // Only the generator executes on the host; tests compile its actual stdout for the target.
-    const reading_source = reading_source_blk: {
-        var host_options = options;
-        host_options.target = builder.graph.host;
-        const host_zast = module(builder, options.root_source_file.?, host_options);
-        const host_reflection = module(builder, reflection_source, host_options);
-        host_options.imports = &.{
-            .{ .name = "zast", .module = host_zast },
-            .{ .name = "reflection", .module = host_reflection },
-        };
-        const generator = builder.addExecutable(.{
-            .name = "zast-flatbuf-json",
-            .root_module = module(builder, flatbuf_source, host_options),
-        });
-        const generate = builder.addRunArtifact(generator);
-        break :reading_source_blk generate.captureStdOut(.{ .basename = "reading.zig" });
+    // Only the generators execute on the host; tests compile their stdout for the target.
+    var host_options = options;
+    host_options.target = builder.graph.host;
+    const host_zast = builder.createModule(host_options);
+    const host_reflection = module(builder, reflection_source, host_options);
+    host_options.imports = &.{
+        .{ .name = "zast", .module = host_zast },
+        .{ .name = "reflection", .module = host_reflection },
     };
+    const reading_source = generateHostSource(
+        builder,
+        "zast-flatbuf-json",
+        flatbuf_source,
+        host_options,
+        "reading.zig",
+    );
+    host_options.imports = &.{.{ .name = "zast", .module = host_zast }};
+    const operator_smoke_source = generateHostSource(
+        builder,
+        "zast-operator-smoke",
+        builder.path("tests/generate_operator_smoke.zig"),
+        host_options,
+        "operator_smoke.zig",
+    );
+    const operator_smoke = module(builder, operator_smoke_source, options);
     var test_options = options;
     test_options.imports = &.{
         .{ .name = "zast", .module = zast },
         .{ .name = "reflection", .module = reflection },
         .{ .name = "flatbuf_json", .module = flatbuf_json },
         .{ .name = "generated_reading", .module = module(builder, reading_source, options) },
+        .{ .name = "generated_operator_smoke", .module = operator_smoke },
     };
     const tests = builder.addTest(.{
         .root_module = module(builder, builder.path("tests/test_all.zig"), test_options),

@@ -135,7 +135,11 @@ pub fn emitNode(
     const declaration_token = try context.token(allocator, keyword, null);
     _ = try context.token(allocator, .identifier, name);
 
-    const type_node = try Expression.emitOptional(declaration.type_expression, allocator, context, &.{.colon}, &.{});
+    var type_node: Ast.Node.OptionalIndex = .none;
+    if (declaration.type_expression) |type_expression| {
+        _ = try context.token(allocator, .colon, null);
+        type_node = (try type_expression.emitTypeExpression(allocator, context)).toOptional();
+    }
     _ = try context.token(allocator, .equal, null);
     const value_node = try declaration.value.emit(allocator, context);
     _ = try context.token(allocator, .semicolon, null);

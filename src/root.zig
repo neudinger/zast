@@ -33,7 +33,7 @@
 //!
 //! | Component | Use it to describe |
 //! | --- | --- |
-//! | `Expression` | Values, types, calls, and initializers |
+//! | `Expression` | Values, operators, types, calls, and initializers |
 //! | `Field` | A container field and its optional value |
 //! | `Declaration` | A named `const` or `var` binding |
 //! | `EnumDeclaration` | An inferred or explicitly backed enum |
@@ -85,8 +85,14 @@ const errors = @import("errors.zig");
 
 /// Owned AST buffers with checked lifecycle, `OwnedAst` cleanup, and bounds guards.
 pub const AstContext = @import("AstContext.zig");
-/// Borrowed value and type expressions with automatic precedence grouping.
+/// Borrowed value, operator, and type expressions with automatic precedence grouping.
 pub const Expression = @import("Expression.zig").Expression;
+/// Zig binary operators for `Expression.binary` (`Expression.BinaryOperator`),
+/// matching `std.zig.Ast.Node.Tag` names 1:1; `.mod` emits `%` verbatim.
+pub const BinaryOperator = Expression.BinaryOperator;
+/// Zig prefix unary operators for `Expression.unary` (`Expression.UnaryOperator`),
+/// matching `std.zig.Ast.Node.Tag` names 1:1.
+pub const UnaryOperator = Expression.UnaryOperator;
 /// Borrowed field name, optional type, and optional default or enum value.
 pub const Field = @import("Field.zig");
 /// Named const/var bindings, visibility, and shared type declaration emission.
