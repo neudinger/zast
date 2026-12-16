@@ -20,6 +20,7 @@
 //! | `test_initializer_expression.zig` | Enum literals and value initializers |
 //! | `test_operator_expression.zig` | Binary/unary operators, precedence, and compiled smoke |
 //! | `test_access_expression.zig` | Indexing, slicing, dereference, unwrap, and lvalue smoke |
+//! | `test_control_flow.zig` | Block termination, `if`, `for`, `while`, `break`, `continue` |
 //! | `test_type_composition.zig` | Nested and borrowed type descriptions |
 //! | `test_function_declaration.zig` | Parameters, bodies, methods, and error propagation |
 //! | `test_struct_declaration.zig` | Layouts, members, and struct validation |
@@ -49,6 +50,7 @@ test {
     _ = @import("test_initializer_expression.zig");
     _ = @import("test_operator_expression.zig");
     _ = @import("test_access_expression.zig");
+    _ = @import("test_control_flow.zig");
     _ = @import("test_type_composition.zig");
     _ = @import("test_function_declaration.zig");
     _ = @import("test_struct_declaration.zig");

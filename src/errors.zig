@@ -2,11 +2,13 @@
 //!
 //! Define all library error sets here and reference them at each failure site.
 //! The `zast` root module re-exports `IndexError`, `ContextError`, `EnumError`,
-//! `UnionError`, `FunctionError`, `StructError`, `DescriptorError`, and `Error`,
-//! while `AstContext.Error` aliases `ContextError`.
+//! `UnionError`, `FunctionError`, `StructError`, `ControlFlowError`,
+//! `DescriptorError`, and `Error`, while `AstContext.Error` aliases `ContextError`
+//! and `ControlFlow.Error` aliases `ControlFlowError`.
 //!
 //! Descriptor validation errors (`EnumError`, `UnionError`, `FunctionError`,
-//! `StructError`) are checked before a component writes its own syntax.
+//! `StructError`, `ControlFlowError`) are checked before a component writes its
+//! own syntax.
 //! `AstContext` checked paths validate preconditions before mutating and poison
 //! `state` to `.failed` on mid-operation failure. Allocating operations can
 //! additionally return `std.mem.Allocator.Error`.
@@ -55,8 +57,23 @@ pub const StructError = FunctionError || error{
     NonContiguousFields,
 };
 
-/// Combined descriptor validation errors across enum, union, function, and struct builders.
-pub const DescriptorError = EnumError || UnionError || FunctionError || StructError;
+/// Control-flow descriptor validation failures reported before control-flow syntax is emitted.
+pub const ControlFlowError = error{
+    /// A `for` loop has zero inputs (`inputs.len == 0`).
+    EmptyForInputs,
+    /// A `for` loop's capture count does not match its input count (`captures.len != inputs.len`).
+    CaptureCountMismatch,
+    /// An `if` or `while` specifies `else_capture` when `else_body` is `null`.
+    UnexpectedElseCapture,
+    /// A control-flow branch uses a statement kind rejected in that slot: a local declaration
+    /// outside a block (forbidden by Zig), or an unbraced control-flow statement directly in a
+    /// `then` or loop body (a deliberate `zast` restriction against dangling-`else` ambiguity).
+    InvalidBranchStatement,
+};
+
+/// Combined descriptor validation errors across enum, union, function, struct, and control flow.
+pub const DescriptorError =
+    EnumError || UnionError || FunctionError || StructError || ControlFlowError;
 
 /// Combined non-allocation errors reported across `zast` context and descriptor operations.
 ///

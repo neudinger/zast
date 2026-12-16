@@ -7,8 +7,35 @@
 const std = @import("std");
 const AstContext = @import("AstContext.zig");
 const ChildNodes = @import("ChildNodes.zig");
+const ControlFlow = @import("ControlFlow.zig");
 const Ast = std.zig.Ast;
 const Token = std.zig.Token;
+
+/// Emit an expression at `minimum_precedence`, inserting parentheses below that tier.
+/// Package-internal helper shared with `ControlFlow`.
+pub fn emitAtPrecedence(
+    expression: Expression,
+    allocator: std.mem.Allocator,
+    context: *AstContext,
+    minimum_precedence: Expression.Precedence,
+) anyerror!Ast.Node.Index {
+    return expression.emitWithGrouping(
+        allocator,
+        context,
+        @backingInt(expression.precedence()) < @backingInt(minimum_precedence),
+    );
+}
+
+/// Emit an upper bound immediately after `..` (in slices or `for` ranges), grouping
+/// dot-leading expressions so Zig's renderer never merges `..` and `.` into `...`.
+/// Package-internal helper shared with `ControlFlow`.
+pub fn emitRangeBound(
+    expression: Expression,
+    allocator: std.mem.Allocator,
+    context: *AstContext,
+) anyerror!Ast.Node.Index {
+    return expression.emitWithGrouping(allocator, context, expression.startsWithPeriod());
+}
 
 /// A borrowed, acyclic description of a Zig value expression or type expression.
 ///
@@ -542,6 +569,14 @@ pub const Expression = union(enum) {
     },
     /// Explicit `(expression)` even when precedence would not require grouping.
     grouped: *const Expression,
+    /// Value-producing conditional `if (cond) [|val|] then_expr else [|err|] else_expr`.
+    ///
+    /// Both branches are required; borrows `ControlFlow.IfExpression` by pointer
+    /// so ordinary `Expression` values remain compact. Emits at
+    /// `Precedence.control_flow` (below `.bool_or`), grouping automatically inside
+    /// operators, suffix chains, assignment targets, and type slots while keeping
+    /// top-level bindings, assignment values, and `else if` chains flat.
+    @"if": *const ControlFlow.IfExpression,
 
     /// Zig binary operator connecting two expressions in `Expression.binary`.
     ///
@@ -768,6 +803,8 @@ pub const Expression = union(enum) {
     /// Binding strength of the supported expression forms, weakest to strongest.
     /// Used internally for grouping; ordinary callers can just use `emit`.
     pub const Precedence = enum(u8) {
+        /// Greedy value-producing control flow (`if (cond) then else other`).
+        control_flow,
         /// Logical OR, `left or right`.
         bool_or,
         /// Logical AND, `left and right`.
@@ -798,13 +835,14 @@ pub const Expression = union(enum) {
         primary,
 
         /// Weakest expression precedence, used as the top-level and grouped floor.
-        pub const lowest: Precedence = .bool_or;
+        pub const lowest: Precedence = .control_flow;
     };
 
     /// Return the binding strength used when placing this expression in a parent.
     /// This is grouping metadata, not a check of the expression's Zig type or validity.
     pub fn precedence(expression: Expression) Precedence {
         return switch (expression) {
+            .@"if" => .control_flow,
             .binary => |operation| operation.operator.precedence(),
             .shift_left => .shift,
             .unary, .negate, .address_of, .@"try" => .prefix,
@@ -940,22 +978,6 @@ pub const Expression = union(enum) {
             .shift_left => .shl,
             else => null,
         };
-    }
-
-    /// Emit an operand, inserting parentheses below its parent's binding strength.
-    /// An explicit `.grouped` always emits its own pair of parentheses.
-    fn emitAtPrecedence(
-        expression: Expression,
-        allocator: std.mem.Allocator,
-        context: *AstContext,
-        minimum_precedence: Precedence,
-    ) anyerror!Ast.Node.Index {
-        return emitWithGrouping(
-            expression,
-            allocator,
-            context,
-            @backingInt(expression.precedence()) < @backingInt(minimum_precedence),
-        );
     }
 
     /// Emit an expression, wrapping in parentheses when explicit or required by parent.
@@ -1144,12 +1166,7 @@ pub const Expression = union(enum) {
                 }
                 _ = try context.token(allocator, .ellipsis2, null);
                 const end_node: Ast.Node.OptionalIndex = if (access.end) |end|
-                    (try emitWithGrouping(
-                        end.*,
-                        allocator,
-                        context,
-                        end.startsWithPeriod(),
-                    )).toOptional()
+                    (try emitRangeBound(end.*, allocator, context)).toOptional()
                 else
                     .none;
                 const sent_node = try emitOptional(
@@ -1271,6 +1288,7 @@ pub const Expression = union(enum) {
                     .node_and_extra = .{ callee_node.?, range_index },
                 });
             },
+            .@"if" => |conditional| return conditional.emit(allocator, context),
             .grouped => unreachable, // Handled before the switch.
         }
     }

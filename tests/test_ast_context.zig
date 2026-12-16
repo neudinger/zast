@@ -11,7 +11,7 @@
 //! - Isolated `u32` and sentinel overflow bounds (`checkedEnd`, `checkedSourceEnd`).
 //! - `ChildNodes` sentinel fill on mid-child failure and sequential child emission.
 //! - Centralized error-set exports (`zast.IndexError`, `ContextError`, `EnumError`,
-//!   `UnionError`, `FunctionError`, `StructError`, `DescriptorError`, `Error`).
+//!   `UnionError`, `FunctionError`, `StructError`, `ControlFlowError`, `DescriptorError`, `Error`).
 //! - Separate and unified `OwnedAst` cleanup at every injected allocation failure.
 //!
 //! ## Allocation setup
@@ -400,6 +400,7 @@ fn expectErrorSetNames(comptime ErrorSet: type, expected_names: []const []const 
 
 test "centralized error sets expose exact domain members and aliases" {
     try comptime testing.expect(zast.AstContext.Error == zast.ContextError);
+    try comptime testing.expect(zast.ControlFlow.Error == zast.ControlFlowError);
     try comptime testing.expect(ReturnErrorSet(AstContext.checkedEnd) == zast.IndexError);
     try comptime testing.expect(ReturnErrorSet(AstContext.checkedSourceEnd) == zast.IndexError);
     try comptime testing.expect(
@@ -423,11 +424,21 @@ test "centralized error sets expose exact domain members and aliases" {
             "NonContiguousFields",
             "MissingParameterName",
         } },
+        .{ zast.ControlFlowError, &.{
+            "EmptyForInputs",
+            "CaptureCountMismatch",
+            "UnexpectedElseCapture",
+            "InvalidBranchStatement",
+        } },
         .{ zast.DescriptorError, &.{
             "MissingBackingType",
             "MissingFieldType",
             "NonContiguousFields",
             "MissingParameterName",
+            "EmptyForInputs",
+            "CaptureCountMismatch",
+            "UnexpectedElseCapture",
+            "InvalidBranchStatement",
         } },
         .{ zast.Error, &.{
             "IndexOverflow",
@@ -439,6 +450,10 @@ test "centralized error sets expose exact domain members and aliases" {
             "MissingFieldType",
             "NonContiguousFields",
             "MissingParameterName",
+            "EmptyForInputs",
+            "CaptureCountMismatch",
+            "UnexpectedElseCapture",
+            "InvalidBranchStatement",
         } },
     };
     inline for (expected_cases) |error_case| {

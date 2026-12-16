@@ -41,6 +41,7 @@
 //! | `StructDeclaration` | A struct with fields, methods, and declarations |
 //! | `FunctionDeclaration` | A function or function type |
 //! | `Block` | Statements in a function body or nested scope |
+//! | `ControlFlow` | `if`, `for`, `inline for`, `while`, `inline while`, and value `if` |
 //! | `Container` | A type's member body and AST layout after its header |
 //! | `AstContext` | Unmanaged token, source, node, and extra-data storage for one file |
 //!
@@ -66,11 +67,12 @@
 //! | `UnionDeclaration` | `MissingFieldType` for an untagged union field without a payload type |
 //! | `StructDeclaration` | `MissingFieldType`, `NonContiguousFields`, and named methods' `MissingParameterName` |
 //! | `FunctionDeclaration` | `MissingParameterName` for named definitions; unnamed parameters work in `emitType` |
+//! | `ControlFlow` | `for` input/capture counts, stray `else_capture`, and invalid branches |
 //!
 //! Constructors allocate without validating. All public non-allocation error sets
 //! live in `errors.zig` and are re-exported here (`IndexError`, `ContextError`,
-//! `EnumError`, `UnionError`, `FunctionError`, `StructError`, `DescriptorError`,
-//! and `Error`). Emitters recheck current borrowed inputs, but do not validate
+//! `EnumError`, `UnionError`, `FunctionError`, `StructError`, `ControlFlowError`,
+//! `DescriptorError`, and `Error`). Emitters recheck current borrowed inputs, but do not validate
 //! the entire child graph before writing a parent. Allocation and child validation
 //! errors can therefore leave partial output; discard and clean up that context.
 //! `AstContext.emitChecked` poisons `state` to `.failed` on emission failure so
@@ -99,6 +101,8 @@ pub const Field = @import("Field.zig");
 pub const Declaration = @import("Declaration.zig");
 /// Statement lists for function bodies and nested scopes; exposes `Block.Statement`.
 pub const Block = @import("Block.zig");
+/// Control-flow descriptors for `if`, `for`, `while`, and value-producing `if` expressions.
+pub const ControlFlow = @import("ControlFlow.zig");
 /// Shared member emission and container node layouts, separate from statement blocks.
 pub const Container = @import("Container.zig");
 /// Enum descriptions with anonymous type and named declaration emission.
@@ -124,8 +128,12 @@ pub const FunctionError = errors.FunctionError;
 /// Struct descriptor validation error set (`MissingFieldType`, `NonContiguousFields`,
 /// `MissingParameterName`).
 pub const StructError = errors.StructError;
+/// Control-flow descriptor validation error set (`EmptyForInputs`, `CaptureCountMismatch`,
+/// `UnexpectedElseCapture`, `InvalidBranchStatement`).
+pub const ControlFlowError = errors.ControlFlowError;
 /// Combined descriptor validation error set (`MissingBackingType`, `MissingFieldType`,
-/// `NonContiguousFields`, `MissingParameterName`).
+/// `NonContiguousFields`, `MissingParameterName`, `EmptyForInputs`, `CaptureCountMismatch`,
+/// `UnexpectedElseCapture`, `InvalidBranchStatement`).
 pub const DescriptorError = errors.DescriptorError;
 /// Combined non-allocation error set (`ContextError || DescriptorError`).
 pub const Error = errors.Error;

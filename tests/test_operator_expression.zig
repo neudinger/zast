@@ -738,8 +738,9 @@ test "TypeExpr annotation paths group lower-precedence operators and preserve no
     }
 }
 
-test "Expression.Precedence ordering is strictly monotonic across all twelve tiers" {
+test "Expression.Precedence ordering is strictly monotonic across all thirteen tiers" {
     const expected_tiers = [_]Expression.Precedence{
+        .control_flow,
         .bool_or,
         .bool_and,
         .comparison,
@@ -754,7 +755,7 @@ test "Expression.Precedence ordering is strictly monotonic across all twelve tie
         .primary,
     };
     comptime {
-        std.debug.assert(Expression.Precedence.lowest == .bool_or);
+        std.debug.assert(Expression.Precedence.lowest == .control_flow);
         std.debug.assert(std.mem.eql(
             Expression.Precedence,
             &expected_tiers,
@@ -768,6 +769,11 @@ test "Expression.Precedence ordering is strictly monotonic across all twelve tie
 
     const empty_struct: zast.StructDeclaration = .{};
     const tier_samples = [_]struct { Expression, Expression.Precedence }{
+        .{ .{ .@"if" = &.{
+            .condition = &lhs,
+            .then_expression = &mid,
+            .else_expression = &rhs,
+        } }, .control_flow },
         .{ binary(.bool_or, &lhs, &rhs).*, .bool_or },
         .{ binary(.bool_and, &lhs, &rhs).*, .bool_and },
         .{ binary(.equal_equal, &lhs, &rhs).*, .comparison },
