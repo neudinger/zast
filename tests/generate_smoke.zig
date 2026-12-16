@@ -409,7 +409,7 @@ const smoke_functions = [_]struct { []const u8, FunctionDeclaration }{
             .{ "right", ptr_u64 },
             .{ "value", "u64" },
         },
-        ref(.{ .deref = value_if_expr }),
+        ifExpr(ident("flag"), ref(.{ .deref = lhs }), ref(.{ .deref = rhs })),
         ifExpr(ident("flag"), bin(.add, ident("value"), one), bin(.add, ident("value"), two)),
     ) },
 };
