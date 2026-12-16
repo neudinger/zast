@@ -15,17 +15,13 @@ pub fn printDeclaration(
     visibility: zast.Declaration.Visibility,
 ) !void {
     const allocator = init.gpa;
-    var context: zast.AstContext = .{};
+    var context = try zast.AstContext.init(allocator);
     defer context.deinit(allocator);
-    _ = try context.addNode(allocator, .root, 0, undefined);
-    try description.emit(allocator, &context, name, visibility);
+    try context.emitChecked(allocator, description, name, visibility);
 
-    // The AST owns its node buffers, but borrows the separately owned source.
-    var tree = try context.finish(allocator);
-    const source = tree.source;
-    defer allocator.free(source);
-    defer tree.deinit(allocator);
-    const rendered = try tree.renderAlloc(allocator);
+    var owned = try context.finishOwned(allocator);
+    defer owned.deinit(allocator);
+    const rendered = try owned.renderAlloc(allocator);
     defer allocator.free(rendered);
     try std.Io.File.stdout().writeStreamingAll(init.io, rendered);
 }

@@ -46,7 +46,7 @@ in [Copyable examples](docs/examples.md). The Zig snippets use the shared
 their linked generators and inputs.
 
 Descriptions provide values and types; `emit` adds a named declaration to the
-file. The runner calls `finish` and `renderAlloc` once after generation.
+file. The runner calls `finishOwned` and `renderAlloc` once after generation.
 
 ```mermaid
 flowchart LR
@@ -233,6 +233,56 @@ Read a small compiler-generated FlatBuffers schema JSON describing an enum
 and a table, then emit ordinary Zig declarations. This demonstrates one use
 of `zast`; the linked guide contains the complete input and output.
 
+## 16. Operators and precedence
+
+[Copyable guide](docs/examples.md#16-operators-and-precedence) ·
+[Runnable example](examples/operators.zig) · [Related tests](tests/test_operator_expression.zig)
+
+Compose binary and unary operators (`BinaryOperator`, `UnaryOperator`) without
+manual parentheses. `zast` groups lower-precedence operands automatically,
+including merged error sets (`error{Invalid} || error{Missing}`) inside function return types.
+
+## 17. Indexing, slicing, and dereference
+
+[Copyable guide](docs/examples.md#17-indexing-slicing-and-dereference) ·
+[Runnable example](examples/access.zig) · [Related tests](tests/test_access_expression.zig)
+
+Index arrays, emit open, bounded, and sentinel-terminated slices, unwrap
+optionals (`.?`), and dereference pointers (`.*`) at suffix precedence,
+including chained writable assignment targets (`maybe_out.?.* = first;`;
+bare slices cannot be assigned directly).
+
+## 18. Control flow
+
+[Copyable guide](docs/examples.md#18-control-flow) ·
+[Runnable example](examples/control_flow.zig) · [Related tests](tests/test_control_flow.zig)
+
+Emit statement `if`/`else`, value-producing `if`, multi-input `for` with
+pointer captures, `inline for`, `while` with a `: (...)` continue clause,
+`break`, and `continue` with Zig-accurate statement termination.
+
+## 19. Generic anytype functions
+
+[Copyable guide](docs/examples.md#19-generic-anytype-functions) ·
+[Runnable example](examples/generics.zig) · [Related tests](tests/test_generic_function.zig)
+
+Combine `comptime` type parameters, `anytype` parameters (`.is_anytype = true`),
+and dependent parameter or return types in generic function signatures.
+
+## 20. Computational evaluator
+
+[Copyable guide](docs/examples.md#20-computational-evaluator) ·
+[Runnable example](examples/computational_evaluator.zig) · [Related tests](tests/test_generated_evaluator.zig)
+
+Generate generic computational evaluators (`evaluateTransition` and
+`evaluateGenericBatch`) from pure `zast` descriptors using checked `AstContext`
+emission, binary operators, array indexing, slices, pointer dereference,
+`inline for`, `for` with pointer captures, value `if`, and `anytype` parameters.
+`build.zig` captures the host generator's stdout and compiles it as a target
+module tested against an independent mod-17 reference fixture. This is an
+illustrative code-generation example, not a proof system or cryptographic
+implementation.
+
 ## Complete runner
 
 [Runnable example](examples/declarations.zig) · [AST lifecycle tests](tests/test_ast_context.zig)
@@ -273,5 +323,10 @@ Run these commands from this directory:
 | `zig build run-initializers` | [Named and positional initializers](examples/initializers.zig) | [Initializers](tests/test_initializer_expression.zig) |
 | `zig build run-type-composition` | [Nested types and type-returning functions](examples/type_composition.zig) | [Type composition](tests/test_type_composition.zig) |
 | `zig build run-rich-functions` | [Comptime parameters, assignments, and error propagation](examples/rich_functions.zig) | [Function bodies](tests/test_function_declaration.zig), [calls](tests/test_call_expression.zig) |
+| `zig build run-operators` | [Binary/unary operators, precedence grouping, and error-set merges](examples/operators.zig) | [Operators](tests/test_operator_expression.zig) |
+| `zig build run-access` | [Indexing, slicing, optional unwrap, and pointer dereference](examples/access.zig) | [Access expressions](tests/test_access_expression.zig) |
+| `zig build run-control-flow` | [Conditionals, value `if`, `for`/`inline for`, `while`, `break`, and `continue`](examples/control_flow.zig) | [Control flow](tests/test_control_flow.zig) |
+| `zig build run-generics` | [Generic `comptime` and `anytype` function signatures](examples/generics.zig) | [Generic functions](tests/test_generic_function.zig) |
 | `zig build run-json-schema` | [Original JSON playground](examples/json_schema/main.zig) | [Schema enums](tests/test_enum_declaration.zig) |
 | `zig build run-flatbuf-json` | [Small FlatBuffers schema JSON example](examples/flatbuf_json/README.md) | [JSON example](tests/test_flatbuf_json.zig) |
+| `zig build run-computational-evaluator` | [Generic computational evaluator](examples/computational_evaluator.zig) | [Generated evaluator](tests/test_generated_evaluator.zig) (`zig build test-generated`) |

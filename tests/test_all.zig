@@ -27,6 +27,7 @@
 //! | `test_struct_declaration.zig` | Layouts, members, and struct validation |
 //! | `test_union_declaration.zig` | Borrowed fields and the four union headers |
 //! | `test_flatbuf_json.zig` | Small JSON example and compiled native output |
+//! | `test_generated_evaluator.zig` | Gate A compiled computational evaluator reference tests |
 //!
 //! ## Reading the assertions
 //!
@@ -58,4 +59,5 @@ test {
     _ = @import("test_struct_declaration.zig");
     _ = @import("test_union_declaration.zig");
     _ = @import("test_flatbuf_json.zig");
+    _ = @import("test_generated_evaluator.zig");
 }

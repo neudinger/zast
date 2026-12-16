@@ -17,7 +17,7 @@ the [complete runner](#complete-runner). The runner supplies:
 - `context: *zast.AstContext`, with its root node already reserved.
 
 Descriptions provide values and types; `emit` adds a named declaration to the
-file. The runner calls `finish` and `renderAlloc` once after generation.
+file. The runner calls `finishOwned` and `renderAlloc` once after generation.
 
 ## Complete runner
 
@@ -40,17 +40,14 @@ fn generate(allocator: std.mem.Allocator, context: *zast.AstContext) !void {
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
-    var context: zast.AstContext = .{};
+    var context = try zast.AstContext.init(allocator);
     defer context.deinit(allocator);
-    _ = try context.addNode(allocator, .root, 0, undefined);
 
     try generate(allocator, &context);
 
-    var tree = try context.finish(allocator);
-    const source = tree.source;
-    defer allocator.free(source);
-    defer tree.deinit(allocator);
-    const rendered = try tree.renderAlloc(allocator);
+    var owned = try context.finishOwned(allocator);
+    defer owned.deinit(allocator);
+    const rendered = try owned.renderAlloc(allocator);
     defer allocator.free(rendered);
     try std.Io.File.stdout().writeStreamingAll(init.io, rendered);
 }
@@ -62,9 +59,11 @@ Save it as `/tmp/zast-playground.zig`, then run from the `zast` directory:
 zig run --dep zast -Mroot=/tmp/zast-playground.zig -Mzast=src/root.zig
 ```
 
-`undefined` above is only the reserved root's temporary data. `finish` fills
-that node after all declarations have been emitted. The finished AST borrows
-its source, so the runner releases the source separately from the tree.
+`AstContext.init` reserves the root node and `finishOwned` bundles the finished
+AST and its source buffer under one owner (`OwnedAst`), releasing both via
+`owned.deinit(allocator)`. For single-call checked emission that marks the
+context failed on error, call `context.emitChecked(allocator, decl, name, vis)`
+as shown in [support.zig](../examples/support.zig).
 
 ## 1. A constant
 
@@ -674,3 +673,147 @@ zig build test
 The generator maps `UByte` enums to `enum(u8)` and `UInt` fields to `u32`, preserves the names and defaults, and escapes Zig identifiers. It uses `EnumDeclaration` and `StructDeclaration`, then renders their shared AST. The full output is recorded in [expected.zig](../examples/flatbuf_json/expected.zig); [the tests](../tests/test_flatbuf_json.zig) compare rendering and compile the actual generated output.
 
 See the [example guide](../examples/flatbuf_json/README.md) for the complete input, output, and component mapping. This is a small illustration of where `zast` can be used, not a reference FlatBuffers generator. The generated structs have ordinary Zig layouts.
+
+## 16. Operators and precedence
+
+[README summary](../README.md#16-operators-and-precedence) ·
+[Runnable example](../examples/operators.zig) · [Related tests](../tests/test_operator_expression.zig)
+
+**Rendered Zig**
+
+```zig
+pub const Callback = fn () (error{Invalid} || error{Missing});
+pub fn combine(flag: bool, left: u32, right: u32) bool {
+    const scaled = (left +% right) *% 2;
+    const masked = ~left & 15;
+    return !flag and scaled >= masked;
+}
+```
+
+Run with `zig build run-operators`. `zast` parenthesizes lower-precedence child
+operands automatically (`(left +% right) *% 2`) and groups merged error-set
+annotations inside type positions (`fn () (error{Invalid} || error{Missing})`).
+
+## 17. Indexing, slicing, and dereference
+
+[README summary](../README.md#17-indexing-slicing-and-dereference) ·
+[Runnable example](../examples/access.zig) · [Related tests](../tests/test_access_expression.zig)
+
+**Rendered Zig**
+
+```zig
+pub fn inspect(items: [:0]const u8, maybe_out: ?*u8) []const u8 {
+    const first = items[0];
+    const head = items[0..2 :0];
+    const tail = items[1..];
+    maybe_out.?.* = first;
+    _ = head;
+    return tail[0..1];
+}
+```
+
+Run with `zig build run-access`. Demonstrates `.array_access`, all three
+`.slice` layouts (bounded, open, sentinel-terminated), `.unwrap_optional`, and
+`.deref` chained into a writable assignment target (bare slices cannot be
+assigned directly). Calling `inspect` requires `items.len >= 2`,
+`items[2] == 0`, and `maybe_out != null`.
+
+## 18. Control flow
+
+[README summary](../README.md#18-control-flow) ·
+[Runnable example](../examples/control_flow.zig) · [Related tests](../tests/test_control_flow.zig)
+
+**Rendered Zig**
+
+```zig
+pub fn accumulate(values: []usize, limit: usize) usize {
+    var total: usize = 0;
+    for (values, 0..) |*slot, index| {
+        if (index == 0) continue;
+        slot.* = if (slot.* == 0) 1 else slot.*;
+    }
+    inline for (0..2) |offset| {
+        total = total + offset;
+    }
+    var count: usize = 0;
+    while (count < limit) : (count = count + 1) {
+        if (count == 4) {
+            break;
+        } else {
+            total = total + count;
+        }
+    }
+    return total;
+}
+```
+
+Run with `zig build run-control-flow`. Covers statement `if`/`else`, value `if`,
+multi-input `for` with pointer captures, `inline for`, `while` with a
+`continue_expression`, `break`, and `continue`.
+
+## 19. Generic anytype functions
+
+[README summary](../README.md#19-generic-anytype-functions) ·
+[Runnable example](../examples/generics.zig) · [Related tests](../tests/test_generic_function.zig)
+
+**Rendered Zig**
+
+```zig
+pub fn readFirst(comptime Item: type, source: anytype, fallback: Item) Item {
+    if (source.len() == 0) return fallback;
+    return source.get(0);
+}
+pub fn forwardAll(writer: anytype, items: anytype) void {
+    writer.write(items);
+}
+```
+
+Run with `zig build run-generics`. Demonstrates `.is_anytype = true` alongside
+`comptime` type parameters and dependent parameter and return types.
+
+## 20. Computational evaluator
+
+[README summary](../README.md#20-computational-evaluator) ·
+[Runnable example](../examples/computational_evaluator.zig) · [Related tests](../tests/test_generated_evaluator.zig)
+
+**Rendered Zig**
+
+```zig
+pub fn evaluateTransition(comptime Field: type, current: *const [9]Field, next: *const [1]Field, constraints: *[9]Field) void {
+    const state = current[0];
+    const next_value = next[0];
+    constraints[0] = Field.sub(next_value, Field.mul(state, state));
+    inline for (0..8) |index| {
+        const bit = current[index + 1];
+        constraints[index + 1] = Field.mul(bit, Field.sub(bit, Field.one));
+    }
+}
+pub fn evaluateGenericBatch(comptime Field: type, reader: anytype, output: []Field) void {
+    for (output, 0..) |*slot, index| {
+        const sample = reader.get(index);
+        slot.* = if (index == 0) sample else Field.sub(sample, reader.get(index - 1));
+    }
+}
+```
+
+Run the generator and its compiled target test suite from the `zast` directory:
+
+```sh
+zig build run-computational-evaluator
+zig build test-generated
+```
+
+The generator builds both functions strictly from borrowed `zast` descriptors
+and finalizes them through the checked lifecycle (`AstContext.init`,
+`emitChecked`, and `finishOwned`). It exercises binary operators (`+`, `-`,
+`==`), indexing, fixed-array pointers, slices, pointer dereference lvalues,
+`inline for`, multi-input `for` with pointer captures, value `if`, `comptime`
+type parameters, and `anytype`.
+
+`build.zig` runs `examples/computational_evaluator.zig` on the host, captures
+its stdout, and compiles the generated module for the selected target.
+[test_generated_evaluator.zig](../tests/test_generated_evaluator.zig) verifies
+AST parity, deterministic output, allocation-failure cleanup, and compiled
+execution against an independent test-only modulo-17 reference field. This is
+an illustrative generic code-generation example, not a proof system or
+cryptographic library.

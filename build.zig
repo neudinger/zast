@@ -84,16 +84,41 @@ pub fn build(builder: *Build) void {
         host_options,
         "test_smoke.zig",
     );
+    const evaluator_path = builder.path("examples/computational_evaluator.zig");
+    const evaluator_source = generateHostSource(
+        builder,
+        "zast-computational-evaluator",
+        evaluator_path,
+        host_options,
+        "computational_evaluator_generated.zig",
+    );
+    const evaluator_module = module(builder, evaluator_path, example_options);
+    const generated_evaluator = module(builder, evaluator_source, options);
     var test_options = options;
     test_options.imports = &.{
         .{ .name = "zast", .module = zast },
         .{ .name = "reflection", .module = reflection },
         .{ .name = "flatbuf_json", .module = flatbuf_json },
+        .{ .name = "computational_evaluator", .module = evaluator_module },
         .{ .name = "generated_reading", .module = module(builder, reading_source, options) },
         .{ .name = "generated_smoke", .module = module(builder, smoke_source, options) },
+        .{ .name = "generated_evaluator", .module = generated_evaluator },
     };
     const tests = builder.addTest(.{
         .root_module = module(builder, builder.path("tests/test_all.zig"), test_options),
+    });
+    var generated_test_options = options;
+    generated_test_options.imports = &.{
+        .{ .name = "zast", .module = zast },
+        .{ .name = "computational_evaluator", .module = evaluator_module },
+        .{ .name = "generated_evaluator", .module = generated_evaluator },
+    };
+    const generated_tests = builder.addTest(.{
+        .root_module = module(
+            builder,
+            builder.path("tests/test_generated_evaluator.zig"),
+            generated_test_options,
+        ),
     });
 
     inline for (.{
@@ -110,6 +135,11 @@ pub fn build(builder: *Build) void {
         .{ "initializers", "examples/initializers.zig" },
         .{ "type-composition", "examples/type_composition.zig" },
         .{ "compound-types", "examples/compound_types.zig" },
+        .{ "operators", "examples/operators.zig" },
+        .{ "access", "examples/access.zig" },
+        .{ "control-flow", "examples/control_flow.zig" },
+        .{ "generics", "examples/generics.zig" },
+        .{ "computational-evaluator", "examples/computational_evaluator.zig" },
         .{ "json-schema", "examples/json_schema/main.zig" },
     }) |example| {
         const example_module = module(builder, builder.path(example[1]), example_options);
@@ -127,10 +157,12 @@ pub fn build(builder: *Build) void {
         if (is_schema) builder.step("run", "Run the JSON schema playground").dependOn(&run.step);
     }
     const flatbuf_run = &builder.addRunArtifact(flatbuf).step;
+    const generated_tests_run = &builder.addRunArtifact(generated_tests).step;
     inline for (.{
         .{ .docs, "Generate API documentation", &docs.step },
         .{ .@"run-flatbuf-json", "Run the small FlatBuffers schema JSON example", flatbuf_run },
         .{ .check, "Compile the test suite without running it", &tests.step },
+        .{ .@"test-generated", "Test the generated computational evaluator", generated_tests_run },
         .{ .@"test", "Test the generator", &builder.addRunArtifact(tests).step },
     }) |command| builder.step(@tagName(command[0]), command[1]).dependOn(command[2]);
 }
