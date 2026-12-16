@@ -23,6 +23,7 @@
 //! | `test_control_flow.zig` | Block termination, `if`, `for`, `while`, `break`, `continue` |
 //! | `test_type_composition.zig` | Nested and borrowed type descriptions |
 //! | `test_function_declaration.zig` | Parameters, bodies, methods, and error propagation |
+//! | `test_generic_function.zig` | Generic `anytype` parameters, AST layouts, validation, smoke |
 //! | `test_struct_declaration.zig` | Layouts, members, and struct validation |
 //! | `test_union_declaration.zig` | Borrowed fields and the four union headers |
 //! | `test_flatbuf_json.zig` | Small JSON example and compiled native output |
@@ -53,6 +54,7 @@ test {
     _ = @import("test_control_flow.zig");
     _ = @import("test_type_composition.zig");
     _ = @import("test_function_declaration.zig");
+    _ = @import("test_generic_function.zig");
     _ = @import("test_struct_declaration.zig");
     _ = @import("test_union_declaration.zig");
     _ = @import("test_flatbuf_json.zig");

@@ -2,8 +2,9 @@
 //!
 //! Invoked by `build.zig` to produce the `generated_smoke` test module, verifying
 //! compiled operator precedence/associativity, array indexing, slicing,
-//! dereference, optional unwrap, call chaining, lvalue writes, and control flow
-//! (`if`/`else`, value `if`, `for`, `inline for`, `while`, `break`, `continue`).
+//! dereference, optional unwrap, call chaining, lvalue writes, control flow
+//! (`if`/`else`, value `if`, `for`, `inline for`, `while`, `break`, `continue`),
+//! and generic `anytype` function signatures.
 
 const std = @import("std");
 const zast = @import("zast");
@@ -411,6 +412,65 @@ const smoke_functions = [_]struct { []const u8, FunctionDeclaration }{
         },
         ifExpr(ident("flag"), ref(.{ .deref = lhs }), ref(.{ .deref = rhs })),
         ifExpr(ident("flag"), bin(.add, ident("value"), one), bin(.add, ident("value"), two)),
+    ) },
+
+    // Generic function signatures: comptime + anytype, multiple anytype, mixed typed/anytype.
+    .{ "genericCast", retFn(
+        @as([]const Parameter, &.{
+            .{
+                .name = "Target",
+                .is_comptime = true,
+                .type_expression = .{ .identifier = "type" },
+            },
+            .{ .name = "value", .is_anytype = true },
+        }),
+        "Target",
+        builtinCall("@as", &.{ ident("Target").*, ident("value").* }),
+    ) },
+    .{ "comptimeAnyAdd", retFn(
+        @as([]const Parameter, &.{
+            .{ .name = "offset", .is_comptime = true, .is_anytype = true },
+            .{ .name = "value", .is_anytype = true },
+        }),
+        "u64",
+        bin(
+            .add,
+            builtinCall("@as", &.{ ident("u64").*, ident("offset").* }),
+            builtinCall("@as", &.{ ident("u64").*, ident("value").* }),
+        ),
+    ) },
+    .{ "fillFromReader", fnBody(
+        @as([]const Parameter, &.{
+            .{ .name = "Elem", .is_comptime = true, .type_expression = .{ .identifier = "type" } },
+            .{ .name = "reader", .is_anytype = true },
+            .{
+                .name = "out",
+                .type_expression = .{ .slice_type = .{ .child_type = ident("Elem") } },
+            },
+            .{ .name = "extra", .is_anytype = true },
+        }),
+        "void",
+        &.{.{ .@"for" = .{
+            .inputs = &.{
+                .{ .expression = out_id.* },
+                .{ .range = .{ .start = zero.*, .end = null } },
+            },
+            .captures = &.{ .{ .name = "item", .by_pointer = true }, .{ .name = "index" } },
+            .body = blkBody(&.{assignStmt(
+                item_deref,
+                bin(
+                    .add,
+                    ref(.{ .call = .{
+                        .callee = ref(.{ .field_access = .{
+                            .base = ident("reader"),
+                            .name = "at",
+                        } }),
+                        .arguments = &.{idx_id.*},
+                    } }),
+                    ident("extra"),
+                ),
+            )}),
+        } }},
     ) },
 };
 

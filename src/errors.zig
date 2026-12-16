@@ -8,7 +8,9 @@
 //!
 //! Descriptor validation errors (`EnumError`, `UnionError`, `FunctionError`,
 //! `StructError`, `ControlFlowError`) are checked before a component writes its
-//! own syntax.
+//! own syntax, except `FunctionError.ParameterCountMismatch`, which is reported
+//! during emission if the number of emitted typed parameters differs from the
+//! reserved count (leaving partial output).
 //! `AstContext` checked paths validate preconditions before mutating and poison
 //! `state` to `.failed` on mid-operation failure. Allocating operations can
 //! additionally return `std.mem.Allocator.Error`.
@@ -43,10 +45,17 @@ pub const UnionError = error{
     MissingFieldType,
 };
 
-/// Function descriptor validation failures reported before named function syntax is emitted.
+/// Function descriptor validation and parameter-count consistency errors.
 pub const FunctionError = error{
     /// A named function or method definition contains a parameter with `name == null`.
     MissingParameterName,
+    /// A parameter has `is_anytype == false` and `type_expression == null`.
+    MissingParameterType,
+    /// A parameter sets both `is_anytype == true` and a non-null `type_expression`.
+    ConflictingParameterType,
+    /// The number of emitted typed parameters diverged from the reserved count during emission
+    /// (for example, a custom type emitter mutated a later parameter through a mutable alias).
+    ParameterCountMismatch,
 };
 
 /// Struct descriptor validation failures reported before struct syntax is emitted.

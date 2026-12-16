@@ -65,16 +65,17 @@
 //! | `AstContext` (storage) | `IndexOverflow`, `MissingTokenSpelling` |
 //! | `EnumDeclaration` | `MissingBackingType` for explicit values or a catch-all without a backing type |
 //! | `UnionDeclaration` | `MissingFieldType` for an untagged union field without a payload type |
-//! | `StructDeclaration` | `MissingFieldType`, `NonContiguousFields`, and named methods' `MissingParameterName` |
-//! | `FunctionDeclaration` | `MissingParameterName` for named definitions; unnamed parameters work in `emitType` |
+//! | `StructDeclaration` | `MissingFieldType`, `NonContiguousFields`, and method pre-write checks |
+//! | `FunctionDeclaration` | `MissingParameterType`, `ConflictingParameterType` (+ names on defs) |
 //! | `ControlFlow` | `for` input/capture counts, stray `else_capture`, and invalid branches |
 //!
 //! Constructors allocate without validating. All public non-allocation error sets
 //! live in `errors.zig` and are re-exported here (`IndexError`, `ContextError`,
 //! `EnumError`, `UnionError`, `FunctionError`, `StructError`, `ControlFlowError`,
 //! `DescriptorError`, and `Error`). Emitters recheck current borrowed inputs, but do not validate
-//! the entire child graph before writing a parent. Allocation and child validation
-//! errors can therefore leave partial output; discard and clean up that context.
+//! the entire child graph before writing a parent. Allocation, child validation,
+//! and mid-emission `ParameterCountMismatch` errors can therefore leave partial
+//! output; discard and clean up that context.
 //! `AstContext.emitChecked` poisons `state` to `.failed` on emission failure so
 //! partial contexts cannot be finalized. `Declaration`, `Field`, and `Container`
 //! supply syntax without additional semantic validation.
@@ -123,17 +124,21 @@ pub const ContextError = errors.ContextError;
 pub const EnumError = errors.EnumError;
 /// Union descriptor validation error set (`MissingFieldType`).
 pub const UnionError = errors.UnionError;
-/// Function descriptor validation error set (`MissingParameterName`).
+/// Function descriptor validation and emission error set (`MissingParameterName`,
+/// `MissingParameterType`, `ConflictingParameterType`, `ParameterCountMismatch`).
 pub const FunctionError = errors.FunctionError;
-/// Struct descriptor validation error set (`MissingFieldType`, `NonContiguousFields`,
-/// `MissingParameterName`).
+/// Struct descriptor validation and emission error set (`MissingFieldType`,
+/// `NonContiguousFields`, `MissingParameterName`, `MissingParameterType`,
+/// `ConflictingParameterType`, `ParameterCountMismatch`).
 pub const StructError = errors.StructError;
 /// Control-flow descriptor validation error set (`EmptyForInputs`, `CaptureCountMismatch`,
 /// `UnexpectedElseCapture`, `InvalidBranchStatement`).
 pub const ControlFlowError = errors.ControlFlowError;
-/// Combined descriptor validation error set (`MissingBackingType`, `MissingFieldType`,
-/// `NonContiguousFields`, `MissingParameterName`, `EmptyForInputs`, `CaptureCountMismatch`,
-/// `UnexpectedElseCapture`, `InvalidBranchStatement`).
+/// Combined descriptor validation and emission error set (`MissingBackingType`,
+/// `MissingFieldType`, `NonContiguousFields`, `MissingParameterName`,
+/// `MissingParameterType`, `ConflictingParameterType`, `ParameterCountMismatch`,
+/// `EmptyForInputs`, `CaptureCountMismatch`, `UnexpectedElseCapture`,
+/// `InvalidBranchStatement`).
 pub const DescriptorError = errors.DescriptorError;
 /// Combined non-allocation error set (`ContextError || DescriptorError`).
 pub const Error = errors.Error;

@@ -26,10 +26,11 @@
 //!
 //! `emit` and `emitType` reject a missing field type with `MissingFieldType`, a
 //! field after the first field group has ended with `NonContiguousFields`, and
-//! an unnamed method parameter with `MissingParameterName`, before writing this
-//! struct's header. Layout compatibility, duplicate names, and generated-code
-//! semantics remain with Zig. Allocation and child emission errors can leave
-//! partial output; the whole child graph is not validated in advance.
+//! invalid method parameters (`MissingParameterName`, `MissingParameterType`,
+//! `ConflictingParameterType`) before writing this struct's header. Layout
+//! compatibility, duplicate names, and generated-code semantics remain with Zig.
+//! Allocation and child emission errors can leave partial output; the whole child
+//! graph is not validated in advance.
 //!
 //! ## Example
 //!
@@ -218,7 +219,9 @@ pub fn init(allocator: std.mem.Allocator, layout: Layout, members: anytype) !Ini
 /// Check field types, field grouping, and named method parameters without writes.
 /// Recheck borrowed members at emission because aliases may have changed them.
 /// Layout/type compatibility, duplicate names, and expression semantics remain
-/// with Zig. MissingFieldType, NonContiguousFields, or MissingParameterName can fail.
+/// with Zig. Can fail with `MissingFieldType`, `NonContiguousFields`, or
+/// `FunctionError` (`MissingParameterName`, `MissingParameterType`,
+/// `ConflictingParameterType`; `ParameterCountMismatch` can occur mid-emission).
 fn validateMembers(self: *const Self) errors.StructError!void {
     var fields_seen = false;
     var fields_ended = false;

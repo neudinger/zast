@@ -5,9 +5,12 @@
 //! `init` allocates only the descriptor; parameter and statement slices are not
 //! copied or owned by it. Use a parent arena, then release the arena after
 //! emission. Parameter names, expression spellings, statements, and recursive
-//! children must remain valid until emission finishes. There is no per-function
-//! `deinit`. The allocator passed to emitters owns the AST buffers and may differ
-//! from the arena allocator used by `init`.
+//! children must remain valid, and borrowed parameter descriptors must remain
+//! unchanged during emission. `ParameterCountMismatch` is reported during
+//! emission if the number of emitted typed parameters differs from the reserved
+//! count; partial output may remain. There is no per-function `deinit`. The
+//! allocator passed to emitters owns the AST buffers and may differ from the
+//! arena allocator used by `init`.
 //! A value literal such as `const function: FunctionDeclaration = .{};` needs no
 //! descriptor allocation. If `init` uses a non-arena allocator, release its
 //! descriptor with that allocator's `destroy` after emission.
@@ -21,8 +24,9 @@
 //! All three build source tokens and AST nodes directly; they do not parse, render,
 //! or compile.
 //!
-//! This version emits ordinary functions, `comptime` parameters, and function types.
-//! `noalias`/`anytype`/variadic parameters, `extern`/`export`/`inline` modifiers, calling
+//! This version emits ordinary functions, `comptime` and `anytype` parameters
+//! (including `comptime` `anytype`), and function types. `noalias`/variadic
+//! parameters, `extern`/`export`/`inline`/`noinline` modifiers, calling
 //! conventions, and inferred error-set syntax are not provided by this API.
 //!
 //! ## Example
@@ -172,6 +176,31 @@
 //! On failure, `try` returns the operand's error from the generated function.
 //! Emission failures still propagate from `emit`. See `examples/rich_functions.zig`
 //! for a standalone generic function combining a local variable, assignment, and `try`.
+//!
+//! ## Generic `anytype` parameters
+//!
+//! Set `.is_anytype = true` with `.type_expression = null` to emit `anytype`
+//! parameters, optionally combined with `.is_comptime = true`. In a fresh context:
+//!
+//! ```zig
+//! const generic_fn: FunctionDeclaration = .{
+//!     .parameters = &.{
+//!         .{ .name = "T", .is_comptime = true, .type_expression = .{ .identifier = "type" } },
+//!         .{ .name = "value", .is_anytype = true },
+//!     },
+//!     .return_type = .{ .identifier = "T" },
+//!     .body = .{ .statements = &.{.{ .return_value = .{ .identifier = "value" } }} },
+//! };
+//! try generic_fn.emit(allocator, &context, "passThrough", .public);
+//! ```
+//!
+//! ### Expected output
+//!
+//! ```zig
+//! pub fn passThrough(comptime T: type, value: anytype) T {
+//!     return value;
+//! }
+//! ```
 
 const std = @import("std");
 const errors = @import("errors.zig");
@@ -186,41 +215,60 @@ const Ast = std.zig.Ast;
 /// This file's struct type; descriptors may be arena-allocated with `init`.
 const Self = @This();
 
-/// A borrowed typed parameter, reusable in a named definition or function type.
+/// A borrowed function parameter, reusable in a named definition or function type.
 ///
-/// Names and colons are token syntax; Zig's AST stores a node for the parameter
-/// type rather than a separate parameter declaration node. The enclosing function
-/// collects those type node indexes in parameter order.
+/// Names, colons, `comptime`, and `anytype` are token syntax. Zig's AST stores a
+/// node only for parameters with an explicit `type_expression`; `anytype`
+/// parameters emit `.keyword_anytype` with no AST node and are omitted from the
+/// enclosing prototype's child node slice.
 ///
 /// Use a name for function definitions, `_` for an unused argument, or `null` for
-/// an unnamed parameter in a function type. Referenced type expressions and name
-/// spellings remain borrowed until emission finishes. No allocator is stored.
+/// an unnamed parameter in a function type. Set `is_anytype = true` (leaving
+/// `type_expression = null`) for `anytype` parameters. Referenced type expressions
+/// and name spellings remain borrowed until emission finishes. No allocator is stored.
 pub const Parameter = struct {
     /// Complete Zig identifier spelling, including `_` for an unused argument.
     /// `null` omits `name:` for `emitType`; named definitions report
     /// `MissingParameterName`. Names are copied without escaping or validation.
     name: ?[]const u8 = null,
-    /// Required type expression after `name:`, or alone for an unnamed argument.
-    /// Primitive identifiers, aliases, and composed pointer/slice types work.
+    /// Explicit type expression after `name:`, or alone for an unnamed argument.
+    /// Required when `is_anytype == false` (`MissingParameterType` if `null`) and
+    /// must be `null` when `is_anytype == true` (`ConflictingParameterType`).
     /// This is a borrowed description, not a previously emitted AST node index.
-    type_expression: Expression,
-    /// Require this argument at compile time, e.g. `comptime capacity: usize`.
-    /// Allows a type-returning factory to use the value in array lengths or types.
-    /// Later parameter types can depend on it, e.g. `comptime field: Field`
-    /// followed by `value: @FieldType(Self, @tagName(field))`.
+    type_expression: ?Expression = null,
+    /// Require this argument at compile time, e.g. `comptime capacity: usize` or
+    /// `comptime value: anytype`. Allows a type-returning factory to use the value
+    /// in array lengths or types, and later parameter types to depend on it.
     /// False preserves ordinary runtime parameters. Zig checks how it is used.
     is_comptime: bool = false,
+    /// Emit `anytype` instead of an explicit type expression (e.g. `value: anytype`).
+    /// Requires `type_expression == null`; setting both reports
+    /// `ConflictingParameterType`. Can be combined with `is_comptime = true`.
+    is_anytype: bool = false,
 
-    /// Emit optional `comptime`, `name:`, and the type, returning its node index.
+    /// Check that this parameter specifies either `is_anytype` or `type_expression`.
+    fn validate(parameter: Parameter) errors.FunctionError!void {
+        if (parameter.is_anytype and parameter.type_expression != null)
+            return error.ConflictingParameterType;
+        if (!parameter.is_anytype and parameter.type_expression == null)
+            return error.MissingParameterType;
+    }
+
+    /// Emit optional `comptime`, `name:`, and either `anytype` or the type expression.
+    ///
+    /// Returns the emitted type expression node, or `.none` for an `anytype`
+    /// parameter (Zig's AST omits `anytype` from prototype child node slices).
     ///
     /// ### Usage
     ///
-    /// The prototype emitter supplies commas and parentheses and attaches that
-    /// index. This does not register a root declaration or require a name itself.
+    /// The prototype emitter supplies commas and parentheses and attaches non-`.none`
+    /// indexes. This does not register a root declaration or require a name itself.
     /// Pass the context's buffer allocator.
     ///
     /// ### Errors
     ///
+    /// Validates `is_anytype` vs `type_expression` before writing tokens, returning
+    /// `MissingParameterType` or `ConflictingParameterType` without mutating context.
     /// Allocation and child type errors may leave partial output.
     /// Names and type semantics are left to the caller and Zig.
     ///
@@ -236,7 +284,7 @@ pub const Parameter = struct {
     ///     } },
     /// };
     /// const parameter_type_node = try parameter.emit(allocator, &context);
-    /// // Attach parameter_type_node to the surrounding function prototype.
+    /// // Attach parameter_type_node.unwrap() to the surrounding function prototype.
     /// ```
     ///
     /// ### Expected output
@@ -246,13 +294,22 @@ pub const Parameter = struct {
     /// ```zig
     /// bytes: []const u8
     /// ```
-    pub fn emit(parameter: Parameter, allocator: std.mem.Allocator, context: *AstContext) anyerror!Ast.Node.Index {
+    pub fn emit(
+        parameter: Parameter,
+        allocator: std.mem.Allocator,
+        context: *AstContext,
+    ) anyerror!Ast.Node.OptionalIndex {
+        try parameter.validate();
         if (parameter.is_comptime) _ = try context.token(allocator, .keyword_comptime, null);
         if (parameter.name) |name| {
             _ = try context.token(allocator, .identifier, name);
             _ = try context.token(allocator, .colon, null);
         }
-        return parameter.type_expression.emitTypeExpression(allocator, context);
+        if (parameter.type_expression) |type_expr| {
+            return (try type_expr.emitTypeExpression(allocator, context)).toOptional();
+        }
+        _ = try context.token(allocator, .keyword_anytype, null);
+        return .none;
     }
 };
 
@@ -292,9 +349,9 @@ body: Block = .{},
 ///
 /// A body must contain the statements required by its return type; this API does
 /// not infer a return. `init` reports only allocation failure. Named emitters report
-/// `MissingParameterName` before any AST writes when a current parameter is unnamed.
-/// Other validity checks, including return types and unused arguments, remain
-/// with Zig.
+/// `MissingParameterName`, `MissingParameterType`, or `ConflictingParameterType`
+/// before any AST writes. Other validity checks, including return types and unused
+/// arguments, remain with Zig.
 ///
 /// ### Example
 ///
@@ -336,14 +393,17 @@ pub fn init(
     return declaration;
 }
 
-/// Ensure every parameter in a named definition has a name before writing tokens.
-/// Repeat this check at emission because a mutable descriptor or borrowed alias
-/// can change parameters after init. Unnamed parameters remain valid for emitType.
-/// Does not check identifier spelling, duplicates, type validity, or body semantics.
-/// Enclosing containers call this to reject invalid methods before writing headers.
+/// Validate every parameter in a named definition before writing tokens.
+///
+/// Checks `MissingParameterName`, `MissingParameterType`, and
+/// `ConflictingParameterType` in parameter order. Repeat this check at emission
+/// because a mutable descriptor or borrowed alias can change parameters after `init`.
+/// Unnamed parameters remain valid for `emitType`, which still validates parameter
+/// type specifications. Enclosing containers call this before writing headers.
 pub fn validateParameters(self: *const Self) errors.FunctionError!void {
     for (self.parameters) |parameter| {
         if (parameter.name == null) return error.MissingParameterName;
+        try parameter.validate();
     }
 }
 
@@ -356,12 +416,15 @@ pub fn validateParameters(self: *const Self) errors.FunctionError!void {
 /// The caller attaches the node in the same context and supplies surrounding
 /// tokens in source order. Use `emit` for a named definition with a body.
 ///
-/// Pass the context's buffer allocator. This method does not run named-parameter
-/// validation.
+/// Pass the context's buffer allocator. Parameter names may be omitted, while
+/// `MissingParameterType` and `ConflictingParameterType` are checked before writes.
 ///
 /// ### Errors
 ///
-/// Allocation and child type errors propagate and may leave partial output.
+/// Reports `MissingParameterType` or `ConflictingParameterType` before writing
+/// tokens. `ParameterCountMismatch` is reported during emission if the number of
+/// emitted typed parameters differs from the reserved count; partial output may
+/// remain. Allocation and child type errors propagate and may leave partial output.
 /// Zig checks type validity when the generated source is compiled.
 ///
 /// ### Example
@@ -407,8 +470,11 @@ pub fn emitType(self: *const Self, allocator: std.mem.Allocator, context: *AstCo
 ///
 /// ### Errors
 ///
-/// This function's parameter names are checked before AST writes;
-/// allocation or child type errors may leave partial output, with no rollback.
+/// This function's parameter names and type specifications are checked before AST
+/// writes (`MissingParameterName`, `MissingParameterType`, `ConflictingParameterType`);
+/// `ParameterCountMismatch` is reported during emission if the number of emitted
+/// typed parameters differs from the reserved count. Mid-emission, allocation, or
+/// child type errors may leave partial output, with no rollback.
 ///
 /// ### Example
 ///
@@ -460,8 +526,11 @@ pub fn emitNode(
 ///
 /// ### Errors
 ///
-/// This function's parameter names are checked before AST writes.
-/// Allocation or child type errors may leave partial output.
+/// This function's parameter names and type specifications are checked before AST
+/// writes (`MissingParameterName`, `MissingParameterType`, `ConflictingParameterType`).
+/// `ParameterCountMismatch` is reported during emission if the number of emitted
+/// typed parameters differs from the reserved count; mid-emission, allocation, or
+/// child type errors may leave partial output.
 ///
 /// ### Example
 ///
@@ -490,7 +559,8 @@ pub fn emit(
 }
 
 /// Share prototype construction between anonymous types and named definitions.
-/// Reserve parameter slots before child emission to keep their range contiguous.
+/// Validate parameter type specs and reserve only typed-parameter slots before
+/// child emission so `anytype` parameters omit AST nodes per Zig 0.17.0.
 /// Zero/one typed parameter uses fn_proto_simple; longer lists use fn_proto_multi
 /// with a SubRange in extra_data. Names, colons, and commas remain token syntax.
 fn emitPrototype(
@@ -500,7 +570,12 @@ fn emitPrototype(
     name: ?[]const u8,
     visibility: Declaration.Visibility,
 ) !Ast.Node.Index {
-    var children = try ChildNodes.init(allocator, context, self.parameters.len, 1);
+    var typed_count: usize = 0;
+    for (self.parameters) |parameter| {
+        try parameter.validate();
+        if (!parameter.is_anytype) typed_count += 1;
+    }
+    var children = try ChildNodes.init(allocator, context, typed_count, 1);
 
     if (visibility == .public) _ = try context.token(allocator, .keyword_pub, null);
     const function_token = try context.token(allocator, .keyword_fn, null);
@@ -508,8 +583,12 @@ fn emitPrototype(
     _ = try context.token(allocator, .l_paren, null);
     for (self.parameters, 0..) |parameter, parameter_index| {
         if (parameter_index != 0) _ = try context.token(allocator, .comma, null);
-        children.appendAssumeCapacity(context, try parameter.emit(allocator, context));
+        if ((try parameter.emit(allocator, context)).unwrap()) |type_node| {
+            if (children.len >= children.count) return error.ParameterCountMismatch;
+            children.appendAssumeCapacity(context, type_node);
+        }
     }
+    if (children.len != children.count) return error.ParameterCountMismatch;
     _ = try context.token(allocator, .r_paren, null);
     const return_node = try self.return_type.emitTypeExpression(allocator, context);
     if (!children.uses_extra) {
