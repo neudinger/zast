@@ -203,6 +203,7 @@
 //! ```
 
 const std = @import("std");
+const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
 const ChildNodes = @import("ChildNodes.zig");
@@ -248,10 +249,7 @@ pub const Parameter = struct {
 
     /// Check that this parameter specifies either `is_anytype` or `type_expression`.
     fn validate(parameter: Parameter) errors.FunctionError!void {
-        if (parameter.is_anytype and parameter.type_expression != null)
-            return error.ConflictingParameterType;
-        if (!parameter.is_anytype and parameter.type_expression == null)
-            return error.MissingParameterType;
+        return descriptor_check.parameter(parameter, false);
     }
 
     /// Emit optional `comptime`, `name:`, and either `anytype` or the type expression.
@@ -401,10 +399,7 @@ pub fn init(
 /// Unnamed parameters remain valid for `emitType`, which still validates parameter
 /// type specifications. Enclosing containers call this before writing headers.
 pub fn validateParameters(self: *const Self) errors.FunctionError!void {
-    for (self.parameters) |parameter| {
-        if (parameter.name == null) return error.MissingParameterName;
-        try parameter.validate();
-    }
+    for (self.parameters) |parameter| try descriptor_check.parameter(parameter, true);
 }
 
 /// Emit `fn (parameters) ReturnType` and return its prototype node index.

@@ -110,6 +110,7 @@
 //! only its type; the enclosing member supplies its name, visibility, and `;`.
 
 const std = @import("std");
+const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
 const InitResult = @import("InitResult.zig").InitResult;
@@ -223,21 +224,11 @@ pub fn init(allocator: std.mem.Allocator, layout: Layout, members: anytype) !Ini
 /// `FunctionError` (`MissingParameterName`, `MissingParameterType`,
 /// `ConflictingParameterType`; `ParameterCountMismatch` can occur mid-emission).
 fn validateMembers(self: *const Self) errors.StructError!void {
-    var fields_seen = false;
-    var fields_ended = false;
-    for (self.members) |member| {
-        switch (member) {
-            .field => |field| {
-                if (field.type_expression == null) return error.MissingFieldType;
-                if (fields_ended) return error.NonContiguousFields;
-                fields_seen = true;
-            },
-            else => {
-                if (fields_seen) fields_ended = true;
-                if (member == .function) try member.function.declaration.validateParameters();
-            },
-        }
-    }
+    if (descriptor_check.structMembers(self.members)) |issue| return switch (issue) {
+        .missing_field_type => error.MissingFieldType,
+        .non_contiguous_field => error.NonContiguousFields,
+        .function_parameter => |info| info.err,
+    };
 }
 
 /// Emit `[extern|packed] struct { ... }` and return its type node.

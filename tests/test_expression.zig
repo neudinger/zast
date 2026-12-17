@@ -281,7 +281,23 @@ test "pointer and slice forms support every const volatile allowzero combination
                     0,
                 );
                 defer allocator.free(expected_source);
-                try expectRenderedType(type_expression, expected_source);
+                if (form_index == 3 and is_allowzero) {
+                    const declaration: zast.Declaration = .{ .value = type_expression };
+                    try std.testing.expectError(
+                        error.UnsupportedPointerQualifier,
+                        helpers.renderDescription(allocator, declaration),
+                    );
+                    var raw_context = try zast.AstContext.init(allocator);
+                    defer raw_context.deinit(allocator);
+                    try declaration.emit(allocator, &raw_context, "Generated", .public);
+                    var owned = try raw_context.finishOwned(allocator);
+                    defer owned.deinit(allocator);
+                    const rendered = try owned.renderAlloc(allocator);
+                    defer allocator.free(rendered);
+                    try helpers.expectFormattedSource(allocator, expected_source, rendered);
+                } else {
+                    try expectRenderedType(type_expression, expected_source);
+                }
             }
         }
     }

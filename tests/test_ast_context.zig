@@ -11,7 +11,8 @@
 //! - Isolated `u32` and sentinel overflow bounds (`checkedEnd`, `checkedSourceEnd`).
 //! - `ChildNodes` sentinel fill on mid-child failure and sequential child emission.
 //! - Centralized error-set exports (`zast.IndexError`, `ContextError`, `EnumError`,
-//!   `UnionError`, `FunctionError`, `StructError`, `ControlFlowError`, `DescriptorError`, `Error`).
+//!   `UnionError`, `FunctionError`, `StructError`, `ControlFlowError`, `IdentifierError`,
+//!   `LiteralError`, `ValidationError`, `DescriptorError`, `Error`).
 //! - Separate and unified `OwnedAst` cleanup at every injected allocation failure.
 //!
 //! ## Allocation setup
@@ -203,14 +204,23 @@ test "repeat finalization and failed emitChecked/finishOwned enforce lifecycle s
     defer owned.deinit(allocator);
     try expectPoisonedOrFinalized(allocator, &finalized_context, .finalized);
 
-    var validation_failed = try AstContext.init(allocator);
-    defer validation_failed.deinit(allocator);
+    var preflight_failed = try AstContext.init(allocator);
+    defer preflight_failed.deinit(allocator);
     const invalid_enum: zast.EnumDeclaration = .{ .backing_type = null, .non_exhaustive = true };
     try testing.expectError(
         error.MissingBackingType,
-        validation_failed.emitChecked(allocator, invalid_enum, "Status", .public),
+        preflight_failed.emitChecked(allocator, invalid_enum, "Status", .public),
     );
-    try expectPoisonedOrFinalized(allocator, &validation_failed, .failed);
+    try testing.expectEqual(AstContext.LifecycleState.building, preflight_failed.state);
+    try testing.expectEqual(@as(usize, 1), preflight_failed.nodes.len);
+    try testing.expectEqual(@as(usize, 0), preflight_failed.tokens.len);
+    try testing.expectEqual(@as(usize, 0), preflight_failed.source.items.len);
+    try testing.expectEqual(@as(usize, 0), preflight_failed.extra_data.items.len);
+    try testing.expectEqual(@as(usize, 0), preflight_failed.declarations.items.len);
+    try preflight_failed.emitChecked(allocator, answer_declaration, "answer", .public);
+    var recovered = try preflight_failed.finishOwned(allocator);
+    defer recovered.deinit(allocator);
+    try verifyTreeAndSource(allocator, &recovered.tree, recovered.source, true);
 
     var partial_failed = try AstContext.init(allocator);
     defer partial_failed.deinit(allocator);
@@ -403,10 +413,14 @@ test "centralized error sets expose exact domain members and aliases" {
     try comptime testing.expect(zast.ControlFlow.Error == zast.ControlFlowError);
     try comptime testing.expect(zast.Identifier.Error == zast.IdentifierError);
     try comptime testing.expect(zast.Literal.Error == zast.LiteralError);
+    try comptime testing.expect(zast.Validation.Error == zast.ValidationError);
     try comptime testing.expect(ReturnErrorSet(AstContext.checkedEnd) == zast.IndexError);
     try comptime testing.expect(ReturnErrorSet(AstContext.checkedSourceEnd) == zast.IndexError);
     try comptime testing.expect(
         ReturnErrorSet(zast.FunctionDeclaration.validateParameters) == zast.FunctionError,
+    );
+    try comptime testing.expect(
+        ReturnErrorSet(zast.Validation.validateAstInvariants) == zast.ContextError,
     );
 
     const expected_cases = .{
@@ -417,6 +431,7 @@ test "centralized error sets expose exact domain members and aliases" {
             "InvalidRootNode",
             "InvalidLifecycle",
             "MissingTokenSpelling",
+            "InvalidAstInvariant",
         } },
         .{ zast.EnumError, &.{"MissingBackingType"} },
         .{ zast.UnionError, &.{"MissingFieldType"} },
@@ -445,6 +460,14 @@ test "centralized error sets expose exact domain members and aliases" {
             "InvalidIdentifier",
         } },
         .{ zast.LiteralError, &.{"InvalidLiteral"} },
+        .{ zast.ValidationError, &.{
+            "CycleDetected",
+            "DepthLimitExceeded",
+            "NodeBudgetExceeded",
+            "OpaqueDescriptorUnchecked",
+            "UnsupportedPointerQualifier",
+            "UnexpectedEnumFieldType",
+        } },
         .{ zast.DescriptorError, &.{
             "MissingBackingType",
             "MissingFieldType",
@@ -464,6 +487,7 @@ test "centralized error sets expose exact domain members and aliases" {
             "InvalidRootNode",
             "InvalidLifecycle",
             "MissingTokenSpelling",
+            "InvalidAstInvariant",
             "MissingBackingType",
             "MissingFieldType",
             "NonContiguousFields",
@@ -478,6 +502,12 @@ test "centralized error sets expose exact domain members and aliases" {
             "EmptyIdentifier",
             "InvalidIdentifier",
             "InvalidLiteral",
+            "CycleDetected",
+            "DepthLimitExceeded",
+            "NodeBudgetExceeded",
+            "OpaqueDescriptorUnchecked",
+            "UnsupportedPointerQualifier",
+            "UnexpectedEnumFieldType",
         } },
     };
     inline for (expected_cases) |error_case| {

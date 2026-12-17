@@ -12,7 +12,7 @@
 //!   and all 11 assignment target/value positions.
 //! - Dot-leading `ForInput.range` upper-bound grouping (`..(.expr)`).
 //! - Pre-write `ControlFlowError` validation with untouched context state and
-//!   `AstContext.emitChecked` poisoning.
+//!   `AstContext.emitChecked` preflight rejection without poisoning.
 //! - Runtime behavioral assertions against the compiled `generated_smoke` module.
 //! - Deterministic allocation-failure cleanup (`resize_fail_index = 0`).
 
@@ -1013,8 +1013,12 @@ test "control-flow pre-write validation rejects invalid descriptors without muta
             case[1],
             checked_ctx.emitChecked(allocator, makeFunc(&stmts), "bad", .public),
         );
-        try testing.expectEqual(AstContext.LifecycleState.failed, checked_ctx.state);
-        try testing.expectError(error.InvalidLifecycle, checked_ctx.finishOwned(allocator));
+        try testing.expectEqual(AstContext.LifecycleState.building, checked_ctx.state);
+        try testing.expectEqual(@as(usize, 0), checked_ctx.tokens.len);
+        try testing.expectEqual(@as(usize, 1), checked_ctx.nodes.len);
+        try testing.expectEqual(@as(usize, 0), checked_ctx.source.items.len);
+        try testing.expectEqual(@as(usize, 0), checked_ctx.extra_data.items.len);
+        try testing.expectEqual(@as(usize, 0), checked_ctx.declarations.items.len);
     }
 
     // emitInternal(..., false) also rejects declaration and control-flow statements pre-write.

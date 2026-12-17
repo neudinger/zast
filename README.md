@@ -294,6 +294,21 @@ formats wide hex, signed `minInt`, string, and char values via `Literal`, and
 generates deterministic collision-free names via `NameScope` (`reserveName`,
 `freshName`, `stmtDeclRaw`, `identRaw`).
 
+## 22. Preflight validation and diagnostics
+
+[Copyable guide](docs/examples.md#22-preflight-validation-and-diagnostics) ·
+[Runnable example](examples/validation.zig) · [Related tests](tests/test_validation.zig)
+
+Inspect shared expression DAGs with `Validation.validate`, catch cycles,
+depth/node-budget blowup, malformed spellings, and structural errors before any
+AST writes via `AstContext.emitChecked` / `emitCheckedWithOptions` (leaving the
+context untouched on preflight failure and formatting exact graph paths through
+`Diagnostics.Diagnostic`), and rely on automatic zero-allocation
+`Validation.validateAstInvariants` during `finishOwned` / `finish`. Default
+preflight limits (`max_depth = 512`, `max_emitted_nodes = 1_000_000`,
+integer-only `.integer_literal`, `[*c]allowzero` rejection) can be tuned via
+`Validation.Options` or bypassed with raw `emit`.
+
 ## Complete runner
 
 [Runnable example](examples/declarations.zig) · [AST lifecycle tests](tests/test_ast_context.zig)
@@ -340,6 +355,7 @@ Run these commands from this directory:
 | `zig build run-control-flow` | [Conditionals, value `if`, `for`/`inline for`, `while`, `break`, and `continue`](examples/control_flow.zig) | [Control flow](tests/test_control_flow.zig) |
 | `zig build run-generics` | [Generic `comptime` and `anytype` function signatures](examples/generics.zig) | [Generic functions](tests/test_generic_function.zig) |
 | `zig build run-builder` | [Arena-backed `Builder`, safe identifiers, wide literals, and `NameScope`](examples/builder.zig) | [Builder and identifiers](tests/test_builder.zig) |
+| `zig build run-validation` | [Preflight DAG validation, structured diagnostics, and untouched-context recovery](examples/validation.zig) | [Validation and diagnostics](tests/test_validation.zig) |
 | `zig build run-json-schema` | [Original JSON playground](examples/json_schema/main.zig) | [Schema enums](tests/test_enum_declaration.zig) |
 | `zig build run-flatbuf-json` | [Small FlatBuffers schema JSON example](examples/flatbuf_json/README.md) | [JSON example](tests/test_flatbuf_json.zig) |
 | `zig build run-computational-evaluator` | [Generic computational evaluator](examples/computational_evaluator.zig) | [Generated evaluator](tests/test_generated_evaluator.zig) (`zig build test-generated`) |

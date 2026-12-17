@@ -29,6 +29,7 @@
 //! | `test_flatbuf_json.zig` | Small JSON example and compiled native output |
 //! | `test_generated_evaluator.zig` | Gate A compiled computational evaluator reference tests |
 //! | `test_builder.zig` | Safe identifiers, `NameScope`, typed literals, and `Builder` |
+//! | `test_validation.zig` | Preflight DAG validation, diagnostics, and AST invariants |
 //!
 //! ## Reading the assertions
 //!
@@ -62,4 +63,5 @@ test {
     _ = @import("test_flatbuf_json.zig");
     _ = @import("test_generated_evaluator.zig");
     _ = @import("test_builder.zig");
+    _ = @import("test_validation.zig");
 }

@@ -46,6 +46,8 @@
 //! | `Identifier` | Safe identifier escaping, validation, and deterministic `NameScope` |
 //! | `Literal` | Wide/signed integer, bigint, string, char, and primitive literal helpers |
 //! | `Builder` | Optional arena-backed owning convenience facade over standard descriptors |
+//! | `Diagnostics` | Structured diagnostic codes, graph paths, and owned formatted messages |
+//! | `Validation` | Preflight `O(|V| + |E|)` DAG validation and post-emission AST invariants |
 //! | `AstContext` | Unmanaged token, source, node, and extra-data storage for one file |
 //!
 //! ## Ownership and scope
@@ -65,7 +67,8 @@
 //! | Component | Checks performed before its own syntax is written |
 //! | --- | --- |
 //! | `AstContext` (lifecycle) | `MissingRootNode`, `InvalidRootNode`, `InvalidLifecycle` |
-//! | `AstContext` (storage) | `IndexOverflow`, `MissingTokenSpelling` |
+//! | `AstContext` (storage) | `IndexOverflow`, `MissingTokenSpelling`, `InvalidAstInvariant` |
+//! | `Validation` | Cycles, depth/node budgets, spellings, pointer/enum rules, opaque policy |
 //! | `EnumDeclaration` | `MissingBackingType` for explicit values or a catch-all without a backing type |
 //! | `UnionDeclaration` | `MissingFieldType` for an untagged union field without a payload type |
 //! | `StructDeclaration` | `MissingFieldType`, `NonContiguousFields`, and method pre-write checks |
@@ -75,14 +78,16 @@
 //! Constructors allocate without validating. All public non-allocation error sets
 //! live in `errors.zig` and are re-exported here (`IndexError`, `ContextError`,
 //! `EnumError`, `UnionError`, `FunctionError`, `StructError`, `ControlFlowError`,
-//! `IdentifierError`, `LiteralError`, `DescriptorError`, and `Error`). Emitters
-//! recheck current borrowed inputs, but do not validate the entire child graph before
-//! writing a parent. Allocation, child validation,
-//! and mid-emission `ParameterCountMismatch` errors can therefore leave partial
-//! output; discard and clean up that context.
-//! `AstContext.emitChecked` poisons `state` to `.failed` on emission failure so
-//! partial contexts cannot be finalized. `Declaration`, `Field`, and `Container`
-//! supply syntax without additional semantic validation.
+//! `IdentifierError`, `LiteralError`, `ValidationError`, `DescriptorError`, and
+//! `Error`). Raw `emit` methods recheck current borrowed inputs without walking
+//! the full child graph first, so allocation, child validation, and mid-emission
+//! `ParameterCountMismatch` errors can leave partial output.
+//! `AstContext.emitChecked` and `emitCheckedWithOptions` run preflight
+//! `Validation.validateDeclaration` before mutating the context (leaving `state`
+//! and buffers untouched on preflight failure) and poison `state` to `.failed`
+//! on mid-emission failure. `finishOwned` and `finish` run zero-allocation
+//! `Validation.validateAstInvariants` before transferring buffers. `Declaration`,
+//! `Field`, and `Container` supply syntax without additional emitter checks.
 //!
 //! Input formats such as JSON belong to the calling application. These
 //! components accept Zig descriptions independently of how they were obtained.
@@ -126,11 +131,16 @@ pub const NameScope = Identifier.NameScope;
 pub const Literal = @import("Literal.zig");
 /// Optional arena-backed owning convenience facade building standard `zast` descriptors.
 pub const Builder = @import("Builder.zig");
+/// Structured validation diagnostic codes, graph paths, and owned formatted diagnostics.
+pub const Diagnostics = @import("Diagnostics.zig");
+/// Preflight `O(|V| + |E|)` descriptor-graph validator and post-emission AST invariant checks.
+pub const Validation = @import("Validation.zig");
 
 /// Capacity and index-bound error set (`IndexOverflow`).
 pub const IndexError = errors.IndexError;
-/// `AstContext` lifecycle, root-node, spelling, and bounds error set (`IndexOverflow`,
-/// `MissingRootNode`, `InvalidRootNode`, `InvalidLifecycle`, `MissingTokenSpelling`).
+/// `AstContext` lifecycle, root-node, spelling, invariant, and bounds error set
+/// (`IndexOverflow`, `MissingRootNode`, `InvalidRootNode`, `InvalidLifecycle`,
+/// `MissingTokenSpelling`, `InvalidAstInvariant`).
 pub const ContextError = errors.ContextError;
 /// Enum descriptor validation error set (`MissingBackingType`).
 pub const EnumError = errors.EnumError;
@@ -150,6 +160,10 @@ pub const ControlFlowError = errors.ControlFlowError;
 pub const IdentifierError = errors.IdentifierError;
 /// Literal formatting and validation error set (`InvalidLiteral`).
 pub const LiteralError = errors.LiteralError;
+/// Preflight descriptor graph validation error set (`CycleDetected`,
+/// `DepthLimitExceeded`, `NodeBudgetExceeded`, `OpaqueDescriptorUnchecked`,
+/// `UnsupportedPointerQualifier`, `UnexpectedEnumFieldType`).
+pub const ValidationError = errors.ValidationError;
 /// Combined descriptor validation and emission error set (`MissingBackingType`,
 /// `MissingFieldType`, `NonContiguousFields`, `MissingParameterName`,
 /// `MissingParameterType`, `ConflictingParameterType`, `ParameterCountMismatch`,
@@ -157,5 +171,5 @@ pub const LiteralError = errors.LiteralError;
 /// `InvalidBranchStatement`).
 pub const DescriptorError = errors.DescriptorError;
 /// Combined non-allocation error set (`ContextError || DescriptorError ||
-/// IdentifierError || LiteralError`).
+/// IdentifierError || LiteralError || ValidationError`).
 pub const Error = errors.Error;

@@ -3,9 +3,11 @@
 //! ## Lifecycle
 //!
 //! Prefer `AstContext.init(allocator)` (reserving `.root` at index zero),
-//! `emitChecked` (poisoning `state` to `.failed` on error), and `finishOwned`
-//! (returning single-owner `OwnedAst`). The legacy `.{}` path with manual
-//! `.root` reservation and `finish` remains supported under the same checks.
+//! `emitChecked` or `emitCheckedWithOptions` (running preflight descriptor
+//! validation before emitting and poisoning `state` to `.failed` on mid-emission
+//! error), and `finishOwned` (verifying AST buffer invariants and returning
+//! single-owner `OwnedAst`). The legacy `.{}` path with manual `.root`
+//! reservation and `finish` remains supported under the same checks.
 //!
 //! Tokens describe source spelling; nodes describe how the constructs connect.
 //! Both must agree for rendering to work. `source.items` contains unformatted
@@ -30,11 +32,13 @@
 //! Zig spelling for the tag. Checked paths do not parse or compile the
 //! generated syntax.
 //!
-//! Readiness errors leave `state` unchanged. After readiness checks pass,
-//! errors from `emitChecked` or `finishOwned` set `state` to `.failed` without
-//! rolling back partial writes. Clean up a failed context via `deinit` rather
-//! than retrying or rendering. Direct writes to public buffer fields can
-//! bypass `emitChecked` guarantees.
+//! Readiness, preflight validation (`emitChecked`/`emitCheckedWithOptions`),
+//! and structural AST invariant checks (`finishOwned`/`finish`) run before any
+//! buffer mutation and leave `state` and buffers unchanged on failure. Once
+//! emission or finalization begins mutating buffers, errors set `state` to
+//! `.failed` without rolling back partial writes. Clean up a failed context via
+//! `deinit` rather than retrying or rendering. Direct writes to public buffer
+//! fields can bypass `emitChecked` guarantees until checked at finalization.
 //!
 //! ## Complete example
 //!
@@ -78,6 +82,8 @@
 const std = @import("std");
 const errors = @import("errors.zig");
 const Declaration = @import("Declaration.zig");
+const Diagnostics = @import("Diagnostics.zig");
+const Validation = @import("Validation.zig");
 const Ast = std.zig.Ast;
 const Token = std.zig.Token;
 const Allocator = std.mem.Allocator;
@@ -98,10 +104,11 @@ pub const LifecycleState = enum {
     finalized,
 };
 
-/// Errors reported by `AstContext` lifecycle, root, spelling, and capacity checks.
+/// Errors reported by `AstContext` lifecycle, root, spelling, invariant, and capacity checks.
 ///
 /// Alias of `zast.ContextError` (`MissingRootNode`, `InvalidRootNode`,
-/// `InvalidLifecycle`, `IndexOverflow`, `MissingTokenSpelling`).
+/// `InvalidLifecycle`, `IndexOverflow`, `MissingTokenSpelling`,
+/// `InvalidAstInvariant`).
 pub const Error = errors.ContextError;
 
 /// Single-owner wrapper packaging `std.zig.Ast` and its separately freed source buffer.
@@ -286,16 +293,25 @@ fn validateReady(self: *const Self) Error!void {
     }
 }
 
-/// Emit one named root declaration, poisoning `state` to `.failed` on error.
+/// Validate and emit one named root declaration with default `Validation.Options`.
 ///
 /// ### Preconditions and errors
 ///
 /// `description` must implement `emit(allocator, *AstContext, name, visibility)`.
-/// Readiness checks run first and leave `state` and buffers untouched on
-/// `error.InvalidLifecycle`, `error.MissingRootNode`, or `error.InvalidRootNode`.
-/// Any error returned by `description.emit` (allocation, `AstContext.Error`, or
-/// descriptor validation) transitions `state` to `.failed` without rolling back
-/// partial writes; call `deinit(allocator)` rather than retrying or finalizing.
+/// Readiness checks and `Validation.validateDeclaration` run before any buffer
+/// writes; errors from readiness or preflight leave `state` (`.building`) and
+/// all context buffers untouched so the context remains usable. Default
+/// preflight enforces `max_depth = 512`, `max_emitted_nodes = 1_000_000`,
+/// token-spelling validation (including integer-only `.integer_literal`), and
+/// rejects `[*c]allowzero`; raise limits or disable spelling checks through
+/// `emitCheckedWithOptions`, or use raw `description.emit` to opt out. Any error
+/// returned after preflight passes by `description.emit` (allocation,
+/// `AstContext.Error`, `ParameterCountMismatch`, or custom emitter error)
+/// transitions `state` to `.failed` without rolling back partial writes; call
+/// `deinit(allocator)` rather than retrying or finalizing.
+///
+/// Use `emitCheckedWithOptions` to supply custom `Validation.Options` or capture
+/// a structured `Diagnostics.Diagnostic`.
 ///
 /// ### Example
 ///
@@ -318,9 +334,84 @@ pub fn emitChecked(
     name: []const u8,
     visibility: Declaration.Visibility,
 ) !void {
-    try context.validateReady();
+    try context.emitCheckedWithOptions(allocator, description, name, visibility, .{}, null);
+}
+
+/// Validate with custom `options` and emit one named root declaration,
+/// optionally populating an owned `Diagnostics.Diagnostic` on failure.
+///
+/// ### Ownership and errors
+///
+/// Resets `diagnostic_out.*` to `null` when provided. Readiness checks and
+/// `Validation.validateDeclaration` run before any buffer mutation; failures
+/// there leave `state` and buffers untouched and populate `diagnostic_out` on
+/// non-allocation errors. Once `description.emit` begins, any error transitions
+/// `state` to `.failed` (and populates `diagnostic_out` for non-OOM failures).
+///
+/// `error.OutOfMemory` always propagates directly without populating a
+/// diagnostic. When `diagnostic_out.*` is non-null after an error, release it
+/// with `deinit(allocator)`.
+pub fn emitCheckedWithOptions(
+    context: *Self,
+    allocator: Allocator,
+    description: anytype,
+    name: []const u8,
+    visibility: Declaration.Visibility,
+    options: Validation.Options,
+    diagnostic_out: ?*?Diagnostics.Diagnostic,
+) !void {
+    if (diagnostic_out) |slot| slot.* = null;
+    context.validateReady() catch |err| {
+        if (diagnostic_out) |slot| {
+            slot.* = try Diagnostics.Diagnostic.init(
+                allocator,
+                Diagnostics.codeFromError(err),
+                &.{.{ .declaration = name }},
+                readinessDetail(err),
+            );
+        }
+        return err;
+    };
+    _ = try Validation.validateDeclaration(
+        allocator,
+        description,
+        name,
+        options,
+        diagnostic_out,
+    );
     errdefer context.state = .failed;
-    try description.emit(allocator, context, name, visibility);
+    description.emit(allocator, context, name, visibility) catch |err| {
+        const any_err: anyerror = err;
+        if (diagnostic_out) |slot| {
+            if (any_err != error.OutOfMemory) {
+                slot.* = try Diagnostics.Diagnostic.init(
+                    allocator,
+                    codeFromAnyError(any_err),
+                    &.{.{ .declaration = name }},
+                    @errorName(any_err),
+                );
+            }
+        }
+        return err;
+    };
+}
+
+fn readinessDetail(err: Error) []const u8 {
+    return switch (err) {
+        error.MissingRootNode => "context has no root node (nodes.len == 0)",
+        error.InvalidRootNode => "node zero is not .root",
+        error.InvalidLifecycle => "context is not in .building state or already has .eof",
+        else => @errorName(err),
+    };
+}
+
+fn codeFromAnyError(err: anyerror) Diagnostics.Code {
+    inline for (@typeInfo(errors.Error).error_set.error_names.?) |err_name| {
+        if (err == @field(errors.Error, err_name)) {
+            return Diagnostics.codeFromError(@field(errors.Error, err_name));
+        }
+    }
+    return .invalid_descriptor;
 }
 
 /// Connect root declarations, append `.eof`, and transfer storage into `OwnedAst`.
@@ -328,10 +419,16 @@ pub fn emitChecked(
 /// ### Preconditions and errors
 ///
 /// Call once after all emission, in `.building` state with `.root` at node zero
-/// and no trailing `.eof`. Does not parse or validate syntax. Readiness checks
-/// leave `state` untouched; errors during finalization (`error.OutOfMemory`,
-/// `error.IndexOverflow`, `error.InvalidLifecycle`) transition `state` to `.failed`
-/// and may leave partial writes — call `deinit` instead of retrying.
+/// and no trailing `.eof`. Runs readiness checks and zero-allocation
+/// `Validation.validateAstInvariants` before mutating buffers; failures there
+/// (`MissingRootNode`, `InvalidRootNode`, `InvalidLifecycle`,
+/// `InvalidAstInvariant`) leave `state` and buffers untouched. The invariant
+/// check verifies root, token, node-index, `extra_data`, and sentinel-slot
+/// bounds across all Zig `0.17.0` node layouts; it does not check node-graph
+/// acyclicity or Zig syntax/semantics. Errors during finalization after checks
+/// pass (`error.OutOfMemory`, `error.IndexOverflow`, `error.InvalidLifecycle`)
+/// transition `state` to `.failed` and may leave partial writes — call `deinit`
+/// instead of retrying. Does not parse or compile the generated syntax.
 ///
 /// ### Ownership after success
 ///
@@ -344,6 +441,7 @@ pub fn emitChecked(
 /// The module's complete example demonstrates finalization, rendering, and cleanup.
 pub fn finishOwned(context: *Self, allocator: Allocator) ResultError!OwnedAst {
     try context.validateReady();
+    try Validation.validateAstInvariants(context);
     errdefer context.state = .failed;
 
     // Root members follow any extra data already written by child constructs.

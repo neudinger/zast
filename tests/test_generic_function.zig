@@ -363,15 +363,15 @@ test "invalid parameter specifications fail pre-write across all function and st
         try testing.expectError(case[1], record.emit(allocator, &direct, "Bad", .public));
         try expectUntouchedContext(&direct);
 
-        // AstContext.emitChecked poisons state to .failed on validation failure.
+        // AstContext.emitChecked rejects invalid descriptors in preflight without mutating.
         var checked = try AstContext.init(allocator);
         defer checked.deinit(allocator);
         try testing.expectError(
             case[1],
             checked.emitChecked(allocator, &func_decl, "bad", .public),
         );
-        try testing.expectEqual(AstContext.LifecycleState.failed, checked.state);
-        try testing.expectError(error.InvalidLifecycle, checked.finishOwned(allocator));
+        try testing.expectEqual(AstContext.LifecycleState.building, checked.state);
+        try expectUntouchedContext(&checked);
     }
 }
 

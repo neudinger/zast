@@ -850,3 +850,29 @@ example combines keyword/punctuation escaping (`Identifier`), wide hex, signed
 collision-free temporary names (`NameScope` via `reserveName`/`freshName`),
 validated raw bindings (`stmtDeclRaw`/`identRaw` avoiding double-escaping), and
 shared DAG expression reuse (`values[0]`) inside a dynamic loop.
+
+## 22. Preflight validation and diagnostics
+
+[README summary](../README.md#22-preflight-validation-and-diagnostics) ·
+[Runnable example](../examples/validation.zig) · [Related tests](../tests/test_validation.zig)
+
+**Rendered output**
+
+```zig
+// report: unique=3 max_depth=2 estimated_nodes=7
+// [cycle_detected] declaration("loop") -> value -> negate -> negate
+//   detail: cycle detected in descriptor graph
+// [invalid_identifier] declaration("eval") -> body -> statements[0] -> return -> binary.right
+//   detail: invalid Zig identifier or builtin spelling
+pub fn evaluate(wire: u32) u32 {
+    return (wire +% wire) *% (wire +% wire);
+}
+```
+
+Run with `zig build run-validation`. `Validation.validate` walks borrowed
+descriptor graphs in `O(|V| + |E|)` time and returns unique, depth, and
+expanded-node metrics. `AstContext.emitCheckedWithOptions` rejects cyclic and
+malformed descriptors in preflight with owned `Diagnostics.Diagnostic` paths
+while leaving `AstContext` in `.building` state with zero bytes written, so the
+same context can recover and emit a valid function finalized through
+`finishOwned` (which runs zero-allocation `Validation.validateAstInvariants`).

@@ -71,6 +71,7 @@ const std = @import("std");
 const AstContext = @import("AstContext.zig");
 const Block = @import("Block.zig");
 const ChildNodes = @import("ChildNodes.zig");
+const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const expression_module = @import("Expression.zig");
 const Expression = expression_module.Expression;
@@ -112,16 +113,7 @@ pub const Body = union(enum) {
     statement: *const Block.Statement,
 
     fn validate(body: Body, allow_control_flow: bool) Error!void {
-        switch (body) {
-            .block => {},
-            .statement => |statement| switch (statement.*) {
-                .declaration => return error.InvalidBranchStatement,
-                .@"if", .@"for", .@"while" => if (!allow_control_flow) {
-                    return error.InvalidBranchStatement;
-                },
-                else => {},
-            },
-        }
+        return descriptor_check.branchStatement(body, allow_control_flow);
     }
 
     fn emitBranch(
@@ -361,9 +353,7 @@ pub const For = struct {
         allocator: std.mem.Allocator,
         context: *AstContext,
     ) anyerror!Block.StatementEmitResult {
-        if (self.inputs.len == 0) return error.EmptyForInputs;
-        if (self.captures.len != self.inputs.len) return error.CaptureCountMismatch;
-        if (self.inputs.len > std.math.maxInt(u31)) return error.IndexOverflow;
+        try descriptor_check.forHeader(self.inputs.len, self.captures.len);
         try validateBranches(self.body, self.else_body, null);
 
         const has_else = self.else_body != null;

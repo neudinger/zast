@@ -3,19 +3,24 @@
 //! Define all library error sets here and reference them at each failure site.
 //! The `zast` root module re-exports `IndexError`, `ContextError`, `EnumError`,
 //! `UnionError`, `FunctionError`, `StructError`, `ControlFlowError`,
-//! `IdentifierError`, `LiteralError`, `DescriptorError`, and `Error`, while
-//! `AstContext.Error` aliases `ContextError`, `ControlFlow.Error` aliases
-//! `ControlFlowError`, `Identifier.Error` aliases `IdentifierError`, and
-//! `Literal.Error` aliases `LiteralError`.
+//! `IdentifierError`, `LiteralError`, `ValidationError`, `DescriptorError`, and
+//! `Error`, while `AstContext.Error` aliases `ContextError`, `ControlFlow.Error`
+//! aliases `ControlFlowError`, `Identifier.Error` aliases `IdentifierError`,
+//! `Literal.Error` aliases `LiteralError`, and `Validation.Error` aliases
+//! `ValidationError`.
 //!
 //! Descriptor validation errors (`EnumError`, `UnionError`, `FunctionError`,
 //! `StructError`, `ControlFlowError`) are checked before a component writes its
 //! own syntax, except `FunctionError.ParameterCountMismatch`, which is reported
 //! during emission if the number of emitted typed parameters differs from the
 //! reserved count (leaving partial output).
-//! `AstContext` checked paths validate preconditions before mutating and poison
-//! `state` to `.failed` on mid-operation failure. Allocating operations can
-//! additionally return `std.mem.Allocator.Error`.
+//! `Validation` runs full preflight graph checks (`ValidationError`,
+//! `DescriptorError`, `IdentifierError`, `LiteralError`, and `IndexError`) before
+//! any AST mutation occurs. `AstContext.emitChecked` runs preflight before
+//! entering its fail-closed emit guard, leaving `state` and buffers untouched on
+//! readiness or preflight failure and poisoning `state` to `.failed` on
+//! mid-emission failure. Allocating operations can additionally return
+//! `std.mem.Allocator.Error`.
 
 /// Capacity and index-bound checks for `u32`-indexed AST buffers.
 pub const IndexError = error{
@@ -33,6 +38,10 @@ pub const ContextError = IndexError || error{
     InvalidLifecycle,
     /// `null` spelling was passed to `token` for a tag whose `lexeme()` is `null`.
     MissingTokenSpelling,
+    /// Built AST buffers violate a structural invariant (invalid node, token,
+    /// `extra_data`, or declaration index, non-monotonic token offsets, stray `.eof`,
+    /// or an unfilled `ChildNodes` sentinel slot).
+    InvalidAstInvariant,
 };
 
 /// Enum descriptor validation failures reported before enum syntax is emitted.
@@ -98,12 +107,30 @@ pub const LiteralError = error{
     InvalidLiteral,
 };
 
+/// Preflight descriptor graph validation failures reported before AST mutation.
+pub const ValidationError = error{
+    /// A descriptor pointer or slice graph contains a cycle.
+    CycleDetected,
+    /// Descriptor nesting exceeds `Validation.Options.max_depth`.
+    DepthLimitExceeded,
+    /// Estimated emitted AST node count exceeds `Validation.Options.max_emitted_nodes`.
+    NodeBudgetExceeded,
+    /// An opaque custom descriptor (`Expression.fromType` or custom root emitter) was
+    /// rejected under `Validation.OpaquePolicy.reject`.
+    OpaqueDescriptorUnchecked,
+    /// A pointer type uses a qualifier rejected by Zig (such as `allowzero` on `[*c]T`).
+    UnsupportedPointerQualifier,
+    /// An enum field specifies a non-null `type_expression` (enum fields have no types in Zig).
+    UnexpectedEnumFieldType,
+};
+
 /// Combined descriptor validation errors across enum, union, function, struct, and control flow.
 pub const DescriptorError =
     EnumError || UnionError || FunctionError || StructError || ControlFlowError;
 
 /// Combined non-allocation errors reported across `zast` context, descriptor,
-/// identifier, and literal operations.
+/// identifier, literal, and validation operations.
 ///
 /// Allocating operations can additionally return `std.mem.Allocator.Error`.
-pub const Error = ContextError || DescriptorError || IdentifierError || LiteralError;
+pub const Error =
+    ContextError || DescriptorError || IdentifierError || LiteralError || ValidationError;

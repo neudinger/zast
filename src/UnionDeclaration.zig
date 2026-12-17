@@ -51,6 +51,7 @@
 //! ```
 
 const std = @import("std");
+const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
 const InitResult = @import("InitResult.zig").InitResult;
@@ -196,9 +197,8 @@ pub fn init(
 /// fields may change through a mutable descriptor or through a borrowed alias.
 /// Does not check names, duplicate fields, value expressions, or tag-type validity.
 fn validateFields(self: *const Self) errors.UnionError!void {
-    if (self.tag_type != .untagged) return;
-    for (self.fields) |union_field| {
-        if (union_field.type_expression == null) return error.MissingFieldType;
+    if (descriptor_check.untaggedUnionField(self.tag_type, self.fields) != null) {
+        return error.MissingFieldType;
     }
 }
 

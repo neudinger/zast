@@ -52,6 +52,7 @@
 //! ```
 
 const std = @import("std");
+const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
 const InitResult = @import("InitResult.zig").InitResult;
@@ -153,12 +154,11 @@ pub fn init(
 /// after init, either through a mutable descriptor or through a borrowed alias.
 /// It does not validate field type annotations, names, duplicates, or value ranges.
 fn validateBackingType(self: *const Self) errors.EnumError!void {
-    if (self.backing_type != null) return;
-    if (self.non_exhaustive) return error.MissingBackingType;
-    for (self.fields) |enum_field| {
-        if (enum_field.value != null or std.mem.eql(u8, enum_field.name, "_"))
-            return error.MissingBackingType;
-    }
+    if (descriptor_check.enumBacking(
+        self.backing_type,
+        self.non_exhaustive,
+        self.fields,
+    ) != null) return error.MissingBackingType;
 }
 
 /// Emit `enum(backing_type) { ... }` or `enum { ... }` and return its node.
