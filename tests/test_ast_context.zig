@@ -401,6 +401,8 @@ fn expectErrorSetNames(comptime ErrorSet: type, expected_names: []const []const 
 test "centralized error sets expose exact domain members and aliases" {
     try comptime testing.expect(zast.AstContext.Error == zast.ContextError);
     try comptime testing.expect(zast.ControlFlow.Error == zast.ControlFlowError);
+    try comptime testing.expect(zast.Identifier.Error == zast.IdentifierError);
+    try comptime testing.expect(zast.Literal.Error == zast.LiteralError);
     try comptime testing.expect(ReturnErrorSet(AstContext.checkedEnd) == zast.IndexError);
     try comptime testing.expect(ReturnErrorSet(AstContext.checkedSourceEnd) == zast.IndexError);
     try comptime testing.expect(
@@ -438,6 +440,11 @@ test "centralized error sets expose exact domain members and aliases" {
             "UnexpectedElseCapture",
             "InvalidBranchStatement",
         } },
+        .{ zast.IdentifierError, &.{
+            "EmptyIdentifier",
+            "InvalidIdentifier",
+        } },
+        .{ zast.LiteralError, &.{"InvalidLiteral"} },
         .{ zast.DescriptorError, &.{
             "MissingBackingType",
             "MissingFieldType",
@@ -468,6 +475,9 @@ test "centralized error sets expose exact domain members and aliases" {
             "CaptureCountMismatch",
             "UnexpectedElseCapture",
             "InvalidBranchStatement",
+            "EmptyIdentifier",
+            "InvalidIdentifier",
+            "InvalidLiteral",
         } },
     };
     inline for (expected_cases) |error_case| {

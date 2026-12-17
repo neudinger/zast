@@ -283,6 +283,17 @@ module tested against an independent mod-17 reference fixture. This is an
 illustrative code-generation example, not a proof system or cryptographic
 implementation.
 
+## 21. Owning builder, safe identifiers, and wide literals
+
+[Copyable guide](docs/examples.md#21-owning-builder-safe-identifiers-and-wide-literals) ·
+[Runnable example](examples/builder.zig) · [Related tests](tests/test_builder.zig)
+
+Use `Builder` when constructing AST descriptions dynamically in loops. It owns
+copied descriptors in an arena, escapes keywords and punctuation via `Identifier`,
+formats wide hex, signed `minInt`, string, and char values via `Literal`, and
+generates deterministic collision-free names via `NameScope` (`reserveName`,
+`freshName`, `stmtDeclRaw`, `identRaw`).
+
 ## Complete runner
 
 [Runnable example](examples/declarations.zig) · [AST lifecycle tests](tests/test_ast_context.zig)
@@ -301,8 +312,9 @@ until emission completes, and release the arena afterwards.
 AST buffers use the allocator passed to `emit`. Token spelling is copied into
 the context. The renderer formats the finished AST; it does not type-check the
 generated program. Compile generated output to verify name resolution and
-semantics. Identifier and literal spellings must already be valid Zig syntax;
-use `std.zig.fmtId` when converting external names.
+semantics. Borrowed descriptors expect already-valid Zig identifier and literal
+spellings; use `Identifier`, `Literal`, and `Builder` (or `std.zig.fmtId`) when
+converting external names or building expressions dynamically in loops.
 
 ## Runnable examples and schema input
 
@@ -327,6 +339,7 @@ Run these commands from this directory:
 | `zig build run-access` | [Indexing, slicing, optional unwrap, and pointer dereference](examples/access.zig) | [Access expressions](tests/test_access_expression.zig) |
 | `zig build run-control-flow` | [Conditionals, value `if`, `for`/`inline for`, `while`, `break`, and `continue`](examples/control_flow.zig) | [Control flow](tests/test_control_flow.zig) |
 | `zig build run-generics` | [Generic `comptime` and `anytype` function signatures](examples/generics.zig) | [Generic functions](tests/test_generic_function.zig) |
+| `zig build run-builder` | [Arena-backed `Builder`, safe identifiers, wide literals, and `NameScope`](examples/builder.zig) | [Builder and identifiers](tests/test_builder.zig) |
 | `zig build run-json-schema` | [Original JSON playground](examples/json_schema/main.zig) | [Schema enums](tests/test_enum_declaration.zig) |
 | `zig build run-flatbuf-json` | [Small FlatBuffers schema JSON example](examples/flatbuf_json/README.md) | [JSON example](tests/test_flatbuf_json.zig) |
 | `zig build run-computational-evaluator` | [Generic computational evaluator](examples/computational_evaluator.zig) | [Generated evaluator](tests/test_generated_evaluator.zig) (`zig build test-generated`) |

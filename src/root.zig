@@ -43,6 +43,9 @@
 //! | `Block` | Statements in a function body or nested scope |
 //! | `ControlFlow` | `if`, `for`, `inline for`, `while`, `inline while`, and value `if` |
 //! | `Container` | A type's member body and AST layout after its header |
+//! | `Identifier` | Safe identifier escaping, validation, and deterministic `NameScope` |
+//! | `Literal` | Wide/signed integer, bigint, string, char, and primitive literal helpers |
+//! | `Builder` | Optional arena-backed owning convenience facade over standard descriptors |
 //! | `AstContext` | Unmanaged token, source, node, and extra-data storage for one file |
 //!
 //! ## Ownership and scope
@@ -72,8 +75,9 @@
 //! Constructors allocate without validating. All public non-allocation error sets
 //! live in `errors.zig` and are re-exported here (`IndexError`, `ContextError`,
 //! `EnumError`, `UnionError`, `FunctionError`, `StructError`, `ControlFlowError`,
-//! `DescriptorError`, and `Error`). Emitters recheck current borrowed inputs, but do not validate
-//! the entire child graph before writing a parent. Allocation, child validation,
+//! `IdentifierError`, `LiteralError`, `DescriptorError`, and `Error`). Emitters
+//! recheck current borrowed inputs, but do not validate the entire child graph before
+//! writing a parent. Allocation, child validation,
 //! and mid-emission `ParameterCountMismatch` errors can therefore leave partial
 //! output; discard and clean up that context.
 //! `AstContext.emitChecked` poisons `state` to `.failed` on emission failure so
@@ -114,6 +118,14 @@ pub const UnionDeclaration = @import("UnionDeclaration.zig");
 pub const FunctionDeclaration = @import("FunctionDeclaration.zig");
 /// Struct descriptions composing fields, functions, and named bindings.
 pub const StructDeclaration = @import("StructDeclaration.zig");
+/// Safe Zig identifier escaping, single-token validation, and `NameScope`.
+pub const Identifier = @import("Identifier.zig");
+/// Deterministic, collision-free fresh-name scope (`Identifier.NameScope`).
+pub const NameScope = Identifier.NameScope;
+/// Safe typed literal constructors and single-token validators for `Expression`.
+pub const Literal = @import("Literal.zig");
+/// Optional arena-backed owning convenience facade building standard `zast` descriptors.
+pub const Builder = @import("Builder.zig");
 
 /// Capacity and index-bound error set (`IndexOverflow`).
 pub const IndexError = errors.IndexError;
@@ -134,11 +146,16 @@ pub const StructError = errors.StructError;
 /// Control-flow descriptor validation error set (`EmptyForInputs`, `CaptureCountMismatch`,
 /// `UnexpectedElseCapture`, `InvalidBranchStatement`).
 pub const ControlFlowError = errors.ControlFlowError;
+/// Identifier escaping, validation, and scope error set (`EmptyIdentifier`, `InvalidIdentifier`).
+pub const IdentifierError = errors.IdentifierError;
+/// Literal formatting and validation error set (`InvalidLiteral`).
+pub const LiteralError = errors.LiteralError;
 /// Combined descriptor validation and emission error set (`MissingBackingType`,
 /// `MissingFieldType`, `NonContiguousFields`, `MissingParameterName`,
 /// `MissingParameterType`, `ConflictingParameterType`, `ParameterCountMismatch`,
 /// `EmptyForInputs`, `CaptureCountMismatch`, `UnexpectedElseCapture`,
 /// `InvalidBranchStatement`).
 pub const DescriptorError = errors.DescriptorError;
-/// Combined non-allocation error set (`ContextError || DescriptorError`).
+/// Combined non-allocation error set (`ContextError || DescriptorError ||
+/// IdentifierError || LiteralError`).
 pub const Error = errors.Error;

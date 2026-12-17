@@ -817,3 +817,36 @@ AST parity, deterministic output, allocation-failure cleanup, and compiled
 execution against an independent test-only modulo-17 reference field. This is
 an illustrative generic code-generation example, not a proof system or
 cryptographic library.
+
+## 21. Owning builder, safe identifiers, and wide literals
+
+[README summary](../README.md#21-owning-builder-safe-identifiers-and-wide-literals) ·
+[Runnable example](../examples/builder.zig) · [Related tests](../tests/test_builder.zig)
+
+**Rendered Zig**
+
+```zig
+pub const Literals = struct {
+    @"const": bool = true,
+    @"lane-id": u8 = 0,
+    pub const prime: u64 = 0xffffffff00000001;
+    pub const wide: u256 = 0x100000000000000000000000000000001;
+    pub const min_signed: i64 = -9223372036854775808;
+    pub const label: []const u8 = "line1\nline2";
+    pub const separator: u8 = '\n';
+};
+pub fn mixLanes(values: *const [3]u64) u64 {
+    const stage_1 = values[0] +% values[1];
+    const stage_2 = stage_1 +% values[2];
+    const @"lane-mix_0" = stage_2 +% values[0];
+    return @"lane-mix_0";
+}
+```
+
+Run with `zig build run-builder`. `Builder` is an optional arena-backed facade
+that constructs ordinary `zast` descriptors emitted through `AstContext`. This
+example combines keyword/punctuation escaping (`Identifier`), wide hex, signed
+`minInt`, string, and character literals (`Literal`), deterministic
+collision-free temporary names (`NameScope` via `reserveName`/`freshName`),
+validated raw bindings (`stmtDeclRaw`/`identRaw` avoiding double-escaping), and
+shared DAG expression reuse (`values[0]`) inside a dynamic loop.

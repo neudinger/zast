@@ -3,8 +3,10 @@
 //! Define all library error sets here and reference them at each failure site.
 //! The `zast` root module re-exports `IndexError`, `ContextError`, `EnumError`,
 //! `UnionError`, `FunctionError`, `StructError`, `ControlFlowError`,
-//! `DescriptorError`, and `Error`, while `AstContext.Error` aliases `ContextError`
-//! and `ControlFlow.Error` aliases `ControlFlowError`.
+//! `IdentifierError`, `LiteralError`, `DescriptorError`, and `Error`, while
+//! `AstContext.Error` aliases `ContextError`, `ControlFlow.Error` aliases
+//! `ControlFlowError`, `Identifier.Error` aliases `IdentifierError`, and
+//! `Literal.Error` aliases `LiteralError`.
 //!
 //! Descriptor validation errors (`EnumError`, `UnionError`, `FunctionError`,
 //! `StructError`, `ControlFlowError`) are checked before a component writes its
@@ -80,11 +82,28 @@ pub const ControlFlowError = error{
     InvalidBranchStatement,
 };
 
+/// Identifier escaping, validation, and deterministic fresh-name scope failures.
+pub const IdentifierError = error{
+    /// An identifier name, spelling, builtin name, or fresh-name prefix was empty.
+    EmptyIdentifier,
+    /// A spelling was not a single valid Zig identifier or builtin token, contained an
+    /// embedded NUL byte, or used malformed `@"..."` syntax.
+    InvalidIdentifier,
+};
+
+/// Typed literal formatting and single-token validation failures.
+pub const LiteralError = error{
+    /// A number, integer, string, or character literal spelling or value was invalid
+    /// under Zig's literal grammar (for example, `codepoint > 0x10ffff` or bad digits).
+    InvalidLiteral,
+};
+
 /// Combined descriptor validation errors across enum, union, function, struct, and control flow.
 pub const DescriptorError =
     EnumError || UnionError || FunctionError || StructError || ControlFlowError;
 
-/// Combined non-allocation errors reported across `zast` context and descriptor operations.
+/// Combined non-allocation errors reported across `zast` context, descriptor,
+/// identifier, and literal operations.
 ///
-/// Allocating emitters can additionally return `std.mem.Allocator.Error`.
-pub const Error = ContextError || DescriptorError;
+/// Allocating operations can additionally return `std.mem.Allocator.Error`.
+pub const Error = ContextError || DescriptorError || IdentifierError || LiteralError;
