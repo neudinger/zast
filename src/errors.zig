@@ -70,6 +70,14 @@ pub const FunctionError = error{
     MissingParameterType,
     /// A parameter sets both `is_anytype == true` and a non-null `type_expression`.
     ConflictingParameterType,
+    /// A parameter sets both `is_comptime == true` and `is_noalias == true`.
+    ConflictingParameterModifier,
+    /// A function or function type uses an incompatible modifier or prototype clause:
+    /// `emitType` with `modifier != .none`, `alignment != null`, or `inferred_error_set`;
+    /// `.@"inline"` with `calling_convention != null`; or `.@"extern"` with `inferred_error_set`.
+    InvalidFunctionModifier,
+    /// An `extern` function specifies a non-empty or labeled `body`.
+    UnexpectedFunctionBody,
     /// The number of emitted typed parameters diverged from the reserved count during emission
     /// (for example, a custom type emitter mutated a later parameter through a mutable alias).
     ParameterCountMismatch,
@@ -81,6 +89,8 @@ pub const StructError = DeclarationError || FunctionError || error{
     MissingFieldType,
     /// A struct field appeared after a non-field member (declaration or function).
     NonContiguousFields,
+    /// A struct specifies a non-null `backing_type` when `layout != .@"packed"`.
+    UnexpectedBackingType,
 };
 
 /// Control-flow descriptor validation failures reported before control-flow syntax is emitted.
@@ -113,7 +123,8 @@ pub const IdentifierError = error{
 /// Typed literal formatting and single-token validation failures.
 pub const LiteralError = error{
     /// A number, integer, string, or character literal spelling or value was invalid
-    /// under Zig's literal grammar (for example, `codepoint > 0x10ffff` or bad digits).
+    /// under Zig's literal grammar (for example, `codepoint > 0x10ffff`, bad digits,
+    /// or an empty or NUL-containing `extern` library name).
     InvalidLiteral,
 };
 

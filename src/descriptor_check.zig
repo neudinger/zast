@@ -1,12 +1,13 @@
 //! Package-internal structural descriptor checks shared by emitters and `Validation`.
 //!
 //! Centralizes the structural rules for enums, unions, structs, function
-//! parameters, and control-flow branches/`for` headers so raw emitters and
-//! preflight graph validation share a single source of truth without duplicating
-//! conditions or losing per-index diagnostic paths.
+//! headers and parameters, and control-flow branches/`for` headers so raw
+//! emitters and preflight graph validation share a single source of truth
+//! without duplicating conditions or losing per-index diagnostic paths.
 
 const std = @import("std");
 const errors = @import("errors.zig");
+const token_check = @import("token_check.zig");
 const ControlFlow = @import("ControlFlow.zig");
 const Declaration = @import("Declaration.zig");
 const Field = @import("Field.zig");
@@ -38,6 +39,10 @@ pub const StructMemberIssue = union(enum) {
     missing_field_type: usize,
     non_contiguous_field: usize,
     comptime_declaration: usize,
+    function_header: struct {
+        member_index: usize,
+        issue: FunctionHeaderIssue,
+    },
     function_parameter: struct {
         member_index: usize,
         parameter_index: usize,
@@ -71,7 +76,15 @@ pub fn untaggedUnionField(tag_type: UnionDeclaration.TagType, fields: []const Fi
     return null;
 }
 
-/// Check struct field types, field contiguity, and method parameters in member order.
+/// Reject a struct `backing_type` unless `layout == .@"packed"`.
+pub fn structBacking(
+    layout: StructDeclaration.Layout,
+    has_backing: bool,
+) errors.StructError!void {
+    if (has_backing and layout != .@"packed") return error.UnexpectedBackingType;
+}
+
+/// Check struct field types, field contiguity, and method headers/parameters in order.
 /// Returns `null` when valid.
 pub fn structMembers(members: []const StructDeclaration.Member) ?StructMemberIssue {
     var fields_seen = false;
@@ -92,6 +105,9 @@ pub fn structMembers(members: []const StructDeclaration.Member) ?StructMemberIss
                 ) catch return .{ .comptime_declaration = index };
             }
             if (member == .function) {
+                if (functionHeaderIssue(member.function.declaration, true)) |issue| return .{
+                    .function_header = .{ .member_index = index, .issue = issue },
+                };
                 for (member.function.declaration.parameters, 0..) |param, param_index| {
                     parameter(param, true) catch |err| return .{ .function_parameter = .{
                         .member_index = index,
@@ -105,12 +121,73 @@ pub fn structMembers(members: []const StructDeclaration.Member) ?StructMemberIss
     return null;
 }
 
-/// Validate one function parameter's name (when required) and `is_anytype`/`type_expression`.
+/// Failing clause for function prototype and modifier validation.
+pub const FunctionHeaderIssue = enum {
+    modifier,
+    alignment,
+    calling_convention,
+    inferred_error_set,
+    body,
+
+    /// Map this header issue to its public `FunctionError`.
+    pub fn toError(self: FunctionHeaderIssue) errors.FunctionError {
+        return if (self == .body) error.UnexpectedFunctionBody else error.InvalidFunctionModifier;
+    }
+};
+
+/// Inspect a function's modifier, clauses, and `extern` body, returning the failing slot if any.
+pub fn functionHeaderIssue(
+    func: *const FunctionDeclaration,
+    is_named: bool,
+) ?FunctionHeaderIssue {
+    if (!is_named) {
+        if (func.modifier != .none) return .modifier;
+        if (func.alignment != null) return .alignment;
+        if (func.inferred_error_set) return .inferred_error_set;
+    }
+    if (func.modifier == .@"inline" and func.calling_convention != null) {
+        return .calling_convention;
+    }
+    if (func.modifier == .@"extern") {
+        if (func.inferred_error_set) return .inferred_error_set;
+        if (func.body.statements.len != 0 or func.body.label != null) return .body;
+    }
+    return null;
+}
+
+/// Validate a function's `modifier`, prototype clauses, and `extern` body compatibility.
+pub fn functionHeader(
+    func: *const FunctionDeclaration,
+    is_named: bool,
+) errors.FunctionError!void {
+    if (functionHeaderIssue(func, is_named)) |issue| return issue.toError();
+}
+
+/// Validate a non-null `extern` library payload on `modifier` (`is_quoted == true` checks a
+/// single Zig string literal token whose decoded bytes are non-empty and NUL-free; `false`
+/// checks raw unquoted bytes).
+pub fn externLibrary(
+    modifier: FunctionDeclaration.Modifier,
+    comptime is_quoted: bool,
+) errors.LiteralError!void {
+    const bytes = switch (modifier) {
+        .none, .@"inline", .@"noinline", .@"export" => return,
+        .@"extern" => |maybe_lib| maybe_lib orelse return,
+    };
+    const valid = if (is_quoted)
+        token_check.validateQuotedString(bytes, true)
+    else
+        bytes.len != 0 and std.mem.indexOfScalar(u8, bytes, 0) == null;
+    if (!valid) return error.InvalidLiteral;
+}
+
+/// Validate one function parameter's name, modifiers, and `is_anytype`/`type_expression`.
 pub fn parameter(
     param: FunctionDeclaration.Parameter,
     require_name: bool,
 ) errors.FunctionError!void {
     if (require_name and param.name == null) return error.MissingParameterName;
+    if (param.is_comptime and param.is_noalias) return error.ConflictingParameterModifier;
     if (param.is_anytype and param.type_expression != null) {
         return error.ConflictingParameterType;
     }

@@ -1096,12 +1096,33 @@ const Validator = struct {
         return metrics;
     }
 
+    fn failFunctionHeader(
+        self: *Validator,
+        issue: descriptor_check.FunctionHeaderIssue,
+    ) CheckError {
+        const detail = switch (issue) {
+            .modifier => "function type cannot specify a function modifier",
+            .alignment => "function type cannot specify an alignment",
+            .calling_convention => "inline function cannot specify an explicit calling_convention",
+            .inferred_error_set => "function prototype cannot have an inferred error set",
+            .body => "extern function declaration cannot specify a body",
+        };
+        return self.failAt(.{ .slot = @tagName(issue) }, issue.toError(), detail);
+    }
+
     fn visitStruct(
         self: *Validator,
         record: StructDeclaration,
         depth: usize,
     ) CheckError!SubtreeMetrics {
         try self.enterDepth(depth);
+        descriptor_check.structBacking(record.layout, record.backing_type != null) catch |err| {
+            return self.failAt(
+                .{ .slot = "backing_type" },
+                err,
+                "only packed structs may specify a backing_type",
+            );
+        };
         if (descriptor_check.structMembers(record.members)) |issue| switch (issue) {
             .missing_field_type => |index| return self.failAt(
                 fieldSegment(record.members[index].field.name, index),
@@ -1123,6 +1144,12 @@ const Validator = struct {
                     "comptime var is only allowed on private local variable declarations",
                 );
             },
+            .function_header => |info| {
+                const entry = record.members[info.member_index].function;
+                try self.pushPath(memberSegment(entry.name, info.member_index));
+                defer self.popPath();
+                return self.failFunctionHeader(info.issue);
+            },
             .function_parameter => |info| {
                 const entry = record.members[info.member_index].function;
                 try self.pushPath(memberSegment(entry.name, info.member_index));
@@ -1130,11 +1157,12 @@ const Validator = struct {
                 return self.failAt(
                     .{ .parameter = info.parameter_index },
                     info.err,
-                    parameterDetail(info.err),
+                    functionErrorDetail(info.err),
                 );
             },
         };
         var metrics = try self.beginNode(1);
+        try self.mergeChild(&metrics, "backing_type", record.backing_type, depth);
         try self.mergeSlice(&metrics, record.members, .element, depth);
         return metrics;
     }
@@ -1161,22 +1189,36 @@ const Validator = struct {
         depth: usize,
     ) CheckError!SubtreeMetrics {
         try self.enterDepth(depth);
+        if (descriptor_check.functionHeaderIssue(&function, true)) |issue| {
+            return self.failFunctionHeader(issue);
+        }
+        if (self.options.validate_token_spellings) {
+            descriptor_check.externLibrary(function.modifier, true) catch |err| return self.failAt(
+                .{ .slot = "modifier.extern" },
+                err,
+                "invalid, empty, or NUL-containing extern library string literal",
+            );
+        }
         for (function.parameters, 0..) |param, index| {
             descriptor_check.parameter(param, true) catch |err| return self.failAt(
                 .{ .parameter = index },
                 err,
-                parameterDetail(err),
+                functionErrorDetail(err),
             );
         }
-        var metrics = try self.beginNode(2);
+        var metrics = try self.beginNode(if (function.modifier == .@"extern") 1 else 2);
         for (function.parameters, 0..) |param, index| {
             try self.pushPath(.{ .parameter = index });
             defer self.popPath();
             try self.checkName(.parameter, param.name.?);
             try self.mergeChild(&metrics, "type_expression", param.type_expression, depth);
         }
+        try self.mergeChild(&metrics, "alignment", function.alignment, depth);
+        try self.mergeChild(&metrics, "calling_convention", function.calling_convention, depth);
         try self.mergeChild(&metrics, "return_type", function.return_type, depth);
-        try self.mergeChild(&metrics, "body", function.body, depth);
+        if (function.modifier != .@"extern") {
+            try self.mergeChild(&metrics, "body", function.body, depth);
+        }
         return metrics;
     }
 
@@ -1385,11 +1427,15 @@ const Validator = struct {
     }
 };
 
-fn parameterDetail(err: errors.FunctionError) []const u8 {
+fn functionErrorDetail(err: errors.FunctionError) []const u8 {
     return switch (err) {
         error.MissingParameterName => "named function parameter requires a non-null name",
         error.MissingParameterType => "function parameter requires type_expression or is_anytype",
         error.ConflictingParameterType => "anytype parameter cannot also set type_expression",
+        error.ConflictingParameterModifier,
+        => "function parameter cannot combine comptime and noalias",
+        error.InvalidFunctionModifier => "incompatible function modifier or prototype clause",
+        error.UnexpectedFunctionBody => "extern function declaration cannot specify a body",
         error.ParameterCountMismatch => "emitted parameter count does not match reserved count",
     };
 }

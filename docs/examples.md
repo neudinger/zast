@@ -915,3 +915,36 @@ through `AstContext.emitChecked`: native compound assignments (`+%=`, `+=`),
 `comptime` blocks and local `comptime var`, labeled block expressions
 (`step_blk: { break :step_blk ...; }`), `switch` expressions with inclusive
 ranges (`1...3`), `orelse`, `catch |err| return err`, `defer`, and `errdefer`.
+
+## 24. Function modifiers and packed struct backing
+
+[README summary](../README.md#24-function-modifiers-and-packed-struct-backing) ·
+[Runnable example](../examples/function_modifiers.zig) · [Function tests](../tests/test_function_declaration.zig) · [Struct tests](../tests/test_struct_declaration.zig)
+
+**Rendered Zig**
+
+```zig
+pub const PacketHeader = packed struct(u32) {
+    version: u8,
+    flags: u8,
+    length: u16,
+};
+pub inline fn addLanes(comptime T: type, noalias src: *const [4]T, noalias dst: *[4]T) !T {
+    var total: T = 0;
+    inline for (0..4) |lane| {
+        dst.*[lane] +%= src.*[lane];
+        total +%= dst.*[lane];
+    }
+    return total;
+}
+pub export fn headerLength(header: PacketHeader) callconv(.c) u16 {
+    return header.length;
+}
+```
+
+Run with `zig build run-function-modifiers`. Demonstrates `Builder.packedStructDecl`
+for explicit `packed struct(u32)` backing integers alongside `Builder.funcWithOptions`
+and `Builder.param` for `inline fn`, `noalias` parameters, inferred error sets (`!T`),
+`export fn`, and `callconv(.c)`. `FunctionDeclaration` and `Builder.funcWithOptions`
+also support `noinline fn`, bodyless `extern` / `extern "lib"` declarations, and
+`align(...)` clauses.

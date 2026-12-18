@@ -142,6 +142,7 @@ pub fn build(builder: *Build) void {
         .{ "builder", "examples/builder.zig" },
         .{ "validation", "examples/validation.zig" },
         .{ "extended-control-flow", "examples/extended_control_flow.zig" },
+        .{ "function-modifiers", "examples/function_modifiers.zig" },
         .{ "computational-evaluator", "examples/computational_evaluator.zig" },
         .{ "json-schema", "examples/json_schema/main.zig" },
     }) |example| {

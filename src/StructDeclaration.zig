@@ -19,14 +19,18 @@
 //! their bodies reuse `Block`, not the container's member list.
 //! Nested types use `Expression.fromType` in a field or namespace declaration.
 //!
-//! Tuple fields, `comptime`/aligned fields, explicit packed backing types, tests,
+//! `packed` structs may specify an explicit `backing_type` expression
+//! (`packed struct(T) { ... }`). Tuple fields, `comptime`/aligned fields, tests,
 //! and `comptime` declarations are not provided yet.
 //!
 //! ## Validation and errors
 //!
-//! `emit` and `emitType` reject a missing field type with `MissingFieldType`, a
-//! field after the first field group has ended with `NonContiguousFields`, and
-//! invalid method parameters (`MissingParameterName`, `MissingParameterType`,
+//! `emit` and `emitType` reject a non-null `backing_type` outside `.@"packed"`
+//! with `UnexpectedBackingType`, a missing field type with `MissingFieldType`,
+//! a field after the first field group has ended with `NonContiguousFields`,
+//! invalid `comptime` declarations with `InvalidComptimeDeclaration`, and invalid
+//! method headers or parameters (`UnexpectedFunctionBody`, `MissingParameterName`,
+//! `ConflictingParameterModifier`, `MissingParameterType`,
 //! `ConflictingParameterType`) before writing this struct's header. Layout
 //! compatibility, duplicate names, and generated-code semantics remain with Zig.
 //! Allocation and child emission errors can leave partial output; the whole child
@@ -108,12 +112,39 @@
 //!
 //! Both descriptors stay alive until emission ends. The nested descriptor emits
 //! only its type; the enclosing member supplies its name, visibility, and `;`.
+//!
+//! ## Packed backing types
+//!
+//! Set `.layout = .@"packed"` and `.backing_type` to emit `packed struct(T)`.
+//! In a fresh context with the imports and allocator described above:
+//!
+//! ```zig
+//! const flags: StructDeclaration = .{
+//!     .layout = .@"packed",
+//!     .backing_type = .{ .identifier = "u8" },
+//!     .members = &.{
+//!         .{ .field = .{ .name = "enabled", .type_expression = .{ .identifier = "bool" } } },
+//!         .{ .field = .{ .name = "reserved", .type_expression = .{ .identifier = "u7" } } },
+//!     },
+//! };
+//! try flags.emit(allocator, &context, "Flags", .public);
+//! ```
+//!
+//! ### Expected output
+//!
+//! ```zig
+//! pub const Flags = packed struct(u8) {
+//!     enabled: bool,
+//!     reserved: u7,
+//! };
+//! ```
 
 const std = @import("std");
 const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
 const InitResult = @import("InitResult.zig").InitResult;
+const Expression = @import("Expression.zig").Expression;
 const Field = @import("Field.zig");
 const Declaration = @import("Declaration.zig");
 const Container = @import("Container.zig");
@@ -127,7 +158,7 @@ pub const Layout = enum {
     automatic,
     /// `extern struct { ... }`, using the target's C ABI layout rules.
     @"extern",
-    /// `packed struct { ... }`, inferring the backing integer from the fields.
+    /// `packed struct { ... }` or `packed struct(T) { ... }` when `backing_type` is set.
     @"packed",
 };
 
@@ -172,6 +203,10 @@ pub const Member = union(enum) {
 
 /// Struct header layout, defaulting to automatic.
 layout: Layout = .automatic,
+/// Optional backing integer type expression for `packed struct(T)` (null omits `(T)`).
+/// Rejected with `UnexpectedBackingType` unless `layout == .@"packed"`.
+/// Borrowed until emission finishes.
+backing_type: ?Expression = null,
 /// Borrowed ordered members. All fields must form one consecutive group.
 members: []const Member = &.{},
 
@@ -183,7 +218,8 @@ members: []const Member = &.{},
 /// `&member_array`, `member_slice`, or `member_list.items`. Use explicitly typed arrays:
 /// `[_]StructDeclaration.Member`; `anytype` does not infer nonempty anonymous arrays.
 ///
-/// - `null` returns `*StructDeclaration` so `members`/`layout` can be assigned later.
+/// - `null` returns `*StructDeclaration` so `members`, `layout`, or `backing_type`
+///   can be assigned later.
 /// - A supplied slice or array pointer, even empty, returns `*const StructDeclaration`.
 ///
 /// Constness is shallow. Borrowed storage must survive emission without being
@@ -217,22 +253,26 @@ pub fn init(allocator: std.mem.Allocator, layout: Layout, members: anytype) !Ini
     return declaration;
 }
 
-/// Check field types, field grouping, and named method parameters without writes.
+/// Check backing-type layout, field types/grouping, and method headers/parameters.
 /// Recheck borrowed members at emission because aliases may have changed them.
 /// Layout/type compatibility, duplicate names, and expression semantics remain
-/// with Zig. Can fail with `MissingFieldType`, `NonContiguousFields`, or
-/// `FunctionError` (`MissingParameterName`, `MissingParameterType`,
-/// `ConflictingParameterType`; `ParameterCountMismatch` can occur mid-emission).
+/// with Zig. Can fail with `UnexpectedBackingType`, `MissingFieldType`,
+/// `NonContiguousFields`, `InvalidComptimeDeclaration`, or `FunctionError`
+/// (`InvalidFunctionModifier`, `UnexpectedFunctionBody`, `MissingParameterName`,
+/// `ConflictingParameterModifier`, `MissingParameterType`, `ConflictingParameterType`;
+/// `ParameterCountMismatch` can occur mid-emission).
 fn validateMembers(self: *const Self) errors.StructError!void {
+    try descriptor_check.structBacking(self.layout, self.backing_type != null);
     if (descriptor_check.structMembers(self.members)) |issue| return switch (issue) {
         .missing_field_type => error.MissingFieldType,
         .non_contiguous_field => error.NonContiguousFields,
         .comptime_declaration => error.InvalidComptimeDeclaration,
+        .function_header => |info| info.issue.toError(),
         .function_parameter => |info| info.err,
     };
 }
 
-/// Emit `[extern|packed] struct { ... }` and return its type node.
+/// Emit `[extern|packed] struct[(T)] { ... }` and return its type node.
 ///
 /// ### Usage
 ///
@@ -242,7 +282,7 @@ fn validateMembers(self: *const Self) errors.StructError!void {
 ///
 /// ### Errors
 ///
-/// This struct's member validation occurs before writes. Allocation or child type
+/// Backing-type and member validation occurs before writes. Allocation or child type
 /// errors can leave partial output.
 ///
 /// ### Example
@@ -264,21 +304,40 @@ fn validateMembers(self: *const Self) errors.StructError!void {
 ///     count: u32,
 /// }
 /// ```
-pub fn emitType(self: *const Self, allocator: std.mem.Allocator, context: *AstContext) !std.zig.Ast.Node.Index {
+pub fn emitType(
+    self: *const Self,
+    allocator: std.mem.Allocator,
+    context: *AstContext,
+) !std.zig.Ast.Node.Index {
     try self.validateMembers();
     switch (self.layout) {
         .automatic => {},
-        inline .@"extern", .@"packed" => |layout| _ = try context.token(allocator, @field(std.zig.Token.Tag, "keyword_" ++ @tagName(layout)), null),
+        inline .@"extern", .@"packed" => |layout| _ = try context.token(
+            allocator,
+            @field(std.zig.Token.Tag, "keyword_" ++ @tagName(layout)),
+            null,
+        ),
     }
     const struct_token = try context.token(allocator, .keyword_struct, null);
-    const trailing_separator = self.members.len != 0 and switch (self.members[self.members.len - 1]) {
-        .field, .declaration => true,
-        .function => false,
-    };
-    return (Container{ .main_token = struct_token }).emitMembers(allocator, .plain, self.members, trailing_separator, context);
+    const backing_node = try Expression.emitOptional(
+        self.backing_type,
+        allocator,
+        context,
+        &.{.l_paren},
+        &.{.r_paren},
+    );
+    const trailing_separator = self.members.len != 0 and
+        switch (self.members[self.members.len - 1]) {
+            .field, .declaration => true,
+            .function => |func| func.declaration.modifier == .@"extern",
+        };
+    return (Container{
+        .main_token = struct_token,
+        .argument_node = backing_node.unwrap(),
+    }).emitMembers(allocator, .plain, self.members, trailing_separator, context);
 }
 
-/// Emit `[pub] const name = [extern|packed] struct { ... };` and register at root.
+/// Emit `[pub] const name = [extern|packed] struct[(T)] { ... };` and register at root.
 ///
 /// ### Usage
 ///

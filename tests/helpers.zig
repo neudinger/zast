@@ -68,6 +68,22 @@ pub fn renderDescription(allocator: std.mem.Allocator, description: anytype) ![]
     return renderNamedDescription(allocator, description, "Generated", .public);
 }
 
+/// Emit a named declaration via `emitChecked` and finalize into an `OwnedAst`.
+///
+/// Uses `AstContext.init`, `emitChecked`, and `finishOwned`. Callers release the
+/// returned `OwnedAst` with `deinit(allocator)`.
+pub fn emitOwnedDeclaration(
+    allocator: std.mem.Allocator,
+    description: anytype,
+    name: []const u8,
+    visibility: zast.Declaration.Visibility,
+) !zast.AstContext.OwnedAst {
+    var context = try zast.AstContext.init(allocator);
+    defer context.deinit(allocator);
+    try context.emitChecked(allocator, description, name, visibility);
+    return context.finishOwned(allocator);
+}
+
 /// Emit named declarations into a fresh context, finalize its root, and render.
 ///
 /// Accepts a value or pointer with `emit(allocator, *zast.AstContext, name, visibility)`.
@@ -85,11 +101,7 @@ pub fn renderNamedDescription(
     name: []const u8,
     visibility: zast.Declaration.Visibility,
 ) ![]u8 {
-    var context = try zast.AstContext.init(allocator);
-    defer context.deinit(allocator);
-    try context.emitChecked(allocator, description, name, visibility);
-
-    var owned = try context.finishOwned(allocator);
+    var owned = try emitOwnedDeclaration(allocator, description, name, visibility);
     defer owned.deinit(allocator);
     return owned.renderAlloc(allocator);
 }
@@ -182,6 +194,57 @@ pub fn compareNormalizedSource(
     defer actual_parsed.deinit(allocator);
 
     try compareNormalizedAst(allocator, &expected_parsed.tree, &actual_parsed.tree);
+}
+
+/// Assert that `context` still holds only its reserved `.root` node with zero written
+/// tokens, source bytes, extra-data words, or root declarations.
+pub fn expectUntouchedContext(context: *const zast.AstContext) !void {
+    try std.testing.expectEqual(@as(usize, 1), context.nodes.len);
+    try std.testing.expectEqual(@as(usize, 0), context.tokens.len);
+    try std.testing.expectEqual(@as(usize, 0), context.source.items.len);
+    try std.testing.expectEqual(@as(usize, 0), context.extra_data.items.len);
+    try std.testing.expectEqual(@as(usize, 0), context.declarations.items.len);
+}
+
+/// Assert that `Validation.validate` rejects `target` with `expected_error`, diagnostic
+/// `expected_code`, a non-empty detail string, and formatted path `expected_path`.
+pub fn expectValidationRejected(
+    target: anytype,
+    expected_error: anyerror,
+    expected_code: zast.Diagnostics.Code,
+    expected_path: []const u8,
+) !void {
+    const allocator = std.testing.allocator;
+    var diag: ?zast.Diagnostics.Diagnostic = null;
+    defer if (diag) |*item| item.deinit(allocator);
+    try std.testing.expectError(
+        expected_error,
+        zast.Validation.validate(allocator, target, .{}, &diag),
+    );
+    const info = diag orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(expected_code, info.code);
+    try std.testing.expect(info.detail.len > 0);
+    const rendered_path = try info.formatPathAlloc(allocator);
+    defer allocator.free(rendered_path);
+    try std.testing.expectEqualStrings(expected_path, rendered_path);
+}
+
+/// Assert that `AstContext.emitChecked` rejects `description` with `expected_error`,
+/// leaving a fresh context untouched and still in `.building`.
+pub fn expectCheckedRejected(
+    description: anytype,
+    name: []const u8,
+    expected_error: anyerror,
+) !void {
+    const allocator = std.testing.allocator;
+    var context = try zast.AstContext.init(allocator);
+    defer context.deinit(allocator);
+    try std.testing.expectError(
+        expected_error,
+        context.emitChecked(allocator, description, name, .public),
+    );
+    try std.testing.expectEqual(zast.AstContext.LifecycleState.building, context.state);
+    try expectUntouchedContext(&context);
 }
 
 /// Independently parsed expected declaration for one generated `Expression`.

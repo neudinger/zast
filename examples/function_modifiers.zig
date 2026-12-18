@@ -1,0 +1,95 @@
+//! Run with `zig build run-function-modifiers`.
+//! Demonstrates `packed struct(u32)` explicit backing integers alongside
+//! `inline fn`, `noalias` parameters, inferred error sets (`!T`), `export fn`,
+//! and `callconv(.c)` constructed via `Builder` and `AstContext`.
+//!
+//! Expected output:
+//! ```zig
+//! pub const PacketHeader = packed struct(u32) {
+//!     version: u8,
+//!     flags: u8,
+//!     length: u16,
+//! };
+//! pub inline fn addLanes(comptime T: type, noalias src: *const [4]T, noalias dst: *[4]T) !T {
+//!     var total: T = 0;
+//!     inline for (0..4) |lane| {
+//!         dst.*[lane] +%= src.*[lane];
+//!         total +%= dst.*[lane];
+//!     }
+//!     return total;
+//! }
+//! pub export fn headerLength(header: PacketHeader) callconv(.c) u16 {
+//!     return header.length;
+//! }
+//! ```
+
+const std = @import("std");
+const zast = @import("zast");
+const printDeclaration = @import("support.zig").printDeclaration;
+
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    var builder = zast.Builder.init(allocator);
+    defer builder.deinit();
+
+    const byte_type = try builder.identRaw("u8");
+    const half_type = try builder.identRaw("u16");
+    const word_type = try builder.identRaw("u32");
+    const type_keyword = try builder.identRaw("type");
+    const elem_type = try builder.ident("T");
+    const header_type = try builder.ident("PacketHeader");
+
+    const packet_header = try builder.packedStructDecl(&.{
+        try builder.memberField("version", byte_type, null),
+        try builder.memberField("flags", byte_type, null),
+        try builder.memberField("length", half_type, null),
+    }, word_type);
+
+    const lane_array = try builder.arrayType(try builder.uint(4), elem_type, null);
+    const src_type = try builder.ptrType(lane_array, .{ .is_const = true });
+    const dst_type = try builder.ptrType(lane_array, .{});
+    const src = try builder.ident("src");
+    const dst = try builder.ident("dst");
+    const total = try builder.ident("total");
+    const lane = try builder.ident("lane");
+    const dst_lane = try builder.index(try builder.deref(dst), lane);
+    const src_lane = try builder.index(try builder.deref(src), lane);
+    const zero = try builder.uint(0);
+    const four = try builder.uint(4);
+
+    const lane_loop = try builder.stmtFor(
+        &.{try builder.forInputRange(zero, four)},
+        &.{.{ .name = "lane" }},
+        try builder.bodyBlock(&.{
+            try builder.stmtCompoundAssign(.add_wrap, dst_lane, src_lane),
+            try builder.stmtCompoundAssign(.add_wrap, total, dst_lane),
+        }),
+        .{ .is_inline = true },
+    );
+    const add_lanes = try builder.funcWithOptions(&.{
+        try builder.param("T", type_keyword, .{ .is_comptime = true }),
+        try builder.param("src", src_type, .{ .is_noalias = true }),
+        try builder.param("dst", dst_type, .{ .is_noalias = true }),
+    }, elem_type, &.{
+        try builder.stmtDecl(.variable, "total", elem_type, zero),
+        lane_loop,
+        try builder.stmtReturn(total),
+    }, .{
+        .modifier = .@"inline",
+        .inferred_error_set = true,
+    });
+
+    const header_param = try builder.ident("header");
+    const header_length = try builder.funcWithOptions(&.{
+        try builder.param("header", header_type, .{}),
+    }, half_type, &.{
+        try builder.stmtReturn(try builder.field(header_param, "length")),
+    }, .{
+        .modifier = .@"export",
+        .calling_convention = try builder.enumLit("c"),
+    });
+
+    try printDeclaration(init, packet_header, "PacketHeader", .public);
+    try printDeclaration(init, add_lanes, "addLanes", .public);
+    try printDeclaration(init, header_length, "headerLength", .public);
+}

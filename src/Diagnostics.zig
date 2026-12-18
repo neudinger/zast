@@ -58,7 +58,8 @@ const Allocator = std.mem.Allocator;
 /// Stable machine-readable category for a validation, lifecycle, or invariant failure.
 pub const Code = enum {
     /// Structural descriptor error (missing field/parameter type, non-contiguous fields,
-    /// invalid branch statement, missing backing type, or incompatible enum field type).
+    /// invalid branch statement, missing/unexpected backing type, incompatible enum field
+    /// type, or invalid function/parameter modifier or extern body).
     invalid_descriptor,
     /// Empty or malformed identifier or builtin spelling.
     invalid_identifier,
@@ -267,9 +268,13 @@ pub fn codeFromError(err: errors.Error) Code {
         error.MissingBackingType,
         error.MissingFieldType,
         error.NonContiguousFields,
+        error.UnexpectedBackingType,
         error.MissingParameterName,
         error.MissingParameterType,
         error.ConflictingParameterType,
+        error.ConflictingParameterModifier,
+        error.InvalidFunctionModifier,
+        error.UnexpectedFunctionBody,
         error.ParameterCountMismatch,
         error.EmptyForInputs,
         error.CaptureCountMismatch,

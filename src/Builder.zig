@@ -56,6 +56,7 @@
 //! ```
 
 const std = @import("std");
+const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const Block = @import("Block.zig");
 const ControlFlow = @import("ControlFlow.zig");
@@ -212,8 +213,26 @@ pub const SwitchProngOptions = struct {
 pub const ParamOptions = struct {
     /// Require this parameter at compile time (`comptime`).
     is_comptime: bool = false,
+    /// Mark this parameter `noalias` (cannot be combined with `is_comptime = true`).
+    is_noalias: bool = false,
     /// Emit `anytype` instead of an explicit `type_expression` (leave `type_expr == null`).
     is_anytype: bool = false,
+};
+
+/// Optional modifier, error-set, alignment, and calling-convention settings for `funcWithOptions`.
+pub const FuncOptions = struct {
+    /// Function-level modifier (`inline`, `noinline`, `export`, or `extern`).
+    ///
+    /// Unlike raw `FunctionDeclaration.modifier` (which expects a pre-quoted Zig string literal
+    /// such as `"\"c\""`), a non-null `.@"extern"` payload here takes raw library bytes (for
+    /// example `"c"`) that `funcWithOptions` quotes and escapes into the builder arena.
+    modifier: FunctionDeclaration.Modifier = .none,
+    /// Prefix the return type with `!` to emit an inferred error set (`!ReturnType`).
+    inferred_error_set: bool = false,
+    /// Optional `align(...)` expression, deep-copied into the builder arena when non-null.
+    alignment: ?*const Expression = null,
+    /// Optional `callconv(...)` expression, deep-copied into the builder arena when non-null.
+    calling_convention: ?*const Expression = null,
 };
 
 /// Backing arena owning every string, slice, and descriptor allocated by this builder.
@@ -1073,6 +1092,8 @@ pub fn stmtWhile(
 /// Build a `FunctionDeclaration.Parameter`, escaping non-null `raw_name` via `escapeCapture`.
 ///
 /// Preserves `"_"` for unused parameters and `null` for unnamed function-type parameters.
+/// Set `options.is_comptime`, `options.is_noalias`, or `options.is_anytype` for parameter
+/// modifiers (`is_comptime` and `is_noalias` cannot both be `true` during validation or emission).
 pub fn param(
     self: *Self,
     raw_name: ?[]const u8,
@@ -1085,6 +1106,7 @@ pub fn param(
         .name = try self.escapeOptName(raw_name, true),
         .type_expression = copied_type,
         .is_comptime = options.is_comptime,
+        .is_noalias = options.is_noalias,
         .is_anytype = options.is_anytype,
     };
 }
@@ -1155,18 +1177,84 @@ pub fn memberDecl(
 ///
 /// Defaults `return_type` to `void` when `null`. Non-null parameter names must already be valid
 /// Zig parameter spellings (rejects keywords, bare primitives, and malformed text such as `a-b`,
-/// while allowing `_` and pre-escaped `@"..."` spellings from `param`).
+/// while allowing `_` and pre-escaped `@"..."` spellings from `param`). For modifiers, inferred
+/// error sets, alignment, or calling conventions, use `funcWithOptions`.
 pub fn func(
     self: *Self,
     parameters: []const FunctionDeclaration.Parameter,
     return_type: ?*const Expression,
     body_statements: []const Block.Statement,
 ) BuildError!*const FunctionDeclaration {
-    try self.validateSingle(.{ parameters, return_type, body_statements });
+    return self.buildFunc(parameters, return_type, body_statements, .{});
+}
+
+/// Allocate a `FunctionDeclaration` with optional modifier, inferred error set, alignment,
+/// and calling convention, validating spellings and deep-copying all inputs into the arena.
+///
+/// Defaults `return_type` to `void` when `null`. Non-null parameter names must already be valid
+/// Zig parameter spellings (rejects keywords, bare primitives, and malformed text such as `a-b`,
+/// while allowing `_` and pre-escaped `@"..."` spellings from `param`). When `options.modifier`
+/// is `.{ .@"extern" = raw_library }`, `raw_library` must be non-empty and free of NUL bytes
+/// (`InvalidLiteral` otherwise) and is quoted and escaped as a Zig string literal into the
+/// builder arena (for example `"c"` -> `"\"c\""`), matching `string`.
+///
+/// Validates incompatible header combinations (`InvalidFunctionModifier` for `.@"inline"` with
+/// `calling_convention` or `.@"extern"` with `inferred_error_set`, `UnexpectedFunctionBody` for
+/// `.@"extern"` with non-empty `body_statements`) and all spellings before allocating persistent
+/// arena descriptors. Function-type restrictions (`emitType`) and parameter rules are enforced by
+/// `Validation` and emitters.
+pub fn funcWithOptions(
+    self: *Self,
+    parameters: []const FunctionDeclaration.Parameter,
+    return_type: ?*const Expression,
+    body_statements: []const Block.Statement,
+    options: FuncOptions,
+) (BuildError || errors.FunctionError)!*const FunctionDeclaration {
+    try descriptor_check.functionHeader(&.{
+        .modifier = options.modifier,
+        .calling_convention = if (options.calling_convention != null) true_expr else null,
+        .inferred_error_set = options.inferred_error_set,
+        .body = .{ .statements = body_statements },
+    }, true);
+    try descriptor_check.externLibrary(options.modifier, false);
+    return self.buildFunc(parameters, return_type, body_statements, options);
+}
+
+fn buildFunc(
+    self: *Self,
+    parameters: []const FunctionDeclaration.Parameter,
+    return_type: ?*const Expression,
+    body_statements: []const Block.Statement,
+    options: FuncOptions,
+) BuildError!*const FunctionDeclaration {
+    try self.validateSingle(.{
+        parameters,
+        return_type,
+        body_statements,
+        options.alignment,
+        options.calling_convention,
+    });
+    const modifier: FunctionDeclaration.Modifier = switch (options.modifier) {
+        .@"extern" => |maybe_raw| .{
+            .@"extern" = if (maybe_raw) |raw_lib| extern_lib_blk: {
+                const literal = (try Literal.string(self.allocator(), raw_lib)).string_literal;
+                try self.markOwnedSlice(literal);
+                break :extern_lib_blk literal;
+            } else null,
+        },
+        .none, .@"inline", .@"noinline", .@"export" => options.modifier,
+    };
     var memo: CloneMemo = .empty;
     defer memo.deinit(self.arena.child_allocator);
     return self.box(FunctionDeclaration{
+        .modifier = modifier,
         .parameters = try self.cloneValue(parameters, &memo),
+        .alignment = try self.cloneOptExprValueWithMemo(options.alignment, &memo),
+        .calling_convention = try self.cloneOptExprValueWithMemo(
+            options.calling_convention,
+            &memo,
+        ),
+        .inferred_error_set = options.inferred_error_set,
         .return_type = if (return_type) |ret_expr|
             try self.cloneExprValueWithMemo(ret_expr, &memo)
         else
@@ -1187,6 +1275,8 @@ pub fn decl(
 }
 
 /// Allocate a `StructDeclaration`, validating all member names and deep-copying every member.
+///
+/// Leaves `backing_type == null`; use `packedStructDecl` for `packed struct(T)`.
 pub fn structDecl(
     self: *Self,
     members: []const StructDeclaration.Member,
@@ -1195,6 +1285,26 @@ pub fn structDecl(
     return self.box(StructDeclaration{
         .layout = layout,
         .members = try self.importOwned(members),
+    });
+}
+
+/// Allocate a `packed struct(backing_type)` `StructDeclaration`, validating spellings and
+/// deep-copying `backing_type` and every member into the builder arena.
+///
+/// Validates `backing_type` and `members` before allocating persistent arena descriptors.
+/// Use `structDecl(members, .@"packed")` when the backing integer should be inferred.
+pub fn packedStructDecl(
+    self: *Self,
+    members: []const StructDeclaration.Member,
+    backing_type: *const Expression,
+) BuildError!*const StructDeclaration {
+    try self.validateSingle(.{ backing_type, members });
+    var memo: CloneMemo = .empty;
+    defer memo.deinit(self.arena.child_allocator);
+    return self.box(StructDeclaration{
+        .layout = .@"packed",
+        .backing_type = try self.cloneExprValueWithMemo(backing_type, &memo),
+        .members = try self.cloneValue(members, &memo),
     });
 }
 
@@ -1311,6 +1421,9 @@ fn validateValue(self: *const Self, value: anytype, seen: *VisitedMap) BuildErro
     const ValueType = @TypeOf(value);
     if (ValueType == @FieldType(Expression, "type_description")) return;
     if (ValueType == Expression) return self.validateExpr(value, seen);
+    if (ValueType == FunctionDeclaration.Modifier) {
+        return descriptor_check.externLibrary(value, true);
+    }
     if (ValueType == ControlFlow.Capture) return validateCaptureSpelling(value.name);
     if (ValueType == Field or ValueType == Expression.InitializerField) {
         try Identifier.validate(value.name);

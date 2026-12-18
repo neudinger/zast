@@ -24,10 +24,11 @@
 //! All three build source tokens and AST nodes directly; they do not parse, render,
 //! or compile.
 //!
-//! This version emits ordinary functions, `comptime` and `anytype` parameters
-//! (including `comptime` `anytype`), and function types. `noalias`/variadic
-//! parameters, `extern`/`export`/`inline`/`noinline` modifiers, calling
-//! conventions, and inferred error-set syntax are not provided by this API.
+//! This version emits ordinary functions, `inline`/`noinline`/`export`/`extern`
+//! modifiers (`Modifier`), `comptime`, `noalias`, and `anytype` parameters,
+//! `align(...)`/`callconv(...)` clauses, inferred error-set return types (`!T`),
+//! and function types. Variadic (`...`) parameters, `addrspace(...)`, and
+//! `linksection(...)` are not provided by this API.
 //!
 //! ## Example
 //!
@@ -201,6 +202,58 @@
 //!     return value;
 //! }
 //! ```
+//!
+//! ## Modifiers, calling conventions, and inferred errors
+//!
+//! Combine `Modifier`, `Parameter.is_noalias`, `alignment`, `calling_convention`,
+//! and `inferred_error_set` on named declarations. `extern` functions emit a
+//! prototype terminated by `;` and require an empty, unlabeled `body`. In a fresh
+//! context:
+//!
+//! ```zig
+//! const byte_type: Expression = .{ .identifier = "u8" };
+//! const copy_extern: FunctionDeclaration = .{
+//!     .modifier = .{ .@"extern" = "\"c\"" },
+//!     .parameters = &.{
+//!         .{
+//!             .name = "dest",
+//!             .is_noalias = true,
+//!             .type_expression = .{ .pointer_type = .{
+//!                 .child_type = &byte_type,
+//!                 .kind = .{ .many = null },
+//!             } },
+//!         },
+//!         .{
+//!             .name = "src",
+//!             .is_noalias = true,
+//!             .type_expression = .{ .pointer_type = .{
+//!                 .child_type = &byte_type,
+//!                 .kind = .{ .many = null },
+//!                 .is_const = true,
+//!             } },
+//!         },
+//!     },
+//!     .calling_convention = .{ .enum_literal = "c" },
+//! };
+//! try copy_extern.emit(allocator, &context, "copyBytes", .public);
+//! const read_byte: FunctionDeclaration = .{
+//!     .modifier = .@"inline",
+//!     .alignment = .{ .integer_literal = "16" },
+//!     .inferred_error_set = true,
+//!     .return_type = .{ .identifier = "u8" },
+//!     .body = .{ .statements = &.{.{ .return_value = .{ .integer_literal = "0" } }} },
+//! };
+//! try read_byte.emit(allocator, &context, "readByte", .private);
+//! ```
+//!
+//! ### Expected output
+//!
+//! ```zig
+//! pub extern "c" fn copyBytes(noalias dest: [*]u8, noalias src: [*]const u8) callconv(.c) void;
+//! inline fn readByte() align(16) !u8 {
+//!     return 0;
+//! }
+//! ```
 
 const std = @import("std");
 const descriptor_check = @import("descriptor_check.zig");
@@ -216,17 +269,41 @@ const Ast = std.zig.Ast;
 /// This file's struct type; descriptors may be arena-allocated with `init`.
 const Self = @This();
 
+/// Prefix linkage or inlining modifier placed before `fn` on named declarations.
+///
+/// Rejected by `emitType` with `InvalidFunctionModifier` when not `.none`.
+pub const Modifier = union(enum) {
+    /// Ordinary function declaration (`fn name(...) ... { ... }`).
+    none,
+    /// Force compile-time inlining at call sites (`inline fn ...`).
+    /// Cannot combine with `calling_convention` (`InvalidFunctionModifier`).
+    @"inline",
+    /// Prevent inlining at call sites (`noinline fn ...`).
+    @"noinline",
+    /// Export the function symbol with C ABI visibility (`export fn ...`).
+    @"export",
+    /// External prototype terminated by `;` without a body (`extern ["lib"] fn ...;`).
+    ///
+    /// When non-null, the payload is a complete Zig string literal token spelling
+    /// including quotes (for example `"\"c\""`) whose decoded library name is non-empty
+    /// and contains no NUL bytes (checked by `Validation` and `Builder` as `InvalidLiteral`);
+    /// copied without escaping. Requires `inferred_error_set == false`
+    /// (`InvalidFunctionModifier`) and an empty, unlabeled `body` (`UnexpectedFunctionBody`).
+    @"extern": ?[]const u8,
+};
+
 /// A borrowed function parameter, reusable in a named definition or function type.
 ///
-/// Names, colons, `comptime`, and `anytype` are token syntax. Zig's AST stores a
-/// node only for parameters with an explicit `type_expression`; `anytype`
+/// Names, colons, `comptime`, `noalias`, and `anytype` are token syntax. Zig's AST
+/// stores a node only for parameters with an explicit `type_expression`; `anytype`
 /// parameters emit `.keyword_anytype` with no AST node and are omitted from the
 /// enclosing prototype's child node slice.
 ///
 /// Use a name for function definitions, `_` for an unused argument, or `null` for
 /// an unnamed parameter in a function type. Set `is_anytype = true` (leaving
-/// `type_expression = null`) for `anytype` parameters. Referenced type expressions
-/// and name spellings remain borrowed until emission finishes. No allocator is stored.
+/// `type_expression = null`) for `anytype` parameters. `is_comptime` and
+/// `is_noalias` are mutually exclusive. Referenced type expressions and name
+/// spellings remain borrowed until emission finishes. No allocator is stored.
 pub const Parameter = struct {
     /// Complete Zig identifier spelling, including `_` for an unused argument.
     /// `null` omits `name:` for `emitType`; named definitions report
@@ -240,19 +317,24 @@ pub const Parameter = struct {
     /// Require this argument at compile time, e.g. `comptime capacity: usize` or
     /// `comptime value: anytype`. Allows a type-returning factory to use the value
     /// in array lengths or types, and later parameter types to depend on it.
+    /// Mutually exclusive with `is_noalias` (`ConflictingParameterModifier`).
     /// False preserves ordinary runtime parameters. Zig checks how it is used.
     is_comptime: bool = false,
+    /// Emit `noalias` before the parameter name or type (e.g. `noalias dst: [*]u8`).
+    /// Mutually exclusive with `is_comptime` (`ConflictingParameterModifier`).
+    /// Can be combined with `is_anytype = true`.
+    is_noalias: bool = false,
     /// Emit `anytype` instead of an explicit type expression (e.g. `value: anytype`).
     /// Requires `type_expression == null`; setting both reports
-    /// `ConflictingParameterType`. Can be combined with `is_comptime = true`.
+    /// `ConflictingParameterType`. Can be combined with `is_comptime` or `is_noalias`.
     is_anytype: bool = false,
 
-    /// Check that this parameter specifies either `is_anytype` or `type_expression`.
+    /// Check that this parameter's modifiers and type specification are consistent.
     fn validate(parameter: Parameter) errors.FunctionError!void {
         return descriptor_check.parameter(parameter, false);
     }
 
-    /// Emit optional `comptime`, `name:`, and either `anytype` or the type expression.
+    /// Emit optional `comptime`/`noalias`, `name:`, and `anytype` or the type expression.
     ///
     /// Returns the emitted type expression node, or `.none` for an `anytype`
     /// parameter (Zig's AST omits `anytype` from prototype child node slices).
@@ -265,8 +347,9 @@ pub const Parameter = struct {
     ///
     /// ### Errors
     ///
-    /// Validates `is_anytype` vs `type_expression` before writing tokens, returning
-    /// `MissingParameterType` or `ConflictingParameterType` without mutating context.
+    /// Validates `is_comptime` vs `is_noalias` and `is_anytype` vs `type_expression`
+    /// before writing tokens, returning `ConflictingParameterModifier`,
+    /// `MissingParameterType`, or `ConflictingParameterType` without mutating context.
     /// Allocation and child type errors may leave partial output.
     /// Names and type semantics are left to the caller and Zig.
     ///
@@ -299,6 +382,7 @@ pub const Parameter = struct {
     ) anyerror!Ast.Node.OptionalIndex {
         try parameter.validate();
         if (parameter.is_comptime) _ = try context.token(allocator, .keyword_comptime, null);
+        if (parameter.is_noalias) _ = try context.token(allocator, .keyword_noalias, null);
         if (parameter.name) |name| {
             _ = try context.token(allocator, .identifier, name);
             _ = try context.token(allocator, .colon, null);
@@ -320,7 +404,23 @@ parameters: []const Parameter = &.{},
 return_type: Expression = .{ .identifier = "void" },
 /// Borrowed statement block for named definitions, defaulting to `{}`.
 /// No return is inserted automatically. `emitType` ignores this entire body.
+/// Must remain empty and unlabeled when `modifier == .@"extern"`.
 body: Block = .{},
+/// Prefix modifier (`inline`, `noinline`, `export`, or `extern`), defaulting to `.none`.
+/// Rejected by `emitType` (`InvalidFunctionModifier`) when not `.none`.
+modifier: Modifier = .none,
+/// Emit `!` before `return_type` for an inferred error set (for example `!u32`).
+/// False preserves `return_type` verbatim. Rejected on `emitType` and `.@"extern"`
+/// prototypes (`InvalidFunctionModifier`).
+inferred_error_set: bool = false,
+/// Optional function alignment expression emitted as `align(expr)` after `)`.
+/// Null omits `align(...)`. Rejected on `emitType` (`InvalidFunctionModifier`).
+/// Child expressions remain borrowed until emission ends.
+alignment: ?Expression = null,
+/// Optional calling-convention expression emitted as `callconv(expr)` after `align(...)`.
+/// Null omits `callconv(...)`. Allowed on `emitType`; rejected with `.@"inline"`
+/// (`InvalidFunctionModifier`). Child expressions remain borrowed until emission ends.
+calling_convention: ?Expression = null,
 
 /// Allocate a function descriptor without emitting or validating any Zig syntax.
 ///
@@ -333,7 +433,8 @@ body: Block = .{},
 /// not infer that element type for a nonempty anonymous `&.{ ... }` argument.
 ///
 /// - Literal `null` creates an empty mutable `*FunctionDeclaration`; assign
-///   `.parameters`, `.return_type`, or `.body` later.
+///   `.parameters`, `.return_type`, `.body`, `.modifier`, `.inferred_error_set`,
+///   `.alignment`, or `.calling_convention` later.
 /// - A parameter slice or array pointer, even empty, returns `*const FunctionDeclaration`.
 ///
 /// Constness is shallow: another alias can still change the borrowed data. Do not
@@ -347,9 +448,10 @@ body: Block = .{},
 ///
 /// A body must contain the statements required by its return type; this API does
 /// not infer a return. `init` reports only allocation failure. Named emitters report
-/// `MissingParameterName`, `MissingParameterType`, or `ConflictingParameterType`
-/// before any AST writes. Other validity checks, including return types and unused
-/// arguments, remain with Zig.
+/// `InvalidFunctionModifier`, `UnexpectedFunctionBody`, `MissingParameterName`,
+/// `ConflictingParameterModifier`, `MissingParameterType`, or `ConflictingParameterType`
+/// before any AST writes.
+/// Other validity checks, including return types and unused arguments, remain with Zig.
 ///
 /// ### Example
 ///
@@ -393,33 +495,38 @@ pub fn init(
 
 /// Validate every parameter in a named definition before writing tokens.
 ///
-/// Checks `MissingParameterName`, `MissingParameterType`, and
-/// `ConflictingParameterType` in parameter order. Repeat this check at emission
-/// because a mutable descriptor or borrowed alias can change parameters after `init`.
-/// Unnamed parameters remain valid for `emitType`, which still validates parameter
-/// type specifications. Enclosing containers call this before writing headers.
+/// Checks `MissingParameterName`, `ConflictingParameterModifier`,
+/// `MissingParameterType`, and `ConflictingParameterType` in parameter order.
+/// Repeat this check at emission because a mutable descriptor or borrowed alias
+/// can change parameters after `init`. Unnamed parameters remain valid for
+/// `emitType`, which still validates parameter modifiers and type specifications.
+/// Enclosing containers call this before writing headers.
 pub fn validateParameters(self: *const Self) errors.FunctionError!void {
     for (self.parameters) |parameter| try descriptor_check.parameter(parameter, true);
 }
 
-/// Emit `fn (parameters) ReturnType` and return its prototype node index.
+/// Emit `fn (parameters) [callconv(expr)] ReturnType` and return its node.
 ///
 /// ### Usage
 ///
 /// Parameter names may be `null`; supplied names are preserved as prototype syntax.
-/// This emits no function name, `pub`, body, semicolon, or root declaration.
-/// The caller attaches the node in the same context and supplies surrounding
-/// tokens in source order. Use `emit` for a named definition with a body.
+/// This emits no function name, `pub`, modifier, `align(...)`, inferred error `!`,
+/// body, semicolon, or root declaration. The caller attaches the node in the same
+/// context and supplies surrounding tokens in source order. Use `emit` for a named
+/// definition or `extern` declaration.
 ///
 /// Pass the context's buffer allocator. Parameter names may be omitted, while
-/// `MissingParameterType` and `ConflictingParameterType` are checked before writes.
+/// `InvalidFunctionModifier`, `ConflictingParameterModifier`,
+/// `MissingParameterType`, and `ConflictingParameterType` are checked before writes.
 ///
 /// ### Errors
 ///
-/// Reports `MissingParameterType` or `ConflictingParameterType` before writing
-/// tokens. `ParameterCountMismatch` is reported during emission if the number of
-/// emitted typed parameters differs from the reserved count; partial output may
-/// remain. Allocation and child type errors propagate and may leave partial output.
+/// Reports `InvalidFunctionModifier` when `modifier != .none`, `alignment != null`,
+/// or `inferred_error_set` is `true`, and `ConflictingParameterModifier`,
+/// `MissingParameterType`, or `ConflictingParameterType` before writing tokens.
+/// `ParameterCountMismatch` is reported during emission if the number of emitted
+/// typed parameters differs from the reserved count; partial output may remain.
+/// Allocation and child type errors propagate and may leave partial output.
 /// Zig checks type validity when the generated source is compiled.
 ///
 /// ### Example
@@ -443,17 +550,24 @@ pub fn validateParameters(self: *const Self) errors.FunctionError!void {
 /// ```zig
 /// fn (u32) u32
 /// ```
-pub fn emitType(self: *const Self, allocator: std.mem.Allocator, context: *AstContext) !Ast.Node.Index {
+pub fn emitType(
+    self: *const Self,
+    allocator: std.mem.Allocator,
+    context: *AstContext,
+) !Ast.Node.Index {
+    try descriptor_check.functionHeader(self, false);
     return self.emitPrototype(allocator, context, null, .private);
 }
 
-/// Emit `[pub] fn name(parameters) ReturnType { ... }` and return its node.
+/// Emit a named function definition or `extern` prototype and return its node.
 ///
 /// ### Usage
 ///
-/// This emits the complete definition, including its body, without registering
-/// a root member. Use it when an enclosing declaration attaches the function
-/// as a member. The caller supplies the container header and closing syntax.
+/// Emits `[pub] [modifier] fn name(params) [align(expr)] [callconv(expr)] [!]ReturnType`
+/// followed by `;` for `.@"extern"` (returning the prototype node directly without
+/// `.fn_decl`), or by `{ ... }` wrapped in `.fn_decl` otherwise, without registering
+/// a root member. Use it when an enclosing declaration attaches the function as a
+/// member. The caller supplies the container header and closing syntax.
 /// Reserve that container's member range before emitting children, since a
 /// prototype or body can append its own data to `context.extra_data`.
 /// `StructDeclaration.Member` and `Container.emitMembers` perform this
@@ -465,11 +579,12 @@ pub fn emitType(self: *const Self, allocator: std.mem.Allocator, context: *AstCo
 ///
 /// ### Errors
 ///
-/// This function's parameter names and type specifications are checked before AST
-/// writes (`MissingParameterName`, `MissingParameterType`, `ConflictingParameterType`);
-/// `ParameterCountMismatch` is reported during emission if the number of emitted
-/// typed parameters differs from the reserved count. Mid-emission, allocation, or
-/// child type errors may leave partial output, with no rollback.
+/// Header and parameter specifications are checked before AST writes
+/// (`InvalidFunctionModifier`, `UnexpectedFunctionBody`, `MissingParameterName`,
+/// `ConflictingParameterModifier`, `MissingParameterType`, `ConflictingParameterType`);
+/// `ParameterCountMismatch` is reported during emission if the number of emitted typed
+/// parameters differs from the reserved count. Mid-emission, allocation, or child type
+/// errors may leave partial output, with no rollback.
 ///
 /// ### Example
 ///
@@ -499,33 +614,43 @@ pub fn emitNode(
     name: []const u8,
     visibility: Declaration.Visibility,
 ) !Ast.Node.Index {
+    try descriptor_check.functionHeader(self, true);
     try self.validateParameters();
     const prototype_node = try self.emitPrototype(allocator, context, name, visibility);
+    if (self.modifier == .@"extern") {
+        _ = try context.token(allocator, .semicolon, null);
+        return prototype_node;
+    }
     const body_node = try self.body.emit(allocator, context);
-    return context.addNode(allocator, .fn_decl, context.nodes.items(.main_token)[@backingInt(prototype_node)], .{
-        .node_and_node = .{ prototype_node, body_node },
-    });
+    return context.addNode(
+        allocator,
+        .fn_decl,
+        context.nodes.items(.main_token)[@backingInt(prototype_node)],
+        .{ .node_and_node = .{ prototype_node, body_node } },
+    );
 }
 
-/// Emit `[pub] fn name(parameters) ReturnType { ... }` and register it at root.
+/// Emit a named function definition or `extern` prototype and register it at root.
 ///
 /// ### Usage
 ///
 /// `.public` includes `pub`; `.private` omits it. `name` must be a complete Zig
 /// identifier spelling; no escaping is performed. Reserve the root before use.
-/// This appends the definition's index to `context.declarations`; finalization
-/// must still connect that list to the root and terminate the source.
+/// This appends the declaration's index (`.fn_decl`, or the `.fn_proto*` node for
+/// `.@"extern"`) to `context.declarations`; finalization must still connect that
+/// list to the root and terminate the source.
 ///
 /// Pass the context's buffer allocator. Finalize and render the context; this
 /// method does not compile it.
 ///
 /// ### Errors
 ///
-/// This function's parameter names and type specifications are checked before AST
-/// writes (`MissingParameterName`, `MissingParameterType`, `ConflictingParameterType`).
-/// `ParameterCountMismatch` is reported during emission if the number of emitted
-/// typed parameters differs from the reserved count; mid-emission, allocation, or
-/// child type errors may leave partial output.
+/// Header and parameter specifications are checked before AST writes
+/// (`InvalidFunctionModifier`, `UnexpectedFunctionBody`, `MissingParameterName`,
+/// `ConflictingParameterModifier`, `MissingParameterType`, `ConflictingParameterType`).
+/// `ParameterCountMismatch` is reported during emission if the number of emitted typed
+/// parameters differs from the reserved count; mid-emission, allocation, or child type
+/// errors may leave partial output.
 ///
 /// ### Example
 ///
@@ -554,10 +679,10 @@ pub fn emit(
 }
 
 /// Share prototype construction between anonymous types and named definitions.
-/// Validate parameter type specs and reserve only typed-parameter slots before
-/// child emission so `anytype` parameters omit AST nodes per Zig 0.17.0.
-/// Zero/one typed parameter uses fn_proto_simple; longer lists use fn_proto_multi
-/// with a SubRange in extra_data. Names, colons, and commas remain token syntax.
+/// Validate parameter specs and reserve only typed-parameter slots before child
+/// emission so `anytype` parameters omit AST nodes per Zig 0.17.0.
+/// Without `align`/`callconv`, uses `fn_proto_simple` (0–1 typed params) or
+/// `fn_proto_multi` (2+); with either clause, uses `fn_proto_one` or `fn_proto`.
 fn emitPrototype(
     self: *const Self,
     allocator: std.mem.Allocator,
@@ -573,6 +698,20 @@ fn emitPrototype(
     var children = try ChildNodes.init(allocator, context, typed_count, 1);
 
     if (visibility == .public) _ = try context.token(allocator, .keyword_pub, null);
+    switch (self.modifier) {
+        .none => {},
+        inline .@"inline", .@"noinline", .@"export" => |_, tag| _ = try context.token(
+            allocator,
+            @field(std.zig.Token.Tag, "keyword_" ++ @tagName(tag)),
+            null,
+        ),
+        .@"extern" => |library_name| {
+            _ = try context.token(allocator, .keyword_extern, null);
+            if (library_name) |spelling| {
+                _ = try context.token(allocator, .string_literal, spelling);
+            }
+        },
+    }
     const function_token = try context.token(allocator, .keyword_fn, null);
     if (name) |function_name| _ = try context.token(allocator, .identifier, function_name);
     _ = try context.token(allocator, .l_paren, null);
@@ -585,14 +724,53 @@ fn emitPrototype(
     }
     if (children.len != children.count) return error.ParameterCountMismatch;
     _ = try context.token(allocator, .r_paren, null);
+    const align_node = try Expression.emitOptional(
+        self.alignment,
+        allocator,
+        context,
+        &.{ .keyword_align, .l_paren },
+        &.{.r_paren},
+    );
+    const callconv_node = try Expression.emitOptional(
+        self.calling_convention,
+        allocator,
+        context,
+        &.{ .keyword_callconv, .l_paren },
+        &.{.r_paren},
+    );
+    if (self.inferred_error_set) _ = try context.token(allocator, .bang, null);
     const return_node = try self.return_type.emitTypeExpression(allocator, context);
-    if (!children.uses_extra) {
-        return context.addNode(allocator, .fn_proto_simple, function_token, .{
-            .opt_node_and_opt_node = .{ children.inline_nodes[0], return_node.toOptional() },
+    if (align_node == .none and callconv_node == .none) {
+        if (!children.uses_extra) {
+            return context.addNode(allocator, .fn_proto_simple, function_token, .{
+                .opt_node_and_opt_node = .{ children.inline_nodes[0], return_node.toOptional() },
+            });
+        }
+        const range_index = try children.appendRange(allocator, context);
+        return context.addNode(allocator, .fn_proto_multi, function_token, .{
+            .extra_and_opt_node = .{ range_index, return_node.toOptional() },
         });
     }
-    const range_index = try children.appendRange(allocator, context);
-    return context.addNode(allocator, .fn_proto_multi, function_token, .{
-        .extra_and_opt_node = .{ range_index, return_node.toOptional() },
-    });
+    const none_word = @backingInt(Ast.Node.OptionalIndex.none);
+    const extra_words = [6]u32{
+        @backingInt(children.range.start),
+        if (children.uses_extra)
+            @backingInt(children.range.end)
+        else
+            @backingInt(children.inline_nodes[0]),
+        @backingInt(align_node),
+        none_word,
+        none_word,
+        @backingInt(callconv_node),
+    };
+    const extra_index = try context.addExtra(
+        allocator,
+        if (children.uses_extra) &extra_words else extra_words[1..],
+    );
+    return context.addNode(
+        allocator,
+        if (children.uses_extra) .fn_proto else .fn_proto_one,
+        function_token,
+        .{ .extra_and_opt_node = .{ extra_index, return_node.toOptional() } },
+    );
 }

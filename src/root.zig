@@ -38,8 +38,8 @@
 //! | `Declaration` | A named `const` or `var` binding |
 //! | `EnumDeclaration` | An inferred or explicitly backed enum |
 //! | `UnionDeclaration` | A tagged or untagged union |
-//! | `StructDeclaration` | A struct with fields, methods, and declarations |
-//! | `FunctionDeclaration` | A function or function type |
+//! | `StructDeclaration` | Structs (`extern`, `packed struct(T)`) with fields, methods, decls |
+//! | `FunctionDeclaration` | Functions and function types (`noalias`, `align`/`callconv`, `!T`) |
 //! | `Block` | Statement blocks, compound assign, `comptime`, `defer`/`errdefer`, labels |
 //! | `ControlFlow` | `if`, value `if`, `for`, `inline for`, `while`, `switch`, and labels |
 //! | `Container` | A type's member body and AST layout after its header |
@@ -49,6 +49,11 @@
 //! | `Diagnostics` | Structured diagnostic codes, graph paths, and owned formatted messages |
 //! | `Validation` | Preflight `O(|V| + |E|)` DAG validation and post-emission AST invariants |
 //! | `AstContext` | Unmanaged token, source, node, and extra-data storage for one file |
+//!
+//! `FunctionDeclaration` supports `FunctionDeclaration.Modifier` (`inline`,
+//! `noinline`, `export`, `extern`), `noalias` parameters, `align`/`callconv`
+//! clauses, and inferred error sets (`!T`). `StructDeclaration` supports
+//! `packed struct(T)` explicit backing types.
 //!
 //! ## Ownership and scope
 //!
@@ -72,8 +77,8 @@
 //! | `Declaration` | `InvalidComptimeDeclaration` for invalid `comptime var`/`const` |
 //! | `EnumDeclaration` | `MissingBackingType` for explicit values or a catch-all without a backing type |
 //! | `UnionDeclaration` | `MissingFieldType` for an untagged union field without a payload type |
-//! | `StructDeclaration` | Field types/contiguity, `comptime` decls, and method checks |
-//! | `FunctionDeclaration` | `MissingParameterType`, `ConflictingParameterType` (+ names on defs) |
+//! | `StructDeclaration` | `packed` backing type, fields, `comptime` decls, and method checks |
+//! | `FunctionDeclaration` | Modifiers, clauses, `extern` bodies, `noalias`/`comptime`, params |
 //! | `ControlFlow` | `for` counts, stray `else_capture`, invalid branches, and `switch` prongs |
 //!
 //! Constructors allocate without validating. All public non-allocation error sets
@@ -124,9 +129,10 @@ pub const Container = @import("Container.zig");
 pub const EnumDeclaration = @import("EnumDeclaration.zig");
 /// Tagged and untagged union descriptions with borrowed fields.
 pub const UnionDeclaration = @import("UnionDeclaration.zig");
-/// Function descriptions with prototype, container member, and root emission.
+/// Function descriptions with `FunctionDeclaration.Modifier`, `noalias`, `align`/`callconv`,
+/// inferred error sets (`!T`), and prototype, container member, and root emission.
 pub const FunctionDeclaration = @import("FunctionDeclaration.zig");
-/// Struct descriptions composing fields, functions, and named bindings.
+/// Struct descriptions (`struct`, `extern`, `packed struct(T)`) with fields and members.
 pub const StructDeclaration = @import("StructDeclaration.zig");
 /// Safe Zig identifier escaping, single-token validation, and `NameScope`.
 pub const Identifier = @import("Identifier.zig");
@@ -154,11 +160,14 @@ pub const EnumError = errors.EnumError;
 /// Union descriptor validation error set (`MissingFieldType`).
 pub const UnionError = errors.UnionError;
 /// Function descriptor validation and emission error set (`MissingParameterName`,
-/// `MissingParameterType`, `ConflictingParameterType`, `ParameterCountMismatch`).
+/// `MissingParameterType`, `ConflictingParameterType`, `ConflictingParameterModifier`,
+/// `InvalidFunctionModifier`, `UnexpectedFunctionBody`, `ParameterCountMismatch`).
 pub const FunctionError = errors.FunctionError;
 /// Struct descriptor validation and emission error set (`InvalidComptimeDeclaration`,
-/// `MissingFieldType`, `NonContiguousFields`, `MissingParameterName`,
-/// `MissingParameterType`, `ConflictingParameterType`, `ParameterCountMismatch`).
+/// `MissingFieldType`, `NonContiguousFields`, `UnexpectedBackingType`,
+/// `MissingParameterName`, `MissingParameterType`, `ConflictingParameterType`,
+/// `ConflictingParameterModifier`, `InvalidFunctionModifier`, `UnexpectedFunctionBody`,
+/// `ParameterCountMismatch`).
 pub const StructError = errors.StructError;
 /// Control-flow descriptor validation error set (`EmptyForInputs`, `CaptureCountMismatch`,
 /// `UnexpectedElseCapture`, `InvalidBranchStatement`, `InvalidSwitchProng`).
@@ -173,9 +182,11 @@ pub const LiteralError = errors.LiteralError;
 pub const ValidationError = errors.ValidationError;
 /// Combined descriptor validation and emission error set (`InvalidComptimeDeclaration`,
 /// `MissingBackingType`, `MissingFieldType`, `NonContiguousFields`,
-/// `MissingParameterName`, `MissingParameterType`, `ConflictingParameterType`,
-/// `ParameterCountMismatch`, `EmptyForInputs`, `CaptureCountMismatch`,
-/// `UnexpectedElseCapture`, `InvalidBranchStatement`, `InvalidSwitchProng`).
+/// `UnexpectedBackingType`, `MissingParameterName`, `MissingParameterType`,
+/// `ConflictingParameterType`, `ConflictingParameterModifier`,
+/// `InvalidFunctionModifier`, `UnexpectedFunctionBody`, `ParameterCountMismatch`,
+/// `EmptyForInputs`, `CaptureCountMismatch`, `UnexpectedElseCapture`,
+/// `InvalidBranchStatement`, `InvalidSwitchProng`).
 pub const DescriptorError = errors.DescriptorError;
 /// Combined non-allocation error set (`ContextError || DescriptorError ||
 /// IdentifierError || LiteralError || ValidationError`).

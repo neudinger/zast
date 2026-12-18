@@ -3,10 +3,11 @@
 //! ## Coverage
 //!
 //! - Borrowed members, pointer constness, deferred assignment, and empty structs.
-//! - Layout headers, escaped identifiers, composed field types, and defaults.
+//! - Layout headers, explicit `packed struct(T)` backing types, escaped identifiers,
+//!   composed field types, and defaults.
 //! - Contiguous field groups, surrounding declarations, and embedded type nodes.
-//! - Invalid fields and methods rejected before any AST storage is changed.
-//! - Allocation-failure cleanup across struct and method emission.
+//! - Invalid fields, methods, and backing types rejected before any AST storage is changed.
+//! - `Builder.packedStructDecl` and allocation-failure cleanup across struct and method emission.
 //!
 //! Expected Zig is independently parsed and formatted for comparison with
 //! generated output. These assertions do not compile the generated structs.
@@ -241,4 +242,303 @@ fn allocationScenario(allocator: std.mem.Allocator) !void {
 
 test "struct and method emission clean up allocation failures" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationScenario, .{});
+}
+
+fn expectStructTag(tree: *const std.zig.Ast, expected_tag: std.zig.Ast.Node.Tag) !void {
+    const decl_node = tree.rootDecls()[0];
+    const struct_node = tree.fullVarDecl(decl_node).?.ast.init_node.unwrap().?;
+    try std.testing.expectEqual(expected_tag, tree.nodeTag(struct_node));
+}
+
+test "packed structs with explicit backing types match parser and container_decl_arg tags" {
+    const allocator = std.testing.allocator;
+    const byte_type: zast.Expression = .{ .identifier = "u8" };
+    const half_type: zast.Expression = .{ .identifier = "u16" };
+    const word_type: zast.Expression = .{ .identifier = "u32" };
+    const wide_type: zast.Expression = .{ .identifier = "u64" };
+    const this_type: zast.Expression = .{ .builtin_call = .{ .name = "@This" } };
+    const bitcast_self: zast.Expression = .{ .builtin_call = .{
+        .name = "@bitCast",
+        .arguments = &.{.{ .identifier = "self" }},
+    } };
+    const as_raw: zast.FunctionDeclaration = .{
+        .parameters = &.{.{ .name = "self", .type_expression = this_type }},
+        .return_type = wide_type,
+        .body = .{ .statements = &.{.{ .return_value = bitcast_self }} },
+    };
+
+    const PackedCase = struct {
+        declaration: zast.StructDeclaration,
+        name: []const u8,
+        tag: std.zig.Ast.Node.Tag,
+        source: [:0]const u8,
+    };
+    const cases = [_]PackedCase{
+        .{
+            .declaration = .{ .layout = .@"packed", .backing_type = word_type },
+            .name = "EmptyWord",
+            .tag = .container_decl_arg,
+            .source = "pub const EmptyWord = packed struct(u32) {};",
+        },
+        .{
+            .declaration = .{ .layout = .@"packed", .backing_type = wide_type },
+            .name = "EmptyWide",
+            .tag = .container_decl_arg,
+            .source = "pub const EmptyWide = packed struct(u64) {};",
+        },
+        .{
+            .declaration = .{
+                .layout = .@"packed",
+                .backing_type = word_type,
+                .members = &.{
+                    .{ .field = .{ .name = "version", .type_expression = byte_type } },
+                    .{ .field = .{ .name = "flags", .type_expression = byte_type } },
+                    .{ .field = .{ .name = "length", .type_expression = half_type } },
+                },
+            },
+            .name = "Header",
+            .tag = .container_decl_arg_trailing,
+            .source =
+            \\pub const Header = packed struct(u32) {
+            \\    version: u8,
+            \\    flags: u8,
+            \\    length: u16,
+            \\};
+            ,
+        },
+        .{
+            .declaration = .{
+                .layout = .@"packed",
+                .backing_type = wide_type,
+                .members = &.{
+                    .{ .field = .{ .name = "low", .type_expression = word_type } },
+                    .{ .field = .{ .name = "high", .type_expression = word_type } },
+                    .{ .function = .{
+                        .name = "toInt",
+                        .declaration = &as_raw,
+                        .visibility = .public,
+                    } },
+                },
+            },
+            .name = "WideWord",
+            .tag = .container_decl_arg,
+            .source =
+            \\pub const WideWord = packed struct(u64) {
+            \\    low: u32,
+            \\    high: u32,
+            \\    pub fn toInt(self: @This()) u64 {
+            \\        return @bitCast(self);
+            \\    }
+            \\};
+            ,
+        },
+        .{
+            .declaration = .{
+                .layout = .@"packed",
+                .backing_type = wide_type,
+                .members = &.{
+                    .{ .field = .{ .name = "low", .type_expression = word_type } },
+                    .{ .field = .{ .name = "high", .type_expression = word_type } },
+                    .{ .declaration = .{
+                        .name = "bit_width",
+                        .visibility = .public,
+                        .declaration = .{
+                            .type_expression = byte_type,
+                            .value = .{ .integer_literal = "64" },
+                        },
+                    } },
+                },
+            },
+            .name = "TaggedWord",
+            .tag = .container_decl_arg_trailing,
+            .source =
+            \\pub const TaggedWord = packed struct(u64) {
+            \\    low: u32,
+            \\    high: u32,
+            \\    pub const bit_width: u8 = 64;
+            \\};
+            ,
+        },
+    };
+
+    for (cases) |case| {
+        var owned = try helpers.emitOwnedDeclaration(
+            allocator,
+            &case.declaration,
+            case.name,
+            .public,
+        );
+        defer owned.deinit(allocator);
+        try expectStructTag(&owned.tree, case.tag);
+        try helpers.expectConstructedAst(allocator, &owned.tree, case.source);
+    }
+
+    // Anonymous emitType preserves packed struct(u32) layout as an expression.
+    const anon_packed: zast.StructDeclaration = .{
+        .layout = .@"packed",
+        .backing_type = word_type,
+        .members = &.{.{ .field = .{ .name = "value", .type_expression = word_type } }},
+    };
+    var anon_owned = try helpers.emitOwnedDeclaration(
+        allocator,
+        zast.Declaration{ .value = zast.Expression.fromType(&anon_packed) },
+        "Alias",
+        .public,
+    );
+    defer anon_owned.deinit(allocator);
+    try expectStructTag(&anon_owned.tree, .container_decl_arg_trailing);
+    try helpers.expectConstructedAst(
+        allocator,
+        &anon_owned.tree,
+        \\pub const Alias = packed struct(u32) {
+        \\    value: u32,
+        \\};
+        ,
+    );
+}
+
+test "Builder.packedStructDecl builds packed structs with explicit backing types" {
+    const allocator = std.testing.allocator;
+    var builder = zast.Builder.init(allocator);
+    defer builder.deinit();
+
+    const byte_type = try builder.identRaw("u8");
+    const half_type = try builder.identRaw("u16");
+    const word_type = try builder.identRaw("u32");
+    const wide_type = try builder.identRaw("u64");
+
+    // Empty packed struct(u32) selects .container_decl_arg; external backing is deep-copied.
+    var stack_backing: zast.Expression = .{ .identifier = "u32" };
+    const empty_packed = try builder.packedStructDecl(&.{}, &stack_backing);
+    stack_backing = .{ .identifier = "u64" };
+    var empty_owned = try helpers.emitOwnedDeclaration(
+        allocator,
+        empty_packed,
+        "EmptyBits",
+        .public,
+    );
+    defer empty_owned.deinit(allocator);
+    try expectStructTag(&empty_owned.tree, .container_decl_arg);
+    try helpers.expectConstructedAst(
+        allocator,
+        &empty_owned.tree,
+        "pub const EmptyBits = packed struct(u32) {};",
+    );
+
+    // Fields-only packed struct(u32) selects .container_decl_arg_trailing.
+    const header = try builder.packedStructDecl(&.{
+        try builder.memberField("version", byte_type, null),
+        try builder.memberField("flags", byte_type, null),
+        try builder.memberField("length", half_type, null),
+    }, word_type);
+    var header_owned = try helpers.emitOwnedDeclaration(allocator, header, "PacketHeader", .public);
+    defer header_owned.deinit(allocator);
+    try expectStructTag(&header_owned.tree, .container_decl_arg_trailing);
+    try helpers.expectConstructedAst(
+        allocator,
+        &header_owned.tree,
+        \\pub const PacketHeader = packed struct(u32) {
+        \\    version: u8,
+        \\    flags: u8,
+        \\    length: u16,
+        \\};
+        ,
+    );
+
+    // Fields + method in packed struct(u64) selects .container_decl_arg.
+    const self_type = try builder.builtinCall("@This", &.{});
+    const get_low = try builder.func(&.{
+        try builder.param("self", self_type, .{}),
+    }, word_type, &.{
+        try builder.stmtReturn(try builder.field(try builder.ident("self"), "low")),
+    });
+    const wide_with_method = try builder.packedStructDecl(&.{
+        try builder.memberField("low", word_type, null),
+        try builder.memberField("high", word_type, null),
+        try builder.memberFn("getLow", get_low, .public),
+    }, wide_type);
+    var method_owned = try helpers.emitOwnedDeclaration(
+        allocator,
+        wide_with_method,
+        "SplitWord",
+        .public,
+    );
+    defer method_owned.deinit(allocator);
+    try expectStructTag(&method_owned.tree, .container_decl_arg);
+    try helpers.expectConstructedAst(
+        allocator,
+        &method_owned.tree,
+        \\pub const SplitWord = packed struct(u64) {
+        \\    low: u32,
+        \\    high: u32,
+        \\    pub fn getLow(self: @This()) u32 {
+        \\        return self.low;
+        \\    }
+        \\};
+        ,
+    );
+}
+
+test "backing_type on automatic or extern structs fails pre-write with Validation parity" {
+    const allocator = std.testing.allocator;
+    const testing = std.testing;
+    const word_type: zast.Expression = .{ .identifier = "u32" };
+
+    for ([_]zast.StructDeclaration.Layout{ .automatic, .@"extern" }) |layout| {
+        const invalid: zast.StructDeclaration = .{
+            .layout = layout,
+            .backing_type = word_type,
+            .members = &.{.{ .field = .{ .name = "value", .type_expression = word_type } }},
+        };
+
+        var raw_ctx = try zast.AstContext.init(allocator);
+        defer raw_ctx.deinit(allocator);
+        try testing.expectError(
+            error.UnexpectedBackingType,
+            invalid.emitType(allocator, &raw_ctx),
+        );
+        try testing.expectError(
+            error.UnexpectedBackingType,
+            invalid.emit(allocator, &raw_ctx, "Invalid", .public),
+        );
+        try helpers.expectUntouchedContext(&raw_ctx);
+
+        try helpers.expectValidationRejected(
+            &invalid,
+            error.UnexpectedBackingType,
+            .invalid_descriptor,
+            "backing_type",
+        );
+        try helpers.expectCheckedRejected(&invalid, "Invalid", error.UnexpectedBackingType);
+    }
+}
+
+fn packedAllocationScenario(backing_allocator: std.mem.Allocator) !void {
+    var allocator_state = std.testing.FailingAllocator.init(
+        backing_allocator,
+        .{ .resize_fail_index = 0 },
+    );
+    const allocator = allocator_state.allocator();
+
+    var builder = zast.Builder.init(allocator);
+    defer builder.deinit();
+
+    const byte_type = try builder.identRaw("u8");
+    const half_type = try builder.identRaw("u16");
+    const word_type = try builder.identRaw("u32");
+    const header = try builder.packedStructDecl(&.{
+        try builder.memberField("version", byte_type, null),
+        try builder.memberField("flags", byte_type, null),
+        try builder.memberField("length", half_type, null),
+    }, word_type);
+    const rendered = try helpers.renderNamedDescription(allocator, header, "PacketHeader", .public);
+    defer allocator.free(rendered);
+}
+
+test "packedStructDecl emission cleans up allocation failures" {
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        packedAllocationScenario,
+        .{},
+    );
 }
