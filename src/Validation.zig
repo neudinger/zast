@@ -778,8 +778,13 @@ const Validator = struct {
         try self.checkName(kind, spelling);
     }
 
-    fn checkOptCapture(self: *Validator, slot_name: []const u8, name: ?[]const u8) CheckError!void {
-        if (name) |spelling| try self.checkNameAt(.{ .slot = slot_name }, .capture, spelling);
+    fn checkOptName(
+        self: *Validator,
+        slot_name: []const u8,
+        kind: NameKind,
+        name: ?[]const u8,
+    ) CheckError!void {
+        if (name) |spelling| try self.checkNameAt(.{ .slot = slot_name }, kind, spelling);
     }
 
     fn mergeChild(
@@ -813,10 +818,12 @@ const Validator = struct {
         self: *Validator,
         metrics: *SubtreeMetrics,
         comptime prefix: []const u8,
+        comptime skip_label: bool,
         value: anytype,
         depth: usize,
     ) CheckError!void {
         inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |field_name| {
+            if (comptime skip_label and std.mem.eql(u8, field_name, "label")) continue;
             const field_val = @field(value, field_name);
             const FieldType = @TypeOf(field_val);
             switch (@typeInfo(FieldType)) {
@@ -873,8 +880,12 @@ const Validator = struct {
                     defer self.popPath();
                     slice_metrics.merge(try self.visitValue(item, child_depth), 0);
                 },
-                ControlFlow.ForInput => {
-                    try self.pushPath(.{ .for_input = index });
+                ControlFlow.ForInput, ControlFlow.SwitchCaseItem => {
+                    const seg: PathSegment = if (ElemType == ControlFlow.ForInput)
+                        .{ .for_input = index }
+                    else
+                        .{ .switch_item = index };
+                    try self.pushPath(seg);
                     defer self.popPath();
                     switch (item.*) {
                         .expression => |*expr| slice_metrics.merge(
@@ -887,12 +898,23 @@ const Validator = struct {
                             try self.visitStructFields(
                                 &range_metrics,
                                 "range.",
+                                false,
                                 range,
                                 child_depth,
                             );
                             slice_metrics.merge(range_metrics, 0);
                         },
                     }
+                },
+                ControlFlow.SwitchProng => {
+                    try self.pushPath(.{ .switch_prong = index });
+                    defer self.popPath();
+                    try self.enterDepth(child_depth);
+                    var prong_metrics = try self.beginNode(1);
+                    try self.mergeSlice(&prong_metrics, item.items, .element, child_depth);
+                    if (item.capture) |cap| try self.checkOptName("capture", .capture, cap.name);
+                    try self.mergeChild(&prong_metrics, "body", item.body, child_depth);
+                    slice_metrics.merge(prong_metrics, 0);
                 },
                 Expression.InitializerField => {
                     try self.checkNameAt(.{ .field_index = index }, .identifier, item.name);
@@ -941,11 +963,23 @@ const Validator = struct {
         }
         return switch (ValueType) {
             Expression => self.visitExpr(value, depth),
-            Declaration, Block, Block.Assignment => struct_blk: {
+            Declaration => self.visitDeclaration(value, false, depth),
+            Block, Block.Assignment, Block.Jump, Block.LabeledJump => struct_blk: {
                 try self.enterDepth(depth);
+                if (@hasField(ValueType, "label")) {
+                    const label: ?[]const u8 = value.label;
+                    const slot = if (ValueType == Block) "block.label" else "label";
+                    try self.checkOptName(slot, .binding, label);
+                }
                 var metrics = try self.beginNode(1);
                 const prefix = if (ValueType == Block.Assignment) "assignment." else "";
-                try self.visitStructFields(&metrics, prefix, value, depth);
+                try self.visitStructFields(
+                    &metrics,
+                    prefix,
+                    @hasField(ValueType, "label"),
+                    value,
+                    depth,
+                );
                 break :struct_blk metrics;
             },
             Block.Statement => self.visitStatement(value, depth),
@@ -956,15 +990,16 @@ const Validator = struct {
                 var metrics: SubtreeMetrics = .{};
                 try self.mergeChild(&metrics, "if.condition", value.condition, depth);
                 if (value.payload_capture) |cap| {
-                    try self.checkOptCapture("if.payload_capture", cap.name);
+                    try self.checkOptName("if.payload_capture", .capture, cap.name);
                 }
                 try self.mergeChild(&metrics, "if.then", value.then_expression, depth);
-                try self.checkOptCapture("if.else_capture", value.else_capture);
+                try self.checkOptName("if.else_capture", .capture, value.else_capture);
                 try self.mergeChild(&metrics, "if.else", value.else_expression, depth);
                 break :if_expr_blk metrics;
             },
             ControlFlow.If, ControlFlow.While => self.visitIfOrWhile(value, depth),
             ControlFlow.For => self.visitFor(value, depth),
+            ControlFlow.Switch => self.visitSwitch(value, depth),
             EnumDeclaration => self.visitEnum(value, depth),
             UnionDeclaration => self.visitUnion(value, depth),
             StructDeclaration => self.visitStruct(value, depth),
@@ -973,6 +1008,25 @@ const Validator = struct {
                 "Validation unsupported descriptor type: " ++ @typeName(ValueType),
             ),
         };
+    }
+
+    fn visitDeclaration(
+        self: *Validator,
+        decl: Declaration,
+        allow_local_comptime: bool,
+        depth: usize,
+    ) CheckError!SubtreeMetrics {
+        try self.enterDepth(depth);
+        descriptor_check.comptimeDeclaration(decl, allow_local_comptime, .private) catch |err| {
+            return self.failAt(
+                .{ .slot = "is_comptime" },
+                err,
+                "comptime var is only allowed on private local variable declarations",
+            );
+        };
+        var metrics = try self.beginNode(1);
+        try self.visitStructFields(&metrics, "", false, decl, depth);
+        return metrics;
     }
 
     fn visitEnum(self: *Validator, decl: EnumDeclaration, depth: usize) CheckError!SubtreeMetrics {
@@ -1059,6 +1113,16 @@ const Validator = struct {
                 error.NonContiguousFields,
                 "struct fields must form one contiguous group",
             ),
+            .comptime_declaration => |index| {
+                const entry = record.members[index].declaration;
+                try self.pushPath(memberSegment(entry.name, index));
+                defer self.popPath();
+                return self.failAt(
+                    .{ .slot = "is_comptime" },
+                    error.InvalidComptimeDeclaration,
+                    "comptime var is only allowed on private local variable declarations",
+                );
+            },
             .function_parameter => |info| {
                 const entry = record.members[info.member_index].function;
                 try self.pushPath(memberSegment(entry.name, info.member_index));
@@ -1125,7 +1189,13 @@ const Validator = struct {
         return switch (statement) {
             .declaration => |binding| {
                 try self.checkNameAt(.{ .slot = "declaration.name" }, .binding, binding.name);
-                return self.visitValue(binding.declaration, depth);
+                return self.visitDeclaration(binding.declaration, true, depth);
+            },
+            inline .@"comptime", .@"defer", .@"errdefer" => |body, tag| {
+                try self.checkBranch(body, false, @tagName(tag));
+                var metrics = try self.beginNode(1);
+                try self.mergeChild(&metrics, @tagName(tag), body, depth);
+                return metrics;
             },
             .@"continue" => self.beginNode(1),
             inline .return_value, .@"break" => |maybe_val, tag| jump_blk: {
@@ -1183,16 +1253,17 @@ const Validator = struct {
             stmt.else_body,
             stmt.else_capture,
         );
+        if (is_while) try self.checkOptName("while.label", .binding, stmt.label);
         var metrics = try self.beginNode(1);
         try self.mergeChild(&metrics, prefix ++ ".condition", stmt.condition, depth);
         if (stmt.payload_capture) |cap| {
-            try self.checkOptCapture(prefix ++ ".payload_capture", cap.name);
+            try self.checkOptName(prefix ++ ".payload_capture", .capture, cap.name);
         }
         if (is_while) {
             try self.mergeChild(&metrics, "while.continue", stmt.continue_expression, depth);
         }
         try self.mergeChild(&metrics, prefix ++ "." ++ body_slot, primary_body, depth);
-        try self.checkOptCapture(prefix ++ ".else_capture", stmt.else_capture);
+        try self.checkOptName(prefix ++ ".else_capture", .capture, stmt.else_capture);
         try self.mergeChild(&metrics, prefix ++ ".else_body", stmt.else_body, depth);
         return metrics;
     }
@@ -1203,6 +1274,7 @@ const Validator = struct {
             return self.failAt(.{ .slot = slot }, err, forHeaderDetail(err));
         };
         try self.validateControlBranches("for", "body", stmt.body, stmt.else_body, null);
+        try self.checkOptName("for.label", .binding, stmt.label);
 
         var metrics = try self.beginNode(1);
         try self.mergeSlice(&metrics, stmt.inputs, .element, depth);
@@ -1211,6 +1283,29 @@ const Validator = struct {
         }
         try self.mergeChild(&metrics, "for.body", stmt.body, depth);
         try self.mergeChild(&metrics, "for.else_body", stmt.else_body, depth);
+        return metrics;
+    }
+
+    fn visitSwitch(
+        self: *Validator,
+        stmt: ControlFlow.Switch,
+        depth: usize,
+    ) CheckError!SubtreeMetrics {
+        try self.enterDepth(depth);
+        try self.checkOptName("switch.label", .binding, stmt.label);
+        for (stmt.prongs, 0..) |prong, index| {
+            descriptor_check.switchProng(prong) catch |err| return self.failAt(
+                .{ .switch_prong = index },
+                err,
+                if (err == error.InvalidSwitchProng)
+                    "switch prong must set either is_else or non-empty items"
+                else
+                    "invalid statement kind in switch prong body",
+            );
+        }
+        var metrics = try self.beginNode(1);
+        try self.mergeChild(&metrics, "switch.condition", stmt.condition, depth);
+        try self.mergeSlice(&metrics, stmt.prongs, .element, depth);
         return metrics;
     }
 
@@ -1265,12 +1360,24 @@ const Validator = struct {
                 try self.checkNameAt(.{ .slot = "builtin_call.name" }, .builtin, invocation.name);
                 try self.mergeSlice(&metrics, invocation.arguments, .argument, depth);
             },
+            .@"catch" => |catch_expr| {
+                try self.mergeChild(&metrics, "catch.left", catch_expr.left, depth);
+                try self.checkOptName("catch.capture", .capture, catch_expr.capture);
+                try self.mergeChild(&metrics, "catch.right", catch_expr.right, depth);
+            },
             .@"if" => |cond_ptr| metrics.merge(try self.visitValue(cond_ptr, depth), 0),
             inline else => |payload, tag| {
-                if (@TypeOf(payload) == *const Expression) {
+                const payload_info = @typeInfo(@TypeOf(payload));
+                if (payload_info == .pointer or payload_info == .optional) {
                     try self.mergeChild(&metrics, @tagName(tag), payload, depth);
                 } else {
-                    try self.visitStructFields(&metrics, @tagName(tag) ++ ".", payload, depth);
+                    try self.visitStructFields(
+                        &metrics,
+                        @tagName(tag) ++ ".",
+                        false,
+                        payload,
+                        depth,
+                    );
                 }
             },
         }

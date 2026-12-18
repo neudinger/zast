@@ -876,3 +876,42 @@ malformed descriptors in preflight with owned `Diagnostics.Diagnostic` paths
 while leaving `AstContext` in `.building` state with zero bytes written, so the
 same context can recover and emit a valid function finalized through
 `finishOwned` (which runs zero-allocation `Validation.validateAstInvariants`).
+
+## 23. Extended control flow and statements
+
+[README summary](../README.md#23-extended-control-flow-and-statements) ·
+[Runnable example](../examples/extended_control_flow.zig) · [Related tests](../tests/test_extended_control_flow.zig)
+
+**Rendered Zig**
+
+```zig
+pub fn evalOpcode(opcode: u8, seed: ?u32, step: anyerror!u32, out: *[4]u32) anyerror!u32 {
+    comptime {
+        if (@sizeOf(u32) != 4) @compileError("expected 32-bit word");
+    }
+    const base = seed orelse 1;
+    defer out.*[3] = base;
+    errdefer out.*[0] = 0;
+    const delta = step_blk: {
+        const raw = step catch |err| return err;
+        break :step_blk raw +% 1;
+    };
+    comptime var slot: usize = 0;
+    inline for (0..4) |lane| {
+        out.*[slot] +%= delta +% @as(u32, lane);
+        slot += 1;
+    }
+    return switch (opcode) {
+        0 => base,
+        1...3 => base +% delta,
+        else => out.*[2],
+    };
+}
+```
+
+Run with `zig build run-extended-control-flow`. Demonstrates all Step 9
+extended control-flow and statement features built with `Builder` and emitted
+through `AstContext.emitChecked`: native compound assignments (`+%=`, `+=`),
+`comptime` blocks and local `comptime var`, labeled block expressions
+(`step_blk: { break :step_blk ...; }`), `switch` expressions with inclusive
+ranges (`1...3`), `orelse`, `catch |err| return err`, `defer`, and `errdefer`.

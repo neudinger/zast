@@ -410,6 +410,7 @@ fn expectErrorSetNames(comptime ErrorSet: type, expected_names: []const []const 
 
 test "centralized error sets expose exact domain members and aliases" {
     try comptime testing.expect(zast.AstContext.Error == zast.ContextError);
+    try comptime testing.expect(zast.Declaration.Error == zast.DeclarationError);
     try comptime testing.expect(zast.ControlFlow.Error == zast.ControlFlowError);
     try comptime testing.expect(zast.Identifier.Error == zast.IdentifierError);
     try comptime testing.expect(zast.Literal.Error == zast.LiteralError);
@@ -433,6 +434,7 @@ test "centralized error sets expose exact domain members and aliases" {
             "MissingTokenSpelling",
             "InvalidAstInvariant",
         } },
+        .{ zast.DeclarationError, &.{"InvalidComptimeDeclaration"} },
         .{ zast.EnumError, &.{"MissingBackingType"} },
         .{ zast.UnionError, &.{"MissingFieldType"} },
         .{ zast.FunctionError, &.{
@@ -442,6 +444,7 @@ test "centralized error sets expose exact domain members and aliases" {
             "ParameterCountMismatch",
         } },
         .{ zast.StructError, &.{
+            "InvalidComptimeDeclaration",
             "MissingFieldType",
             "NonContiguousFields",
             "MissingParameterName",
@@ -454,6 +457,7 @@ test "centralized error sets expose exact domain members and aliases" {
             "CaptureCountMismatch",
             "UnexpectedElseCapture",
             "InvalidBranchStatement",
+            "InvalidSwitchProng",
         } },
         .{ zast.IdentifierError, &.{
             "EmptyIdentifier",
@@ -469,6 +473,7 @@ test "centralized error sets expose exact domain members and aliases" {
             "UnexpectedEnumFieldType",
         } },
         .{ zast.DescriptorError, &.{
+            "InvalidComptimeDeclaration",
             "MissingBackingType",
             "MissingFieldType",
             "NonContiguousFields",
@@ -480,6 +485,7 @@ test "centralized error sets expose exact domain members and aliases" {
             "CaptureCountMismatch",
             "UnexpectedElseCapture",
             "InvalidBranchStatement",
+            "InvalidSwitchProng",
         } },
         .{ zast.Error, &.{
             "IndexOverflow",
@@ -488,6 +494,7 @@ test "centralized error sets expose exact domain members and aliases" {
             "InvalidLifecycle",
             "MissingTokenSpelling",
             "InvalidAstInvariant",
+            "InvalidComptimeDeclaration",
             "MissingBackingType",
             "MissingFieldType",
             "NonContiguousFields",
@@ -499,6 +506,7 @@ test "centralized error sets expose exact domain members and aliases" {
             "CaptureCountMismatch",
             "UnexpectedElseCapture",
             "InvalidBranchStatement",
+            "InvalidSwitchProng",
             "EmptyIdentifier",
             "InvalidIdentifier",
             "InvalidLiteral",

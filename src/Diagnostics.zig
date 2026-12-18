@@ -113,6 +113,10 @@ pub const PathSegment = union(enum) {
     for_capture: usize,
     /// Positional index in `Expression.error_set_type` (formats as `error_set[i]`).
     error_name: usize,
+    /// Positional index in `ControlFlow.Switch.prongs` (formats as `prongs[i]`).
+    switch_prong: usize,
+    /// Positional index in `ControlFlow.SwitchProng.items` (formats as `items[i]`).
+    switch_item: usize,
     /// Named structural child slot (for example `binary.right` or `return_type`).
     slot: []const u8,
 
@@ -132,6 +136,8 @@ pub const PathSegment = union(enum) {
             .for_input => |index| try writer.print("inputs[{d}]", .{index}),
             .for_capture => |index| try writer.print("captures[{d}]", .{index}),
             .error_name => |index| try writer.print("error_set[{d}]", .{index}),
+            .switch_prong => |index| try writer.print("prongs[{d}]", .{index}),
+            .switch_item => |index| try writer.print("items[{d}]", .{index}),
             .slot => |name| try writer.writeAll(name),
         }
     }
@@ -257,6 +263,7 @@ pub fn codeFromError(err: errors.Error) Code {
         error.OpaqueDescriptorUnchecked => .opaque_descriptor_unchecked,
         error.InvalidAstInvariant => .invalid_ast_invariant,
         error.UnsupportedPointerQualifier => .unsupported_descriptor,
+        error.InvalidComptimeDeclaration,
         error.MissingBackingType,
         error.MissingFieldType,
         error.NonContiguousFields,
@@ -268,6 +275,7 @@ pub fn codeFromError(err: errors.Error) Code {
         error.CaptureCountMismatch,
         error.UnexpectedElseCapture,
         error.InvalidBranchStatement,
+        error.InvalidSwitchProng,
         error.UnexpectedEnumFieldType,
         error.MissingTokenSpelling,
         => .invalid_descriptor,

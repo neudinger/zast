@@ -227,6 +227,7 @@ fn validateMembers(self: *const Self) errors.StructError!void {
     if (descriptor_check.structMembers(self.members)) |issue| return switch (issue) {
         .missing_field_type => error.MissingFieldType,
         .non_contiguous_field => error.NonContiguousFields,
+        .comptime_declaration => error.InvalidComptimeDeclaration,
         .function_parameter => |info| info.err,
     };
 }

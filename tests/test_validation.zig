@@ -1051,6 +1051,8 @@ test "Diagnostic formatting, escaping, and codeFromError cover every domain" {
             .{ .for_input = 7 },
             .{ .for_capture = 8 },
             .{ .error_name = 9 },
+            .{ .switch_prong = 10 },
+            .{ .switch_item = 11 },
             .{ .slot = "binary.right" },
         },
         "bad token",
@@ -1062,7 +1064,7 @@ test "Diagnostic formatting, escaping, and codeFromError cover every domain" {
         "[invalid_identifier] declaration(\"bad\\\"name\") -> member(\"init\") -> " ++
             "members[1] -> field(\"val\") -> fields[2] -> parameters[3] -> statements[4] -> " ++
             "arguments[5] -> elements[6] -> inputs[7] -> captures[8] -> error_set[9] -> " ++
-            "binary.right: bad token",
+            "prongs[10] -> items[11] -> binary.right: bad token",
         full_rendered,
     );
 

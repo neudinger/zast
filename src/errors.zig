@@ -1,19 +1,19 @@
 //! Public error domains for `zast`.
 //!
 //! Define all library error sets here and reference them at each failure site.
-//! The `zast` root module re-exports `IndexError`, `ContextError`, `EnumError`,
-//! `UnionError`, `FunctionError`, `StructError`, `ControlFlowError`,
+//! The `zast` root module re-exports `IndexError`, `ContextError`, `DeclarationError`,
+//! `EnumError`, `UnionError`, `FunctionError`, `StructError`, `ControlFlowError`,
 //! `IdentifierError`, `LiteralError`, `ValidationError`, `DescriptorError`, and
-//! `Error`, while `AstContext.Error` aliases `ContextError`, `ControlFlow.Error`
-//! aliases `ControlFlowError`, `Identifier.Error` aliases `IdentifierError`,
-//! `Literal.Error` aliases `LiteralError`, and `Validation.Error` aliases
-//! `ValidationError`.
+//! `Error`, while `AstContext.Error` aliases `ContextError`, `Declaration.Error`
+//! aliases `DeclarationError`, `ControlFlow.Error` aliases `ControlFlowError`,
+//! `Identifier.Error` aliases `IdentifierError`, `Literal.Error` aliases
+//! `LiteralError`, and `Validation.Error` aliases `ValidationError`.
 //!
-//! Descriptor validation errors (`EnumError`, `UnionError`, `FunctionError`,
-//! `StructError`, `ControlFlowError`) are checked before a component writes its
-//! own syntax, except `FunctionError.ParameterCountMismatch`, which is reported
-//! during emission if the number of emitted typed parameters differs from the
-//! reserved count (leaving partial output).
+//! Descriptor validation errors (`DeclarationError`, `EnumError`, `UnionError`,
+//! `FunctionError`, `StructError`, `ControlFlowError`) are checked before a
+//! component writes its own syntax, except `FunctionError.ParameterCountMismatch`,
+//! which is reported during emission if the number of emitted typed parameters
+//! differs from the reserved count (leaving partial output).
 //! `Validation` runs full preflight graph checks (`ValidationError`,
 //! `DescriptorError`, `IdentifierError`, `LiteralError`, and `IndexError`) before
 //! any AST mutation occurs. `AstContext.emitChecked` runs preflight before
@@ -44,6 +44,12 @@ pub const ContextError = IndexError || error{
     InvalidAstInvariant,
 };
 
+/// Declaration descriptor validation failures reported before declaration syntax is emitted.
+pub const DeclarationError = error{
+    /// `is_comptime = true` was used on a `const` binding or outside a private local `var`.
+    InvalidComptimeDeclaration,
+};
+
 /// Enum descriptor validation failures reported before enum syntax is emitted.
 pub const EnumError = error{
     /// Explicit enum values or a non-exhaustive `_` require an explicit backing type.
@@ -70,7 +76,7 @@ pub const FunctionError = error{
 };
 
 /// Struct descriptor validation failures reported before struct syntax is emitted.
-pub const StructError = FunctionError || error{
+pub const StructError = DeclarationError || FunctionError || error{
     /// A struct field has `type_expression == null`.
     MissingFieldType,
     /// A struct field appeared after a non-field member (declaration or function).
@@ -85,10 +91,14 @@ pub const ControlFlowError = error{
     CaptureCountMismatch,
     /// An `if` or `while` specifies `else_capture` when `else_body` is `null`.
     UnexpectedElseCapture,
-    /// A control-flow branch uses a statement kind rejected in that slot: a local declaration
-    /// outside a block (forbidden by Zig), or an unbraced control-flow statement directly in a
-    /// `then` or loop body (a deliberate `zast` restriction against dangling-`else` ambiguity).
+    /// A control-flow branch uses a statement kind rejected in that slot: a local declaration,
+    /// `defer`, or `errdefer` outside a block (forbidden by Zig), or an unbraced control-flow
+    /// statement directly in a `then`, loop, `comptime`, `defer`, `errdefer`, or `switch`
+    /// prong body (a deliberate `zast` restriction against ambiguous termination).
     InvalidBranchStatement,
+    /// A `switch` prong mixes `is_else = true` with case `items`, or omits both `is_else`
+    /// and case `items`.
+    InvalidSwitchProng,
 };
 
 /// Identifier escaping, validation, and deterministic fresh-name scope failures.
@@ -124,9 +134,10 @@ pub const ValidationError = error{
     UnexpectedEnumFieldType,
 };
 
-/// Combined descriptor validation errors across enum, union, function, struct, and control flow.
+/// Combined descriptor validation errors across declaration, enum, union, function,
+/// struct, and control flow.
 pub const DescriptorError =
-    EnumError || UnionError || FunctionError || StructError || ControlFlowError;
+    DeclarationError || EnumError || UnionError || FunctionError || StructError || ControlFlowError;
 
 /// Combined non-allocation errors reported across `zast` context, descriptor,
 /// identifier, literal, and validation operations.

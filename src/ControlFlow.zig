@@ -1,14 +1,12 @@
 //! Borrowed control-flow descriptions for `if`, `for`, `inline for`, `while`,
-//! and `inline while` statements, plus value-producing `if` expressions.
+//! `inline while`, and `switch` statements (with optional labels on loops and
+//! `switch`), plus value-producing `if` and `switch` expressions.
 //!
 //! Statement forms attach through `Block.Statement` (`.@"if"`, `.@"for"`,
-//! `.@"while"`) and report whether their final branch ended with `;` so
-//! `Block.emit` selects `.block*_semicolon` accurately. Value-producing
-//! conditionals attach through `Expression.@"if"` (`IfExpression`) and require
-//! both branches.
-//!
-//! Labels, `switch`, `defer`, `errdefer`, and compound assignments are not
-//! represented here.
+//! `.@"while"`, `.@"switch"`) and report whether their final branch ended with
+//! `;` so `Block.emit` selects `.block*_semicolon` accurately. Value-producing
+//! forms attach through `Expression.@"if"` (`IfExpression`) and
+//! `Expression.@"switch"` (`Switch`).
 //!
 //! ## Ownership and errors
 //!
@@ -93,18 +91,22 @@ pub const Capture = struct {
     by_pointer: bool = false,
 };
 
-/// A statement-position branch body for `If`, `For`, or `While`.
+/// A statement-position branch body for `If`, `For`, `While`, `Switch`,
+/// `comptime`, `defer`, or `errdefer`.
 ///
 /// Branch termination follows Zig's grammar: `.block` ends with `}` and adds no
-/// `;`; `.statement` omits `;` before an `else` clause and emits normal
-/// statement termination otherwise.
+/// `;`; `.statement` omits `;` before an `else` clause or inside `switch`
+/// prongs, emits `;` for non-block expressions inside `defer`/`errdefer`/
+/// `comptime`/unbraced single branches (including `defer switch (...) { ... };`),
+/// and follows block-level termination in `else` branches.
 ///
-/// Local `.declaration` statements are rejected in all branches (forbidden by
-/// Zig; wrap them in `.block`). Unbraced `.@"if"`, `.@"for"`, and `.@"while"`
-/// statements are permitted in `else_body` (supporting `else if` chains), while
-/// `zast` deliberately rejects them directly in `then_body` / loop `body` to
-/// avoid dangling-`else` ambiguity and non-block termination pitfalls (wrap
-/// them in `.block`).
+/// Local `.declaration`, `.@"defer"`, and `.@"errdefer"` statements are rejected
+/// in all branches (forbidden by Zig; wrap them in `.block`). Unbraced `.@"if"`,
+/// `.@"for"`, `.@"while"`, `.@"switch"`, and `.@"comptime"` statements are
+/// permitted in `else_body` (supporting `else if` / `else switch` chains), while
+/// `zast` deliberately rejects them directly in `then_body`, loop `body`,
+/// `comptime`/`defer`/`errdefer`, or `switch` prong bodies (wrap them in `.block`,
+/// or use an expression such as `Expression.@"switch"`).
 pub const Body = union(enum) {
     /// A braced `{ ... }` statement block; never terminated by a trailing `;`.
     block: Block,
@@ -116,18 +118,19 @@ pub const Body = union(enum) {
         return descriptor_check.branchStatement(body, allow_control_flow);
     }
 
-    fn emitBranch(
+    /// Emit this branch body under `mode` and report whether its final token is `;`.
+    pub fn emitBranch(
         body: Body,
         allocator: std.mem.Allocator,
         context: *AstContext,
-        terminate: bool,
+        mode: Block.StatementMode,
     ) anyerror!Block.StatementEmitResult {
         return switch (body) {
             .block => |block| .{
                 .node = try block.emit(allocator, context),
                 .ends_with_semicolon = false,
             },
-            .statement => |statement| statement.emitInternal(allocator, context, terminate),
+            .statement => |statement| statement.emitWithMode(allocator, context, mode),
         };
     }
 
@@ -138,7 +141,7 @@ pub const Body = union(enum) {
         else_capture: ?[]const u8,
     ) anyerror!Block.StatementEmitResult {
         try emitElseHeader(allocator, context, else_capture);
-        return else_body.emitBranch(allocator, context, true);
+        return else_body.emitBranch(allocator, context, .block_statement);
     }
 };
 
@@ -150,7 +153,7 @@ pub const Body = union(enum) {
 pub const ContinueExpression = union(enum) {
     /// An ordinary expression inside `: (...)`, emitted at `Precedence.lowest`.
     expression: Expression,
-    /// A simple assignment `target = value` inside `: (...)`, with no trailing `;`.
+    /// A plain or compound assignment `target [op]= value` inside `: (...)`, with no `;`.
     assignment: Block.Assignment,
 
     /// Emit the continue clause without surrounding `: (...)` tokens and return its node.
@@ -265,7 +268,11 @@ pub const If = struct {
             self.condition.*,
             self.payload_capture,
         );
-        const then_res = try self.then_body.emitBranch(allocator, context, self.else_body == null);
+        const then_res = try self.then_body.emitBranch(
+            allocator,
+            context,
+            branchMode(self.else_body != null),
+        );
         if (self.else_body) |else_body| {
             const else_res = try else_body.emitElse(allocator, context, self.else_capture);
             const words = [_]u32{ @backingInt(then_res.node), @backingInt(else_res.node) };
@@ -320,12 +327,14 @@ pub const ForInput = union(enum) {
     }
 };
 
-/// Statement-position `[inline] for (inputs...) |captures...| body [else else_body]`.
+/// Statement-position `[label:] [inline] for (inputs...) |captures...| body [else else_body]`.
 ///
 /// Emits `.for_simple` for a single input without `else`, and `.@"for"` (with
 /// bit-packed `Ast.Node.For` and pre-reserved contiguous `extra_data` slots
 /// `[inputs..., body, (else_body)]`) for multiple inputs or an `else` branch.
 pub const For = struct {
+    /// Optional loop label (`label: [inline] for ...`) without trailing `:`.
+    label: ?[]const u8 = null,
     /// When `true`, emit `inline` immediately before `for`.
     is_inline: bool = false,
     /// Non-empty borrowed slice of loop inputs (`inputs.len >= 1`).
@@ -366,6 +375,7 @@ pub const For = struct {
             if (uses_full) 0 else 2,
         );
 
+        _ = try emitOptionalLabel(allocator, context, self.label);
         if (self.is_inline) _ = try context.token(allocator, .keyword_inline, null);
         const for_token = try context.token(allocator, .keyword_for, null);
         _ = try context.token(allocator, .l_paren, null);
@@ -376,7 +386,7 @@ pub const For = struct {
         _ = try context.token(allocator, .r_paren, null);
         try emitCaptures(allocator, context, self.captures);
 
-        const body_result = try self.body.emitBranch(allocator, context, !has_else);
+        const body_result = try self.body.emitBranch(allocator, context, branchMode(has_else));
         children.appendAssumeCapacity(context, body_result.node);
         var ends_with_semicolon = body_result.ends_with_semicolon;
         if (self.else_body) |else_body| {
@@ -403,12 +413,14 @@ pub const For = struct {
     }
 };
 
-/// Statement-position `[inline] while (cond) [|val|] [: (cont)] body [else [|err|] else_body]`.
+/// Statement `[label:] [inline] while (cond) [|val|] [: (cont)] body [else [|err|] else_body]`.
 ///
 /// Emits `.while_simple` (no continue clause or `else`), `.while_cont` (with
 /// `Ast.Node.WhileCont` when only `continue_expression` is set), or `.@"while"`
 /// (with `Ast.Node.While` whenever `else_body` is present).
 pub const While = struct {
+    /// Optional loop label (`label: [inline] while ...`) without trailing `:`.
+    label: ?[]const u8 = null,
     /// When `true`, emit `inline` immediately before `while`.
     is_inline: bool = false,
     /// Boolean, optional, or error-union loop condition expression inside `(...)`.
@@ -439,6 +451,7 @@ pub const While = struct {
         context: *AstContext,
     ) anyerror!Block.StatementEmitResult {
         try validateBranches(self.body, self.else_body, self.else_capture);
+        _ = try emitOptionalLabel(allocator, context, self.label);
         if (self.is_inline) _ = try context.token(allocator, .keyword_inline, null);
         const header = try emitConditionHeader(
             allocator,
@@ -456,7 +469,11 @@ pub const While = struct {
             continue_node = clause_node.toOptional();
         }
 
-        const body_res = try self.body.emitBranch(allocator, context, self.else_body == null);
+        const body_res = try self.body.emitBranch(
+            allocator,
+            context,
+            branchMode(self.else_body != null),
+        );
         if (self.else_body) |else_body| {
             const else_res = try else_body.emitElse(allocator, context, self.else_capture);
             const words = [_]u32{
@@ -479,6 +496,165 @@ pub const While = struct {
         return .{ .node = node, .ends_with_semicolon = body_res.ends_with_semicolon };
     }
 };
+
+/// One item in a `switch` prong header: a value expression or inclusive `start...end` range.
+pub const SwitchCaseItem = union(enum) {
+    /// A single match expression such as `0` or `.add`.
+    expression: Expression,
+    /// An inclusive range `start...end` (`.switch_range` with `.ellipsis3`).
+    range: struct {
+        /// Inclusive lower bound before `...`.
+        start: Expression,
+        /// Inclusive upper bound after `...`.
+        end: Expression,
+    },
+
+    fn emit(
+        item: SwitchCaseItem,
+        allocator: std.mem.Allocator,
+        context: *AstContext,
+    ) anyerror!Ast.Node.Index {
+        return switch (item) {
+            .expression => |expr| expr.emit(allocator, context),
+            .range => |range| {
+                const start_node = try range.start.emit(allocator, context);
+                const ellipsis_token = try context.token(allocator, .ellipsis3, null);
+                const end_node = try range.end.emit(allocator, context);
+                return context.addNode(allocator, .switch_range, ellipsis_token, .{
+                    .node_and_node = .{ start_node, end_node },
+                });
+            },
+        };
+    }
+};
+
+/// One prong inside a `switch` (`[inline] items... => [|[*]val|] body` or `[inline] else => ...`).
+///
+/// Either `is_else` is `true` with `items.len == 0`, or `is_else` is `false` with
+/// `items.len >= 1`; violating this returns `error.InvalidSwitchProng`.
+pub const SwitchProng = struct {
+    /// Emit `inline` before `else` or the case items.
+    is_inline: bool = false,
+    /// Ordered match expressions/ranges; must be empty iff `is_else == true`.
+    items: []const SwitchCaseItem = &.{},
+    /// Emit `else` instead of match items.
+    is_else: bool = false,
+    /// Optional payload capture `|name|` or `|*name|` after `=>`.
+    capture: ?Capture = null,
+    /// Prong target (`{ ... }` block or single statement emitted without `;`).
+    body: Body,
+
+    fn emit(
+        prong: SwitchProng,
+        allocator: std.mem.Allocator,
+        context: *AstContext,
+    ) anyerror!Ast.Node.Index {
+        var item_nodes = try ChildNodes.init(allocator, context, prong.items.len, 1);
+        if (prong.is_inline) _ = try context.token(allocator, .keyword_inline, null);
+        if (prong.is_else) {
+            _ = try context.token(allocator, .keyword_else, null);
+        } else {
+            for (prong.items, 0..) |item, index| {
+                if (index != 0) _ = try context.token(allocator, .comma, null);
+                item_nodes.appendAssumeCapacity(context, try item.emit(allocator, context));
+            }
+        }
+        const arrow_token = try context.token(allocator, .equal_angle_bracket_right, null);
+        if (prong.capture) |capture| try emitCaptures(allocator, context, &.{capture});
+        const target = try prong.body.emitBranch(allocator, context, .unterminated);
+        if (!item_nodes.uses_extra) {
+            const tag: Ast.Node.Tag = if (prong.is_inline)
+                .switch_case_inline_one
+            else
+                .switch_case_one;
+            return context.addNode(allocator, tag, arrow_token, .{
+                .opt_node_and_node = .{ item_nodes.inline_nodes[0], target.node },
+            });
+        }
+        const range_index = try item_nodes.appendRange(allocator, context);
+        const tag: Ast.Node.Tag = if (prong.is_inline) .switch_case_inline else .switch_case;
+        return context.addNode(allocator, tag, arrow_token, .{
+            .extra_and_node = .{ range_index, target.node },
+        });
+    }
+};
+
+/// Expression- or statement-position `[label:] switch (condition) { prongs... }`.
+///
+/// Emits `.switch_comma` when `trailing_comma` is `true` and `prongs.len != 0`,
+/// and `.@"switch"` otherwise. Following Zig `0.17.0`'s parser, `main_token` is
+/// the label identifier when labeled and `.keyword_switch` when unlabeled.
+pub const Switch = struct {
+    /// Optional switch label (`label: switch (cond) { ... }`) without trailing `:`.
+    label: ?[]const u8 = null,
+    /// Switched discriminant expression inside `(...)`.
+    condition: *const Expression,
+    /// Ordered switch prongs (empty emits `switch (cond) {}`).
+    prongs: []const SwitchProng,
+    /// Emit a comma after the final prong when `prongs.len != 0`.
+    trailing_comma: bool = true,
+
+    /// Validate every prong, emit the `switch`, and return its node without `;`.
+    ///
+    /// ### Errors
+    ///
+    /// Returns `error.InvalidSwitchProng` or `error.InvalidBranchStatement` before
+    /// writing tokens for this `switch`. Allocation, context, and child validation
+    /// errors propagate and may leave partial output.
+    pub fn emit(
+        self: Switch,
+        allocator: std.mem.Allocator,
+        context: *AstContext,
+    ) anyerror!Ast.Node.Index {
+        for (self.prongs) |prong| try descriptor_check.switchProng(prong);
+        var prong_nodes = try ChildNodes.init(allocator, context, self.prongs.len, 0);
+        const label_token = try emitOptionalLabel(allocator, context, self.label);
+        const header = try emitConditionHeader(
+            allocator,
+            context,
+            .keyword_switch,
+            self.condition.*,
+            null,
+        );
+        _ = try context.token(allocator, .l_brace, null);
+        for (self.prongs, 0..) |prong, index| {
+            if (index != 0) _ = try context.token(allocator, .comma, null);
+            prong_nodes.appendAssumeCapacity(context, try prong.emit(allocator, context));
+        }
+        const trailing = self.trailing_comma and self.prongs.len != 0;
+        if (trailing) _ = try context.token(allocator, .comma, null);
+        _ = try context.token(allocator, .r_brace, null);
+        const range_index = try prong_nodes.appendRange(allocator, context);
+        const tag: Ast.Node.Tag = if (trailing) .switch_comma else .@"switch";
+        return context.addNode(allocator, tag, label_token orelse header.keyword_token, .{
+            .node_and_extra = .{ header.condition_node, range_index },
+        });
+    }
+
+    /// Emit this `switch` as a statement (`ends_with_semicolon = false`).
+    pub fn emitStatement(
+        self: Switch,
+        allocator: std.mem.Allocator,
+        context: *AstContext,
+    ) anyerror!Block.StatementEmitResult {
+        return .{ .node = try self.emit(allocator, context), .ends_with_semicolon = false };
+    }
+};
+
+fn branchMode(has_else: bool) Block.StatementMode {
+    return if (has_else) .unterminated else .single_branch;
+}
+
+fn emitOptionalLabel(
+    allocator: std.mem.Allocator,
+    context: *AstContext,
+    label: ?[]const u8,
+) anyerror!?Ast.TokenIndex {
+    const name = label orelse return null;
+    const label_token = try context.token(allocator, .identifier, name);
+    _ = try context.token(allocator, .colon, null);
+    return label_token;
+}
 
 const ConditionHeader = struct {
     keyword_token: Ast.TokenIndex,

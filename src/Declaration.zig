@@ -55,12 +55,17 @@
 //! ```
 
 const std = @import("std");
+const descriptor_check = @import("descriptor_check.zig");
+const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
 const Expression = @import("Expression.zig").Expression;
 /// Standard AST node and token definitions used by this emitter.
 const Ast = std.zig.Ast;
 /// This file is the component struct; descriptions own no allocations.
 const Self = @This();
+
+/// Declaration descriptor validation error set (`errors.DeclarationError`).
+pub const Error = errors.DeclarationError;
 
 /// Visibility of a named declaration. This controls its optional `pub` token.
 pub const Visibility = enum {
@@ -77,6 +82,10 @@ kind: enum {
     /// A reassignable `var` binding.
     variable,
 } = .constant,
+/// When `true`, emit `comptime var` (only valid on private local `.variable`
+/// bindings inside a `Block`; rejected on `.constant`, `.public`, or root/container
+/// declarations with `error.InvalidComptimeDeclaration`).
+is_comptime: bool = false,
 /// Optional `: T` annotation. Null lets Zig infer the type from `value`.
 type_expression: ?Expression = null,
 /// Required initializer after `=`; may represent either a value or a type.
@@ -90,7 +99,9 @@ value: Expression,
 ///
 /// ### Errors
 ///
-/// Allocation and child type errors propagate; partial output is retained.
+/// Returns `error.InvalidComptimeDeclaration` when `is_comptime` is `true`
+/// (Zig forbids `comptime var` at file scope) before writing tokens. Allocation
+/// and child type errors propagate; partial output is retained.
 pub fn emit(
     declaration: Self,
     allocator: std.mem.Allocator,
@@ -98,6 +109,7 @@ pub fn emit(
     name: []const u8,
     visibility: Visibility,
 ) !void {
+    try descriptor_check.comptimeDeclaration(declaration, false, visibility);
     const declaration_node = try declaration.emitNode(allocator, context, name, visibility);
     try context.addDeclaration(allocator, declaration_node);
 }
@@ -130,7 +142,9 @@ pub fn emitNode(
     name: []const u8,
     visibility: Visibility,
 ) !Ast.Node.Index {
+    try descriptor_check.comptimeDeclaration(declaration, true, visibility);
     if (visibility == .public) _ = try context.token(allocator, .keyword_pub, null);
+    if (declaration.is_comptime) _ = try context.token(allocator, .keyword_comptime, null);
     const keyword: std.zig.Token.Tag = if (declaration.kind == .constant) .keyword_const else .keyword_var;
     const declaration_token = try context.token(allocator, keyword, null);
     _ = try context.token(allocator, .identifier, name);

@@ -6,10 +6,28 @@
 
 const std = @import("std");
 const AstContext = @import("AstContext.zig");
+const Block = @import("Block.zig");
 const ChildNodes = @import("ChildNodes.zig");
 const ControlFlow = @import("ControlFlow.zig");
 const Ast = std.zig.Ast;
 const Token = std.zig.Token;
+
+/// Emit an expression, wrapping it in parentheses when `needs_parens` is `true`.
+/// Package-internal helper shared with `Block` and `ControlFlow`.
+pub fn emitGroupedIf(
+    expression: Expression,
+    allocator: std.mem.Allocator,
+    context: *AstContext,
+    needs_parens: bool,
+) anyerror!Ast.Node.Index {
+    return expression.emitWithGrouping(allocator, context, needs_parens);
+}
+
+/// Return the Zig token tag for a binary operator.
+/// Package-internal helper shared with `Block.CompoundAssignOperator`.
+pub fn binaryTokenTag(operator: Expression.BinaryOperator) Token.Tag {
+    return operator.tokenTag();
+}
 
 /// Emit an expression at `minimum_precedence`, inserting parentheses below that tier.
 /// Package-internal helper shared with `ControlFlow`.
@@ -19,7 +37,8 @@ pub fn emitAtPrecedence(
     context: *AstContext,
     minimum_precedence: Expression.Precedence,
 ) anyerror!Ast.Node.Index {
-    return expression.emitWithGrouping(
+    return emitGroupedIf(
+        expression,
         allocator,
         context,
         @backingInt(expression.precedence()) < @backingInt(minimum_precedence),
@@ -34,7 +53,125 @@ pub fn emitRangeBound(
     allocator: std.mem.Allocator,
     context: *AstContext,
 ) anyerror!Ast.Node.Index {
-    return expression.emitWithGrouping(allocator, context, expression.startsWithPeriod());
+    return emitGroupedIf(expression, allocator, context, startsWithPeriod(expression));
+}
+
+/// Walk the unparenthesized leftmost operand chain to its leading leaf,
+/// returning `null` when `.grouped` or parent precedence already emits `(`.
+fn leftmost(expression: Expression) ?Expression {
+    var current = expression;
+    while (true) switch (current) {
+        .grouped => return null,
+        inline .struct_init, .array_init => |init_expr| {
+            const type_expr = init_expr.type_expression orelse return current;
+            if (@backingInt(type_expr.precedence()) <
+                @backingInt(Expression.Precedence.type_prefix))
+            {
+                return null;
+            }
+            current = type_expr.*;
+        },
+        inline .binary, .shift_left, .@"orelse", .@"catch" => |operands| {
+            if (current.binaryLeftNeedsParens(operands.left.*)) return null;
+            current = operands.left.*;
+        },
+        inline .error_union_type,
+        .field_access,
+        .array_access,
+        .slice,
+        .deref,
+        .unwrap_optional,
+        .call,
+        => |payload, kind| {
+            const child: Expression = switch (kind) {
+                .error_union_type => payload.error_set.*,
+                .field_access, .array_access, .slice => payload.base.*,
+                .deref, .unwrap_optional => payload.*,
+                .call => payload.callee.*,
+                else => comptime unreachable,
+            };
+            if (@backingInt(child.precedence()) < @backingInt(Expression.Precedence.suffix)) {
+                return null;
+            }
+            current = child;
+        },
+        else => return current,
+    };
+}
+
+/// Report whether emitting `expression` starts with a `.` token that Zig's
+/// slice renderer could merge with a preceding `..` into `...`.
+fn startsWithPeriod(expression: Expression) bool {
+    const leaf = leftmost(expression) orelse return false;
+    return leaf == .enum_literal or leaf == .struct_init or leaf == .array_init;
+}
+
+fn startsWithBlock(expression: Expression) bool {
+    return if (leftmost(expression)) |leaf| leaf == .block else false;
+}
+
+/// Report whether `expression`'s leading token is a `{`, `label: {`, `switch`,
+/// or `label: switch` that statement parsers would split from following syntax.
+/// Package-internal helper shared with `Block`.
+pub fn startsWithBlockOrSwitch(expression: Expression) bool {
+    const leaf = leftmost(expression) orelse return false;
+    return leaf == .block or leaf == .@"switch";
+}
+
+/// Report whether emitting `expression` bare in statement position requires
+/// grouping so Zig does not split a leading block or `switch` from trailing
+/// operators, suffixes, or clauses. Package-internal helper shared with `Block`.
+pub fn needsStatementGrouping(expression: Expression) bool {
+    return switch (expression) {
+        .block, .@"switch" => false,
+        .@"comptime" => |inner| inner.* != .block and startsWithBlock(inner.*),
+        .@"if" => |cond| (cond.then_expression.* != .block and
+            startsWithBlock(cond.then_expression.*)) or
+            needsStatementGrouping(cond.else_expression.*),
+        else => startsWithBlockOrSwitch(expression),
+    };
+}
+
+/// Report whether emitting `expression` terminates with a block or `switch`
+/// brace that must not be followed by `;` at block statement level.
+/// Package-internal helper shared with `Block`.
+pub fn endsWithBlock(expression: Expression) bool {
+    return switch (expression) {
+        .block, .@"switch" => true,
+        .@"if" => |cond| endsWithBlock(cond.else_expression.*),
+        .@"comptime" => |inner| inner.* == .block,
+        else => false,
+    };
+}
+
+/// Jump construct selector shared by `Block.Statement` and `Expression` emission.
+/// Package-internal helper shared with `Block`.
+pub const JumpKind = enum { @"return", @"break", @"continue" };
+
+/// Emit `return [val]`, `break [:label] [val]`, or `continue [:label] [val]` without `;`.
+/// Package-internal helper shared with `Block`.
+pub fn emitJump(
+    allocator: std.mem.Allocator,
+    context: *AstContext,
+    comptime kind: JumpKind,
+    label: ?[]const u8,
+    value: ?Expression,
+) anyerror!Ast.Node.Index {
+    const keyword = @field(Token.Tag, "keyword_" ++ @tagName(kind));
+    const tag = @field(Ast.Node.Tag, @tagName(kind));
+    const keyword_token = try context.token(allocator, keyword, null);
+    var label_token: Ast.OptionalTokenIndex = .none;
+    if (kind != .@"return") {
+        if (label) |name| {
+            _ = try context.token(allocator, .colon, null);
+            label_token = .fromToken(try context.token(allocator, .identifier, name));
+        }
+    }
+    const value_node = try Expression.emitOptional(value, allocator, context, &.{}, &.{});
+    return context.addNode(allocator, tag, keyword_token, if (kind == .@"return")
+        .{ .opt_node = value_node }
+    else
+        .{ .opt_token_and_opt_node = .{ label_token, value_node } });
 }
 
 /// A borrowed, acyclic description of a Zig value expression or type expression.
@@ -577,6 +714,41 @@ pub const Expression = union(enum) {
     /// operators, suffix chains, assignment targets, and type slots while keeping
     /// top-level bindings, assignment values, and `else if` chains flat.
     @"if": *const ControlFlow.IfExpression,
+    /// Optional fallback `left orelse right` at `.bitwise` precedence (`40`).
+    ///
+    /// Groups mixed `.bitwise` operands on the left and lower/equal-precedence
+    /// non-control-flow operands on the right; greedy control-flow RHS operands
+    /// (`return`, `break`, `continue`, `if`, `comptime`) emit ungrouped unless the
+    /// enclosing `orelse` sits on the left of another operator.
+    @"orelse": struct {
+        /// Optional-typed expression before `orelse`.
+        left: *const Expression,
+        /// Fallback expression (or `noreturn` jump) after `orelse`.
+        right: *const Expression,
+    },
+    /// Error-union fallback `left catch [|err|] right` at `.bitwise` precedence (`40`).
+    ///
+    /// Shares `orelse` grouping rules; set `capture` to emit `|name|` after `catch`.
+    @"catch": struct {
+        /// Error-union expression before `catch`.
+        left: *const Expression,
+        /// Optional error capture identifier without pipes; copied without escaping.
+        capture: ?[]const u8 = null,
+        /// Fallback expression (or `noreturn` jump) after `catch [|err|]`.
+        right: *const Expression,
+    },
+    /// Compile-time expression `comptime operand` at `Precedence.control_flow`.
+    @"comptime": *const Expression,
+    /// Block expression `[label:] { ... }` (`.primary` when labeled, `.initializer` otherwise).
+    block: *const Block,
+    /// Value-producing `[label:] switch (cond) { prongs... }` at `.primary` precedence.
+    @"switch": *const ControlFlow.Switch,
+    /// `return [expr]` as a `noreturn` expression (for example on the RHS of `orelse`/`catch`).
+    @"return": ?*const Expression,
+    /// `break [:label] [expr]` as a `noreturn` expression.
+    @"break": *const Block.Jump,
+    /// `continue [:label] [expr]` as a `noreturn` expression (including labeled `switch` continue).
+    @"continue": *const Block.Jump,
 
     /// Zig binary operator connecting two expressions in `Expression.binary`.
     ///
@@ -842,8 +1014,9 @@ pub const Expression = union(enum) {
     /// This is grouping metadata, not a check of the expression's Zig type or validity.
     pub fn precedence(expression: Expression) Precedence {
         return switch (expression) {
-            .@"if" => .control_flow,
+            .@"if", .@"comptime", .@"return", .@"break", .@"continue" => .control_flow,
             .binary => |operation| operation.operator.precedence(),
+            .@"orelse", .@"catch" => .bitwise,
             .shift_left => .shift,
             .unary, .negate, .address_of, .@"try" => .prefix,
             .optional_type,
@@ -854,6 +1027,7 @@ pub const Expression = union(enum) {
             .type_description,
             => .type_prefix,
             .field_access, .array_access, .slice, .deref, .unwrap_optional, .call => .suffix,
+            .block => |body| if (body.label != null) .primary else .initializer,
             inline .struct_init,
             .array_init,
             => |initializer| if (initializer.type_expression != null) .initializer else .primary,
@@ -865,6 +1039,7 @@ pub const Expression = union(enum) {
             .error_set_type,
             .builtin_call,
             .grouped,
+            .@"switch",
             => .primary,
         };
     }
@@ -955,18 +1130,18 @@ pub const Expression = union(enum) {
         return if (trailing) @field(std.zig.Ast.Node.Tag, tag_name ++ "_comma") else @field(std.zig.Ast.Node.Tag, tag_name);
     }
 
-    /// Report whether emitting `expression` starts with a `.` token that Zig's
-    /// slice renderer could merge with a preceding `..` into `...`.
-    fn startsWithPeriod(expression: Expression) bool {
+    /// Report whether `expression` ends in an unparenthesized greedy control-flow
+    /// form (`if`, `comptime`, `return`, `break`, `continue`) that would consume
+    /// a following binary operator if not grouped on the left.
+    fn endsWithControlFlow(expression: Expression) bool {
         return switch (expression) {
-            .enum_literal => true,
-            inline .struct_init, .array_init => |init_expr| init_expr.type_expression == null or
-                init_expr.type_expression.?.startsWithPeriod(),
-            inline .binary, .shift_left => |operands| operands.left.startsWithPeriod(),
-            .error_union_type => |error_union| error_union.error_set.startsWithPeriod(),
-            inline .field_access, .array_access, .slice => |access| access.base.startsWithPeriod(),
-            .deref, .unwrap_optional => |operand| operand.startsWithPeriod(),
-            .call => |invocation| invocation.callee.startsWithPeriod(),
+            .@"if", .@"comptime", .@"return", .@"break", .@"continue" => true,
+            inline .@"orelse", .@"catch" => |operands| operands.right.precedence() == .control_flow,
+            .binary => |operands| @backingInt(operands.operator.precedence()) <
+                @backingInt(Precedence.bitwise) and
+                @backingInt(operands.right.precedence()) >
+                    @backingInt(operands.operator.precedence()) and
+                operands.right.endsWithControlFlow(),
             else => false,
         };
     }
@@ -978,6 +1153,21 @@ pub const Expression = union(enum) {
             .shift_left => .shl,
             else => null,
         };
+    }
+
+    /// Report whether the left operand of a binary/unwrap operator needs grouping.
+    fn binaryLeftNeedsParens(parent: Expression, left: Expression) bool {
+        const parent_tier = parent.precedence();
+        const left_tier = left.precedence();
+        const same_bitwise_op = if (parent.binaryOperator()) |bin_op|
+            left.binaryOperator() == bin_op
+        else
+            @as(std.meta.Tag(Expression), left) == @as(std.meta.Tag(Expression), parent);
+        const group_same_left = parent_tier == .comparison or
+            (parent_tier == .bitwise and !same_bitwise_op);
+        return @backingInt(left_tier) < @backingInt(parent_tier) or
+            (left_tier == parent_tier and group_same_left) or
+            left.endsWithControlFlow();
     }
 
     /// Emit an expression, wrapping in parentheses when explicit or required by parent.
@@ -1011,7 +1201,13 @@ pub const Expression = union(enum) {
                 const main_token = try context.token(allocator, token_tag, spelling);
                 return context.addNode(allocator, node_tag, main_token, undefined);
             },
-            inline .unary, .negate, .address_of, .@"try", .optional_type => |payload, kind| {
+            inline .unary,
+            .negate,
+            .address_of,
+            .@"try",
+            .optional_type,
+            .@"comptime",
+            => |payload, kind| {
                 const token_tag: Token.Tag, const node_tag: Ast.Node.Tag = switch (kind) {
                     .unary => .{ payload.operator.tokenTag(), payload.operator.nodeTag() },
                     .negate => .{
@@ -1024,10 +1220,15 @@ pub const Expression = union(enum) {
                     },
                     .@"try" => .{ .keyword_try, .@"try" },
                     .optional_type => .{ .question_mark, .optional_type },
+                    .@"comptime" => .{ .keyword_comptime, .@"comptime" },
                     else => unreachable,
                 };
                 const operand = if (kind == .unary) payload.operand.* else payload.*;
-                const floor: Precedence = if (kind == .optional_type) .type_prefix else .prefix;
+                const floor: Precedence = switch (kind) {
+                    .optional_type => .type_prefix,
+                    .@"comptime" => Precedence.lowest,
+                    else => .prefix,
+                };
                 const operator_token = try context.token(allocator, token_tag, null);
                 const operand_node = try emitAtPrecedence(operand, allocator, context, floor);
                 return context.addNode(allocator, node_tag, operator_token, .{
@@ -1114,28 +1315,41 @@ pub const Expression = union(enum) {
                     .node_and_node = .{ error_set, payload },
                 });
             },
-            inline .binary, .shift_left => |operands, kind| {
-                const operator: BinaryOperator = if (kind == .binary) operands.operator else .shl;
-                const parent_tier = operator.precedence();
-                const left_tier = operands.left.precedence();
-                const group_same_left = parent_tier == .comparison or
-                    (parent_tier == .bitwise and operands.left.binaryOperator() != operator);
-                const left_needs_parens = @backingInt(left_tier) < @backingInt(parent_tier) or
-                    (left_tier == parent_tier and group_same_left);
+            inline .binary, .shift_left, .@"orelse", .@"catch" => |operands, kind| {
+                const is_unwrap = kind == .@"orelse" or kind == .@"catch";
+                const parent_tier = expression.precedence();
+                const token_tag: Token.Tag, const node_tag: Ast.Node.Tag = switch (kind) {
+                    .@"orelse" => .{ .keyword_orelse, .@"orelse" },
+                    .@"catch" => .{ .keyword_catch, .@"catch" },
+                    else => bin_blk: {
+                        const bin_op = expression.binaryOperator().?;
+                        break :bin_blk .{ bin_op.tokenTag(), bin_op.nodeTag() };
+                    },
+                };
                 const left_node = try emitWithGrouping(
                     operands.left.*,
                     allocator,
                     context,
-                    left_needs_parens,
+                    expression.binaryLeftNeedsParens(operands.left.*),
                 );
-                const operator_token = try context.token(allocator, operator.tokenTag(), null);
+                const operator_token = try context.token(allocator, token_tag, null);
+                if (kind == .@"catch") {
+                    if (operands.capture) |capture| {
+                        _ = try context.token(allocator, .pipe, null);
+                        _ = try context.token(allocator, .identifier, capture);
+                        _ = try context.token(allocator, .pipe, null);
+                    }
+                }
+                const right_tier = operands.right.precedence();
+                const right_needs_parens = !(is_unwrap and right_tier == .control_flow) and
+                    @backingInt(right_tier) <= @backingInt(parent_tier);
                 const right_node = try emitWithGrouping(
                     operands.right.*,
                     allocator,
                     context,
-                    @backingInt(operands.right.precedence()) <= @backingInt(parent_tier),
+                    right_needs_parens,
                 );
-                return context.addNode(allocator, operator.nodeTag(), operator_token, .{
+                return context.addNode(allocator, node_tag, operator_token, .{
                     .node_and_node = .{ left_node, right_node },
                 });
             },
@@ -1288,7 +1502,23 @@ pub const Expression = union(enum) {
                     .node_and_extra = .{ callee_node.?, range_index },
                 });
             },
-            .@"if" => |conditional| return conditional.emit(allocator, context),
+            inline .@"if", .@"switch", .block => |node_ptr| {
+                return node_ptr.emit(allocator, context);
+            },
+            .@"return" => |opt_val| return emitJump(
+                allocator,
+                context,
+                .@"return",
+                null,
+                if (opt_val) |val| val.* else null,
+            ),
+            inline .@"break", .@"continue" => |jmp, kind| return emitJump(
+                allocator,
+                context,
+                if (kind == .@"break") .@"break" else .@"continue",
+                jmp.label,
+                jmp.value,
+            ),
             .grouped => unreachable, // Handled before the switch.
         }
     }

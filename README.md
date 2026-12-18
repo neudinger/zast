@@ -309,6 +309,16 @@ preflight limits (`max_depth = 512`, `max_emitted_nodes = 1_000_000`,
 integer-only `.integer_literal`, `[*c]allowzero` rejection) can be tuned via
 `Validation.Options` or bypassed with raw `emit`.
 
+## 23. Extended control flow and statements
+
+[Copyable guide](docs/examples.md#23-extended-control-flow-and-statements) ·
+[Runnable example](examples/extended_control_flow.zig) · [Related tests](tests/test_extended_control_flow.zig)
+
+Combine compound assignments (`+=`, `+%=`, `|=`, etc.), `comptime` blocks and
+local `comptime var`, labeled blocks and loops with break values, `switch`
+expressions and statements (ranges, `inline`, captures, labels), `orelse`,
+`catch |err|`, `defer`, and `errdefer` in one checked `Builder` pipeline.
+
 ## Complete runner
 
 [Runnable example](examples/declarations.zig) · [AST lifecycle tests](tests/test_ast_context.zig)
@@ -356,6 +366,7 @@ Run these commands from this directory:
 | `zig build run-generics` | [Generic `comptime` and `anytype` function signatures](examples/generics.zig) | [Generic functions](tests/test_generic_function.zig) |
 | `zig build run-builder` | [Arena-backed `Builder`, safe identifiers, wide literals, and `NameScope`](examples/builder.zig) | [Builder and identifiers](tests/test_builder.zig) |
 | `zig build run-validation` | [Preflight DAG validation, structured diagnostics, and untouched-context recovery](examples/validation.zig) | [Validation and diagnostics](tests/test_validation.zig) |
+| `zig build run-extended-control-flow` | [Compound assignments, `comptime`, labels, `switch`, `orelse`/`catch`, and `defer`/`errdefer`](examples/extended_control_flow.zig) | [Extended control flow](tests/test_extended_control_flow.zig) |
 | `zig build run-json-schema` | [Original JSON playground](examples/json_schema/main.zig) | [Schema enums](tests/test_enum_declaration.zig) |
 | `zig build run-flatbuf-json` | [Small FlatBuffers schema JSON example](examples/flatbuf_json/README.md) | [JSON example](tests/test_flatbuf_json.zig) |
 | `zig build run-computational-evaluator` | [Generic computational evaluator](examples/computational_evaluator.zig) | [Generated evaluator](tests/test_generated_evaluator.zig) (`zig build test-generated`) |

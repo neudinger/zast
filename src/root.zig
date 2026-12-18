@@ -40,8 +40,8 @@
 //! | `UnionDeclaration` | A tagged or untagged union |
 //! | `StructDeclaration` | A struct with fields, methods, and declarations |
 //! | `FunctionDeclaration` | A function or function type |
-//! | `Block` | Statements in a function body or nested scope |
-//! | `ControlFlow` | `if`, `for`, `inline for`, `while`, `inline while`, and value `if` |
+//! | `Block` | Statement blocks, compound assign, `comptime`, `defer`/`errdefer`, labels |
+//! | `ControlFlow` | `if`, value `if`, `for`, `inline for`, `while`, `switch`, and labels |
 //! | `Container` | A type's member body and AST layout after its header |
 //! | `Identifier` | Safe identifier escaping, validation, and deterministic `NameScope` |
 //! | `Literal` | Wide/signed integer, bigint, string, char, and primitive literal helpers |
@@ -69,25 +69,26 @@
 //! | `AstContext` (lifecycle) | `MissingRootNode`, `InvalidRootNode`, `InvalidLifecycle` |
 //! | `AstContext` (storage) | `IndexOverflow`, `MissingTokenSpelling`, `InvalidAstInvariant` |
 //! | `Validation` | Cycles, depth/node budgets, spellings, pointer/enum rules, opaque policy |
+//! | `Declaration` | `InvalidComptimeDeclaration` for invalid `comptime var`/`const` |
 //! | `EnumDeclaration` | `MissingBackingType` for explicit values or a catch-all without a backing type |
 //! | `UnionDeclaration` | `MissingFieldType` for an untagged union field without a payload type |
-//! | `StructDeclaration` | `MissingFieldType`, `NonContiguousFields`, and method pre-write checks |
+//! | `StructDeclaration` | Field types/contiguity, `comptime` decls, and method checks |
 //! | `FunctionDeclaration` | `MissingParameterType`, `ConflictingParameterType` (+ names on defs) |
-//! | `ControlFlow` | `for` input/capture counts, stray `else_capture`, and invalid branches |
+//! | `ControlFlow` | `for` counts, stray `else_capture`, invalid branches, and `switch` prongs |
 //!
 //! Constructors allocate without validating. All public non-allocation error sets
 //! live in `errors.zig` and are re-exported here (`IndexError`, `ContextError`,
-//! `EnumError`, `UnionError`, `FunctionError`, `StructError`, `ControlFlowError`,
-//! `IdentifierError`, `LiteralError`, `ValidationError`, `DescriptorError`, and
-//! `Error`). Raw `emit` methods recheck current borrowed inputs without walking
-//! the full child graph first, so allocation, child validation, and mid-emission
-//! `ParameterCountMismatch` errors can leave partial output.
-//! `AstContext.emitChecked` and `emitCheckedWithOptions` run preflight
+//! `DeclarationError`, `EnumError`, `UnionError`, `FunctionError`, `StructError`,
+//! `ControlFlowError`, `IdentifierError`, `LiteralError`, `ValidationError`,
+//! `DescriptorError`, and `Error`). Raw `emit` methods recheck current borrowed
+//! inputs without walking the full child graph first, so allocation, child
+//! validation, and mid-emission `ParameterCountMismatch` errors can leave partial
+//! output. `AstContext.emitChecked` and `emitCheckedWithOptions` run preflight
 //! `Validation.validateDeclaration` before mutating the context (leaving `state`
 //! and buffers untouched on preflight failure) and poison `state` to `.failed`
 //! on mid-emission failure. `finishOwned` and `finish` run zero-allocation
-//! `Validation.validateAstInvariants` before transferring buffers. `Declaration`,
-//! `Field`, and `Container` supply syntax without additional emitter checks.
+//! `Validation.validateAstInvariants` before transferring buffers. `Field` and
+//! `Container` supply syntax without additional emitter checks.
 //!
 //! Input formats such as JSON belong to the calling application. These
 //! components accept Zig descriptions independently of how they were obtained.
@@ -109,9 +110,13 @@ pub const UnaryOperator = Expression.UnaryOperator;
 pub const Field = @import("Field.zig");
 /// Named const/var bindings, visibility, and shared type declaration emission.
 pub const Declaration = @import("Declaration.zig");
-/// Statement lists for function bodies and nested scopes; exposes `Block.Statement`.
+/// Statement lists for function bodies and nested scopes; exposes `Block.Statement`
+/// and `Block.CompoundAssignOperator`.
 pub const Block = @import("Block.zig");
-/// Control-flow descriptors for `if`, `for`, `while`, and value-producing `if` expressions.
+/// Zig compound assignment operators (`Block.CompoundAssignOperator`), matching
+/// `std.zig.Ast.Node.Tag.assign_<name>` one-to-one.
+pub const CompoundAssignOperator = Block.CompoundAssignOperator;
+/// Control-flow descriptors for `if`, `for`, `while`, `switch`, and value expressions.
 pub const ControlFlow = @import("ControlFlow.zig");
 /// Shared member emission and container node layouts, separate from statement blocks.
 pub const Container = @import("Container.zig");
@@ -142,6 +147,8 @@ pub const IndexError = errors.IndexError;
 /// (`IndexOverflow`, `MissingRootNode`, `InvalidRootNode`, `InvalidLifecycle`,
 /// `MissingTokenSpelling`, `InvalidAstInvariant`).
 pub const ContextError = errors.ContextError;
+/// Declaration descriptor validation error set (`InvalidComptimeDeclaration`).
+pub const DeclarationError = errors.DeclarationError;
 /// Enum descriptor validation error set (`MissingBackingType`).
 pub const EnumError = errors.EnumError;
 /// Union descriptor validation error set (`MissingFieldType`).
@@ -149,12 +156,12 @@ pub const UnionError = errors.UnionError;
 /// Function descriptor validation and emission error set (`MissingParameterName`,
 /// `MissingParameterType`, `ConflictingParameterType`, `ParameterCountMismatch`).
 pub const FunctionError = errors.FunctionError;
-/// Struct descriptor validation and emission error set (`MissingFieldType`,
-/// `NonContiguousFields`, `MissingParameterName`, `MissingParameterType`,
-/// `ConflictingParameterType`, `ParameterCountMismatch`).
+/// Struct descriptor validation and emission error set (`InvalidComptimeDeclaration`,
+/// `MissingFieldType`, `NonContiguousFields`, `MissingParameterName`,
+/// `MissingParameterType`, `ConflictingParameterType`, `ParameterCountMismatch`).
 pub const StructError = errors.StructError;
 /// Control-flow descriptor validation error set (`EmptyForInputs`, `CaptureCountMismatch`,
-/// `UnexpectedElseCapture`, `InvalidBranchStatement`).
+/// `UnexpectedElseCapture`, `InvalidBranchStatement`, `InvalidSwitchProng`).
 pub const ControlFlowError = errors.ControlFlowError;
 /// Identifier escaping, validation, and scope error set (`EmptyIdentifier`, `InvalidIdentifier`).
 pub const IdentifierError = errors.IdentifierError;
@@ -164,11 +171,11 @@ pub const LiteralError = errors.LiteralError;
 /// `DepthLimitExceeded`, `NodeBudgetExceeded`, `OpaqueDescriptorUnchecked`,
 /// `UnsupportedPointerQualifier`, `UnexpectedEnumFieldType`).
 pub const ValidationError = errors.ValidationError;
-/// Combined descriptor validation and emission error set (`MissingBackingType`,
-/// `MissingFieldType`, `NonContiguousFields`, `MissingParameterName`,
-/// `MissingParameterType`, `ConflictingParameterType`, `ParameterCountMismatch`,
-/// `EmptyForInputs`, `CaptureCountMismatch`, `UnexpectedElseCapture`,
-/// `InvalidBranchStatement`).
+/// Combined descriptor validation and emission error set (`InvalidComptimeDeclaration`,
+/// `MissingBackingType`, `MissingFieldType`, `NonContiguousFields`,
+/// `MissingParameterName`, `MissingParameterType`, `ConflictingParameterType`,
+/// `ParameterCountMismatch`, `EmptyForInputs`, `CaptureCountMismatch`,
+/// `UnexpectedElseCapture`, `InvalidBranchStatement`, `InvalidSwitchProng`).
 pub const DescriptorError = errors.DescriptorError;
 /// Combined non-allocation error set (`ContextError || DescriptorError ||
 /// IdentifierError || LiteralError || ValidationError`).

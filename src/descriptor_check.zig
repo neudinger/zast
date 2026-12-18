@@ -8,10 +8,24 @@
 const std = @import("std");
 const errors = @import("errors.zig");
 const ControlFlow = @import("ControlFlow.zig");
+const Declaration = @import("Declaration.zig");
 const Field = @import("Field.zig");
 const FunctionDeclaration = @import("FunctionDeclaration.zig");
 const StructDeclaration = @import("StructDeclaration.zig");
 const UnionDeclaration = @import("UnionDeclaration.zig");
+
+/// Validate `Declaration.is_comptime`: only private local `.variable` bindings
+/// may emit `comptime var` in Zig.
+pub fn comptimeDeclaration(
+    declaration: Declaration,
+    allow_local_comptime: bool,
+    visibility: Declaration.Visibility,
+) errors.DeclarationError!void {
+    if (!declaration.is_comptime) return;
+    if (!allow_local_comptime or declaration.kind != .variable or visibility != .private) {
+        return error.InvalidComptimeDeclaration;
+    }
+}
 
 /// Failing location for inferred-enum backing-type validation.
 pub const EnumBackingIssue = union(enum) {
@@ -23,6 +37,7 @@ pub const EnumBackingIssue = union(enum) {
 pub const StructMemberIssue = union(enum) {
     missing_field_type: usize,
     non_contiguous_field: usize,
+    comptime_declaration: usize,
     function_parameter: struct {
         member_index: usize,
         parameter_index: usize,
@@ -69,6 +84,13 @@ pub fn structMembers(members: []const StructDeclaration.Member) ?StructMemberIss
         },
         else => {
             if (fields_seen) fields_ended = true;
+            if (member == .declaration) {
+                comptimeDeclaration(
+                    member.declaration.declaration,
+                    false,
+                    member.declaration.visibility,
+                ) catch return .{ .comptime_declaration = index };
+            }
             if (member == .function) {
                 for (member.function.declaration.parameters, 0..) |param, param_index| {
                     parameter(param, true) catch |err| return .{ .function_parameter = .{
@@ -102,12 +124,18 @@ pub fn branchStatement(
 ) errors.ControlFlowError!void {
     if (body != .statement) return;
     switch (body.statement.*) {
-        .declaration => return error.InvalidBranchStatement,
-        .@"if", .@"for", .@"while" => if (!allow_control_flow) {
+        .declaration, .@"defer", .@"errdefer" => return error.InvalidBranchStatement,
+        .@"if", .@"for", .@"while", .@"switch", .@"comptime" => if (!allow_control_flow) {
             return error.InvalidBranchStatement;
         },
         else => {},
     }
+}
+
+/// Validate one `switch` prong's `is_else`/`items` consistency and target body.
+pub fn switchProng(prong: ControlFlow.SwitchProng) errors.ControlFlowError!void {
+    if (prong.is_else == (prong.items.len != 0)) return error.InvalidSwitchProng;
+    return branchStatement(prong.body, false);
 }
 
 /// Validate `for` loop input and capture slice lengths against AST bounds.

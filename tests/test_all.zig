@@ -21,6 +21,7 @@
 //! | `test_operator_expression.zig` | Binary/unary operators, precedence, and compiled smoke |
 //! | `test_access_expression.zig` | Indexing, slicing, dereference, unwrap, and lvalue smoke |
 //! | `test_control_flow.zig` | Block termination, `if`, `for`, `while`, `break`, `continue` |
+//! | `test_extended_control_flow.zig` | Compound assign, `comptime`, labels, `switch`, `defer` |
 //! | `test_type_composition.zig` | Nested and borrowed type descriptions |
 //! | `test_function_declaration.zig` | Parameters, bodies, methods, and error propagation |
 //! | `test_generic_function.zig` | Generic `anytype` parameters, AST layouts, validation, smoke |
@@ -55,6 +56,7 @@ test {
     _ = @import("test_operator_expression.zig");
     _ = @import("test_access_expression.zig");
     _ = @import("test_control_flow.zig");
+    _ = @import("test_extended_control_flow.zig");
     _ = @import("test_type_composition.zig");
     _ = @import("test_function_declaration.zig");
     _ = @import("test_generic_function.zig");

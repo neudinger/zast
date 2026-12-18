@@ -166,16 +166,20 @@ pub const IfOptions = struct {
     else_body: ?ControlFlow.Body = null,
 };
 
-/// Optional inline flag and fallback branch for `stmtFor`.
+/// Optional label, inline flag, and fallback branch for `stmtFor`.
 pub const ForOptions = struct {
+    /// Optional loop label (`label: for ...`), escaped via `Identifier.escape`.
+    label: ?[]const u8 = null,
     /// Emit `inline for` when `true`.
     is_inline: bool = false,
     /// Optional `else` branch; deeply copied into the builder arena when present.
     else_body: ?ControlFlow.Body = null,
 };
 
-/// Optional modifiers, captures, continue clause, and fallback branch for `stmtWhile`.
+/// Optional label, modifiers, captures, continue clause, and fallback branch for `stmtWhile`.
 pub const WhileOptions = struct {
+    /// Optional loop label (`label: while ...`), escaped via `Identifier.escape`.
+    label: ?[]const u8 = null,
     /// Emit `inline while` when `true`.
     is_inline: bool = false,
     /// Optional payload capture `|name|` or `|*name|`; its name is escaped via `escapeCapture`.
@@ -186,6 +190,22 @@ pub const WhileOptions = struct {
     else_capture: ?[]const u8 = null,
     /// Optional `else` branch; deeply copied into the builder arena when present.
     else_body: ?ControlFlow.Body = null,
+};
+
+/// Optional label and trailing-comma setting for `switchExpr` and `stmtSwitch`.
+pub const SwitchOptions = struct {
+    /// Optional switch label (`label: switch ...`), escaped via `Identifier.escape`.
+    label: ?[]const u8 = null,
+    /// Emit a trailing comma after the final prong when `prongs.len != 0`.
+    trailing_comma: bool = true,
+};
+
+/// Optional `inline` flag and payload capture for `switchProng` and `switchElse`.
+pub const SwitchProngOptions = struct {
+    /// Emit `inline` before the prong items or `else`.
+    is_inline: bool = false,
+    /// Optional payload capture `|name|` or `|*name|` after `=>`; escaped via `escapeCapture`.
+    capture: ?ControlFlow.Capture = null,
 };
 
 /// Optional modifiers for `param`.
@@ -591,10 +611,178 @@ pub fn ifExpr(
         .condition = condition,
         .payload_capture = try self.escapeOptCapture(options.payload_capture),
         .then_expression = then_expression,
-        .else_capture = try self.escapeOptElseCapture(options.else_capture),
+        .else_capture = try self.escapeOptName(options.else_capture, true),
         .else_expression = else_expression,
     }));
     return self.box(Expression{ .@"if" = node });
+}
+
+/// Allocate `left orelse right`, deep-copying operands into the arena.
+pub fn orelseExpr(
+    self: *Self,
+    left: *const Expression,
+    right: *const Expression,
+) BuildError!*const Expression {
+    return self.box(try self.importOwned(Expression{ .@"orelse" = .{
+        .left = left,
+        .right = right,
+    } }));
+}
+
+/// Allocate `left catch [|capture|] right`, escaping `raw_capture` when non-null.
+pub fn catchExpr(
+    self: *Self,
+    left: *const Expression,
+    raw_capture: ?[]const u8,
+    right: *const Expression,
+) BuildError!*const Expression {
+    if (raw_capture) |name| try validateRawName(name);
+    try self.validateSingle(.{ left, right });
+    return self.box(try self.cloneSingle(Expression{ .@"catch" = .{
+        .left = left,
+        .capture = try self.escapeOptName(raw_capture, true),
+        .right = right,
+    } }));
+}
+
+/// Allocate `comptime operand`, deep-copying `operand` into the arena.
+pub fn comptimeExpr(self: *Self, operand: *const Expression) BuildError!*const Expression {
+    return self.box(Expression{ .@"comptime" = try self.importOwned(operand) });
+}
+
+/// Allocate a block expression `[label:] { ... }` from `body`, deep-copying into the arena.
+pub fn blockExpr(self: *Self, body: *const Block) BuildError!*const Expression {
+    return self.box(Expression{ .block = try self.importOwned(body) });
+}
+
+/// Allocate `return [value]` as a `noreturn` expression, deep-copying `value` into the arena.
+pub fn returnExpr(self: *Self, value: ?*const Expression) BuildError!*const Expression {
+    return self.box(Expression{ .@"return" = try self.importOwned(value) });
+}
+
+/// Allocate `break [:label] [value]` as a `noreturn` expression, escaping `raw_label`.
+pub fn breakExpr(
+    self: *Self,
+    raw_label: ?[]const u8,
+    value: ?*const Expression,
+) BuildError!*const Expression {
+    return self.jumpExpr(.@"break", raw_label, value);
+}
+
+/// Allocate `continue [:label] [value]` as a `noreturn` expression, escaping `raw_label`.
+pub fn continueExpr(
+    self: *Self,
+    raw_label: ?[]const u8,
+    value: ?*const Expression,
+) BuildError!*const Expression {
+    return self.jumpExpr(.@"continue", raw_label, value);
+}
+
+fn jumpExpr(
+    self: *Self,
+    comptime tag: std.meta.Tag(Expression),
+    raw_label: ?[]const u8,
+    value: ?*const Expression,
+) BuildError!*const Expression {
+    if (raw_label) |name| try validateRawName(name);
+    const copied_val = try self.importOptExprValue(value);
+    const jmp = try self.box(Block.Jump{
+        .label = try self.escapeOptName(raw_label, false),
+        .value = copied_val,
+    });
+    return self.box(@unionInit(Expression, @tagName(tag), jmp));
+}
+
+/// Build a `ControlFlow.SwitchCaseItem.expression` item, deep-copying into the arena.
+pub fn switchItemExpr(
+    self: *Self,
+    expression: *const Expression,
+) BuildError!ControlFlow.SwitchCaseItem {
+    return .{ .expression = try self.importExprValue(expression) };
+}
+
+/// Build a `ControlFlow.SwitchCaseItem.range` (`start...end`), deep-copying bounds.
+pub fn switchItemRange(
+    self: *Self,
+    start: *const Expression,
+    end: *const Expression,
+) BuildError!ControlFlow.SwitchCaseItem {
+    const first, const second = try self.importExprPair(start, end);
+    return .{ .range = .{ .start = first, .end = second } };
+}
+
+/// Build a match `ControlFlow.SwitchProng`, deep-copying items/body and escaping capture.
+pub fn switchProng(
+    self: *Self,
+    items: []const ControlFlow.SwitchCaseItem,
+    body: ControlFlow.Body,
+    options: SwitchProngOptions,
+) BuildError!ControlFlow.SwitchProng {
+    return self.buildSwitchProng(false, items, body, options);
+}
+
+/// Build an `else` `ControlFlow.SwitchProng`, deep-copying `body` and escaping capture.
+pub fn switchElse(
+    self: *Self,
+    body: ControlFlow.Body,
+    options: SwitchProngOptions,
+) BuildError!ControlFlow.SwitchProng {
+    return self.buildSwitchProng(true, &.{}, body, options);
+}
+
+fn buildSwitchProng(
+    self: *Self,
+    is_else: bool,
+    items: []const ControlFlow.SwitchCaseItem,
+    body: ControlFlow.Body,
+    options: SwitchProngOptions,
+) BuildError!ControlFlow.SwitchProng {
+    if (options.capture) |cap| try validateRawName(cap.name);
+    try self.validateSingle(.{ items, body });
+    return self.cloneSingle(ControlFlow.SwitchProng{
+        .is_inline = options.is_inline,
+        .items = items,
+        .is_else = is_else,
+        .capture = try self.escapeOptCapture(options.capture),
+        .body = body,
+    });
+}
+
+/// Allocate a `switch` expression `[label:] switch (cond) { prongs... }`.
+pub fn switchExpr(
+    self: *Self,
+    condition: *const Expression,
+    prongs: []const ControlFlow.SwitchProng,
+    options: SwitchOptions,
+) BuildError!*const Expression {
+    const switch_node = try self.buildSwitch(condition, prongs, options);
+    return self.box(Expression{ .@"switch" = try self.box(switch_node) });
+}
+
+/// Build a `switch` statement `[label:] switch (cond) { prongs... }`.
+pub fn stmtSwitch(
+    self: *Self,
+    condition: *const Expression,
+    prongs: []const ControlFlow.SwitchProng,
+    options: SwitchOptions,
+) BuildError!Block.Statement {
+    return .{ .@"switch" = try self.buildSwitch(condition, prongs, options) };
+}
+
+fn buildSwitch(
+    self: *Self,
+    condition: *const Expression,
+    prongs: []const ControlFlow.SwitchProng,
+    options: SwitchOptions,
+) BuildError!ControlFlow.Switch {
+    if (options.label) |name| try validateRawName(name);
+    try self.validateSingle(.{ condition, prongs });
+    return self.cloneSingle(ControlFlow.Switch{
+        .label = try self.escapeOptName(options.label, false),
+        .condition = condition,
+        .prongs = prongs,
+        .trailing_comma = options.trailing_comma,
+    });
 }
 
 /// Wrap an expression as an expression statement (`expr;`), deep-copying into the arena.
@@ -612,7 +800,7 @@ pub fn stmtDecl(
     type_expression: ?*const Expression,
     value: *const Expression,
 ) BuildError!Block.Statement {
-    return self.stmtBinding(kind, raw_name, type_expression, value, false);
+    return self.stmtBinding(kind, false, raw_name, type_expression, value, false);
 }
 
 /// Build a local `const`/`var` statement from a pre-formatted spelling (for example `freshName`).
@@ -626,12 +814,33 @@ pub fn stmtDeclRaw(
     type_expression: ?*const Expression,
     value: *const Expression,
 ) BuildError!Block.Statement {
-    return self.stmtBinding(kind, spelling, type_expression, value, true);
+    return self.stmtBinding(kind, false, spelling, type_expression, value, true);
+}
+
+/// Build a local `comptime var name[: type] = value;` statement, escaping `raw_name`.
+pub fn stmtComptimeVar(
+    self: *Self,
+    raw_name: []const u8,
+    type_expression: ?*const Expression,
+    value: *const Expression,
+) BuildError!Block.Statement {
+    return self.stmtBinding(.variable, true, raw_name, type_expression, value, false);
+}
+
+/// Build a local `comptime var` statement from a pre-formatted spelling (for example `freshName`).
+pub fn stmtComptimeVarRaw(
+    self: *Self,
+    spelling: []const u8,
+    type_expression: ?*const Expression,
+    value: *const Expression,
+) BuildError!Block.Statement {
+    return self.stmtBinding(.variable, true, spelling, type_expression, value, true);
 }
 
 fn stmtBinding(
     self: *Self,
     kind: BindingKind,
+    is_comptime: bool,
     name: []const u8,
     type_expression: ?*const Expression,
     value: *const Expression,
@@ -642,11 +851,10 @@ fn stmtBinding(
     const owned_name = if (raw_spelling)
         try self.dupeOwned(name)
     else
-        try Identifier.escape(self.allocator(), name);
-    return .{ .declaration = .{
-        .name = owned_name,
-        .declaration = try self.cloneDeclValue(kind, type_expression, value),
-    } };
+        try self.escapeName(name, false);
+    var decl_val = try self.cloneDeclValue(kind, type_expression, value);
+    decl_val.is_comptime = is_comptime;
+    return .{ .declaration = .{ .name = owned_name, .declaration = decl_val } };
 }
 
 /// Build an assignment statement (`target = value;`), deep-copying into the arena.
@@ -655,13 +863,42 @@ pub fn stmtAssign(
     target: *const Expression,
     value: *const Expression,
 ) BuildError!Block.Statement {
-    try self.validateSingle(.{ target, value });
-    var memo: CloneMemo = .empty;
-    defer memo.deinit(self.arena.child_allocator);
-    return .{ .assignment = .{
-        .target = try self.cloneExprValueWithMemo(target, &memo),
-        .value = try self.cloneExprValueWithMemo(value, &memo),
-    } };
+    return self.stmtAssignOp(null, target, value);
+}
+
+/// Build a compound assignment statement (`target op= value;`), deep-copying into the arena.
+pub fn stmtCompoundAssign(
+    self: *Self,
+    operator: Block.CompoundAssignOperator,
+    target: *const Expression,
+    value: *const Expression,
+) BuildError!Block.Statement {
+    return self.stmtAssignOp(operator, target, value);
+}
+
+fn stmtAssignOp(
+    self: *Self,
+    operator: ?Block.CompoundAssignOperator,
+    target: *const Expression,
+    value: *const Expression,
+) BuildError!Block.Statement {
+    const lhs, const rhs = try self.importExprPair(target, value);
+    return .{ .assignment = .{ .operator = operator, .target = lhs, .value = rhs } };
+}
+
+/// Build a `comptime { ... }` or `comptime stmt;` statement, deep-copying `body`.
+pub fn stmtComptime(self: *Self, body: ControlFlow.Body) BuildError!Block.Statement {
+    return .{ .@"comptime" = try self.importOwned(body) };
+}
+
+/// Build a `defer { ... }` or `defer stmt;` statement, deep-copying `body`.
+pub fn stmtDefer(self: *Self, body: ControlFlow.Body) BuildError!Block.Statement {
+    return .{ .@"defer" = try self.importOwned(body) };
+}
+
+/// Build an `errdefer { ... }` or `errdefer stmt;` statement, deep-copying `body`.
+pub fn stmtErrdefer(self: *Self, body: ControlFlow.Body) BuildError!Block.Statement {
+    return .{ .@"errdefer" = try self.importOwned(body) };
 }
 
 /// Build a `return;` (`value == null`) or `return value;` statement, deep-copying into the arena.
@@ -679,9 +916,53 @@ pub fn stmtContinue() Block.Statement {
     return .{ .@"continue" = {} };
 }
 
+/// Build a `break :label [value];` statement, escaping `raw_label` and deep-copying `value`.
+pub fn stmtLabeledBreak(
+    self: *Self,
+    raw_label: []const u8,
+    value: ?*const Expression,
+) BuildError!Block.Statement {
+    return self.stmtLabeledJump(.labeled_break, raw_label, value);
+}
+
+/// Build a `continue :label [value];` statement, escaping `raw_label` and deep-copying `value`.
+pub fn stmtLabeledContinue(
+    self: *Self,
+    raw_label: []const u8,
+    value: ?*const Expression,
+) BuildError!Block.Statement {
+    return self.stmtLabeledJump(.labeled_continue, raw_label, value);
+}
+
+fn stmtLabeledJump(
+    self: *Self,
+    comptime tag: std.meta.Tag(Block.Statement),
+    raw_label: []const u8,
+    value: ?*const Expression,
+) BuildError!Block.Statement {
+    try validateRawName(raw_label);
+    const copied_val = try self.importOptExprValue(value);
+    const label = try self.escapeName(raw_label, false);
+    return @unionInit(Block.Statement, @tagName(tag), .{ .label = label, .value = copied_val });
+}
+
 /// Allocate a statement `Block`, validating embedded names and deep-copying `statements`.
 pub fn block(self: *Self, statements: []const Block.Statement) BuildError!*const Block {
     return self.box(Block{ .statements = try self.importOwned(statements) });
+}
+
+/// Allocate a labeled `Block` (`label: { ... }`), escaping `raw_label` and deep-copying statements.
+pub fn labeledBlock(
+    self: *Self,
+    raw_label: []const u8,
+    statements: []const Block.Statement,
+) BuildError!*const Block {
+    try validateRawName(raw_label);
+    const copied_stmts = try self.importOwned(statements);
+    return self.box(Block{
+        .label = try self.escapeName(raw_label, false),
+        .statements = copied_stmts,
+    });
 }
 
 /// Wrap `statements` as a nested `{ ... }` statement, validating and deep-copying them.
@@ -699,6 +980,11 @@ pub fn bodyStmt(self: *Self, statement: Block.Statement) BuildError!ControlFlow.
     return .{ .statement = try self.box(try self.importOwned(statement)) };
 }
 
+/// Wrap an expression as a `ControlFlow.Body.statement` (handy for `switch` prong targets).
+pub fn bodyExpr(self: *Self, expression: *const Expression) BuildError!ControlFlow.Body {
+    return self.bodyStmt(try self.stmtExpr(expression));
+}
+
 /// Build a `ControlFlow.ForInput.expression` operand, deep-copying into the arena.
 pub fn forInputExpr(self: *Self, expression: *const Expression) BuildError!ControlFlow.ForInput {
     return .{ .expression = try self.importExprValue(expression) };
@@ -710,13 +996,8 @@ pub fn forInputRange(
     start: *const Expression,
     end: ?*const Expression,
 ) BuildError!ControlFlow.ForInput {
-    try self.validateSingle(.{ start, end });
-    var memo: CloneMemo = .empty;
-    defer memo.deinit(self.arena.child_allocator);
-    return .{ .range = .{
-        .start = try self.cloneExprValueWithMemo(start, &memo),
-        .end = try self.cloneOptExprValueWithMemo(end, &memo),
-    } };
+    const first, const second = try self.importExprPair(start, end);
+    return .{ .range = .{ .start = first, .end = second } };
 }
 
 /// Build a statement conditional `if (cond) then_body [else else_body]`, deep-copying into arena.
@@ -733,7 +1014,7 @@ pub fn stmtIf(
         .condition = condition,
         .payload_capture = try self.escapeOptCapture(options.payload_capture),
         .then_body = then_body,
-        .else_capture = try self.escapeOptElseCapture(options.else_capture),
+        .else_capture = try self.escapeOptName(options.else_capture, true),
         .else_body = options.else_body,
     } });
 }
@@ -748,12 +1029,14 @@ pub fn stmtFor(
     body: ControlFlow.Body,
     options: ForOptions,
 ) BuildError!Block.Statement {
+    if (options.label) |name| try validateRawName(name);
     try self.validateSingle(.{ inputs, body, options.else_body });
     for (captures) |capture| try validateRawName(capture.name);
     const copied_captures = try self.allocator().alloc(ControlFlow.Capture, captures.len);
     for (captures, copied_captures) |capture, *slot| slot.* = try self.escapeCapture(capture);
     try self.markOwnedSlice(copied_captures);
     return self.cloneSingle(Block.Statement{ .@"for" = .{
+        .label = try self.escapeOptName(options.label, false),
         .is_inline = options.is_inline,
         .inputs = inputs,
         .captures = copied_captures,
@@ -769,18 +1052,20 @@ pub fn stmtWhile(
     body: ControlFlow.Body,
     options: WhileOptions,
 ) BuildError!Block.Statement {
+    if (options.label) |name| try validateRawName(name);
     if (options.payload_capture) |cap| try validateRawName(cap.name);
     if (options.else_capture) |name| try validateRawName(name);
     try self.validateSingle(.{ condition, options.continue_expression, body, options.else_body });
     const cont_ptr: ?*const ControlFlow.ContinueExpression =
         if (options.continue_expression) |*clause| clause else null;
     return self.cloneSingle(Block.Statement{ .@"while" = .{
+        .label = try self.escapeOptName(options.label, false),
         .is_inline = options.is_inline,
         .condition = condition,
         .payload_capture = try self.escapeOptCapture(options.payload_capture),
         .continue_expression = cont_ptr,
         .body = body,
-        .else_capture = try self.escapeOptElseCapture(options.else_capture),
+        .else_capture = try self.escapeOptName(options.else_capture, true),
         .else_body = options.else_body,
     } });
 }
@@ -797,7 +1082,7 @@ pub fn param(
     if (raw_name) |name| try validateRawName(name);
     const copied_type = try self.importOptExprValue(type_expression);
     return .{
-        .name = try self.escapeOptElseCapture(raw_name),
+        .name = try self.escapeOptName(raw_name, true),
         .type_expression = copied_type,
         .is_comptime = options.is_comptime,
         .is_anytype = options.is_anytype,
@@ -1008,13 +1293,17 @@ fn validateSingle(self: *const Self, value: anytype) BuildError!void {
 fn validateStructSkipping(
     self: *const Self,
     value: anytype,
-    comptime skipped_field: []const u8,
+    comptime skipped_fields: []const []const u8,
     seen: *VisitedMap,
 ) BuildError!void {
     inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |field_name| {
-        if (!comptime std.mem.eql(u8, field_name, skipped_field)) {
-            try self.validateValue(@field(value, field_name), seen);
-        }
+        const skip = comptime skip_blk: {
+            for (skipped_fields) |name| {
+                if (std.mem.eql(u8, field_name, name)) break :skip_blk true;
+            }
+            break :skip_blk false;
+        };
+        if (!skip) try self.validateValue(@field(value, field_name), seen);
     }
 }
 
@@ -1025,18 +1314,25 @@ fn validateValue(self: *const Self, value: anytype, seen: *VisitedMap) BuildErro
     if (ValueType == ControlFlow.Capture) return validateCaptureSpelling(value.name);
     if (ValueType == Field or ValueType == Expression.InitializerField) {
         try Identifier.validate(value.name);
-        return self.validateStructSkipping(value, "name", seen);
+        return self.validateStructSkipping(value, &.{"name"}, seen);
     }
     if (ValueType == FunctionDeclaration.Parameter) {
         if (value.name) |name| try validateCaptureSpelling(name);
-        return self.validateStructSkipping(value, "name", seen);
+        return self.validateStructSkipping(value, &.{"name"}, seen);
     }
-    if (ValueType == ControlFlow.IfExpression or
-        ValueType == ControlFlow.If or
+    if (ValueType == Block or ValueType == Block.Jump or ValueType == Block.LabeledJump or
+        ValueType == ControlFlow.For or ValueType == ControlFlow.Switch or
+        ValueType == ControlFlow.IfExpression or ValueType == ControlFlow.If or
         ValueType == ControlFlow.While)
     {
-        if (value.else_capture) |name| try validateCaptureSpelling(name);
-        return self.validateStructSkipping(value, "else_capture", seen);
+        if (@hasField(ValueType, "label")) {
+            const label: ?[]const u8 = value.label;
+            if (label) |name| try validateBindingSpelling(name);
+        }
+        if (@hasField(ValueType, "else_capture")) {
+            if (value.else_capture) |name| try validateCaptureSpelling(name);
+        }
+        return self.validateStructSkipping(value, &.{ "label", "else_capture" }, seen);
     }
     if (ValueType == Block.Statement) {
         return switch (value) {
@@ -1111,6 +1407,11 @@ fn validateExpr(self: *const Self, expr: Expression, seen: *VisitedMap) BuildErr
             try Identifier.validateBuiltin(inv.name);
             try self.validateValue(inv.arguments, seen);
         },
+        .@"catch" => |catch_expr| {
+            if (catch_expr.capture) |name| try validateCaptureSpelling(name);
+            try self.validateValue(catch_expr.left, seen);
+            try self.validateValue(catch_expr.right, seen);
+        },
         inline else => |payload| try self.validateValue(payload, seen),
     }
 }
@@ -1161,6 +1462,26 @@ fn importExprValue(self: *Self, expr: *const Expression) BuildError!Expression {
 
 fn importOptExprValue(self: *Self, expr: ?*const Expression) BuildError!?Expression {
     return if (expr) |item| try self.importExprValue(item) else null;
+}
+
+fn importExprPair(
+    self: *Self,
+    first: *const Expression,
+    second: anytype,
+) BuildError!struct {
+    Expression,
+    if (@typeInfo(@TypeOf(second)) == .optional) ?Expression else Expression,
+} {
+    try self.validateSingle(.{ first, second });
+    var memo: CloneMemo = .empty;
+    defer memo.deinit(self.arena.child_allocator);
+    return .{
+        try self.cloneExprValueWithMemo(first, &memo),
+        if (@typeInfo(@TypeOf(second)) == .optional)
+            try self.cloneOptExprValueWithMemo(second, &memo)
+        else
+            try self.cloneExprValueWithMemo(second, &memo),
+    };
 }
 
 fn cloneExprValueWithMemo(
@@ -1264,19 +1585,23 @@ fn copyExprsWithMemo(
     return copied;
 }
 
-fn escapeCapture(self: *Self, capture: ControlFlow.Capture) IdentError!ControlFlow.Capture {
-    const escaped = try Identifier.escapeCapture(self.allocator(), capture.name);
+fn escapeName(self: *Self, raw: []const u8, comptime is_capture: bool) IdentError![]const u8 {
+    const escaped = if (is_capture)
+        try Identifier.escapeCapture(self.allocator(), raw)
+    else
+        try Identifier.escape(self.allocator(), raw);
     try self.markOwnedSlice(escaped);
-    return .{ .name = escaped, .by_pointer = capture.by_pointer };
+    return escaped;
+}
+
+fn escapeOptName(self: *Self, name: ?[]const u8, comptime is_capture: bool) IdentError!?[]const u8 {
+    return if (name) |raw| try self.escapeName(raw, is_capture) else null;
+}
+
+fn escapeCapture(self: *Self, capture: ControlFlow.Capture) IdentError!ControlFlow.Capture {
+    return .{ .name = try self.escapeName(capture.name, true), .by_pointer = capture.by_pointer };
 }
 
 fn escapeOptCapture(self: *Self, capture: ?ControlFlow.Capture) IdentError!?ControlFlow.Capture {
     return if (capture) |item| try self.escapeCapture(item) else null;
-}
-
-fn escapeOptElseCapture(self: *Self, name: ?[]const u8) IdentError!?[]const u8 {
-    const raw = name orelse return null;
-    const escaped = try Identifier.escapeCapture(self.allocator(), raw);
-    try self.markOwnedSlice(escaped);
-    return escaped;
 }
