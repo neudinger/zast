@@ -31,6 +31,10 @@
 //! | `test_generated_evaluator.zig` | Gate A compiled computational evaluator reference tests |
 //! | `test_builder.zig` | Safe identifiers, `NameScope`, typed literals, and `Builder` |
 //! | `test_validation.zig` | Preflight DAG validation, diagnostics, and AST invariants |
+//! | `test_stress.zig` | Stress, determinism, property, and bench suite (`test-stress`/`bench`) |
+//!
+//! `test_stress.zig` is kept opt-in (`zig build test-stress`, `zig build bench`) so
+//! `zig build test` stays fast, while `zig build check` compile-checks both suites.
 //!
 //! ## Reading the assertions
 //!

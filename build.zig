@@ -20,16 +20,27 @@ fn module(builder: *Build, source: Build.LazyPath, options: Module.CreateOptions
     return builder.createModule(configuration);
 }
 
+const HostSource = struct {
+    executable: *Build.Step.Compile,
+    output: Build.LazyPath,
+};
+
 fn generateHostSource(
     builder: *Build,
     name: []const u8,
     source: Build.LazyPath,
     host_options: Module.CreateOptions,
+    args: []const []const u8,
     basename: []const u8,
-) Build.LazyPath {
+) HostSource {
     const root_module = module(builder, source, host_options);
     const executable = builder.addExecutable(.{ .name = name, .root_module = root_module });
-    return builder.addRunArtifact(executable).captureStdOut(.{ .basename = basename });
+    const run = builder.addRunArtifact(executable);
+    run.addArgs(args);
+    return .{
+        .executable = executable,
+        .output = run.captureStdOut(.{ .basename = basename }),
+    };
 }
 
 pub fn build(builder: *Build) void {
@@ -74,23 +85,35 @@ pub fn build(builder: *Build) void {
         "zast-flatbuf-json",
         flatbuf_source,
         host_options,
+        &.{},
         "reading.zig",
-    );
+    ).output;
     host_options.imports = &.{.{ .name = "zast", .module = host_zast }};
     const smoke_source = generateHostSource(
         builder,
         "zast-test-smoke",
         builder.path("tests/generate_smoke.zig"),
         host_options,
+        &.{},
         "test_smoke.zig",
-    );
+    ).output;
     const evaluator_path = builder.path("examples/computational_evaluator.zig");
     const evaluator_source = generateHostSource(
         builder,
         "zast-computational-evaluator",
         evaluator_path,
         host_options,
+        &.{},
         "computational_evaluator_generated.zig",
+    ).output;
+    const stress_path = builder.path("tests/test_stress.zig");
+    const stress_generated = generateHostSource(
+        builder,
+        "zast-bench",
+        stress_path,
+        host_options,
+        &.{"--emit-kernel"},
+        "stress_kernel_generated.zig",
     );
     const evaluator_module = module(builder, evaluator_path, example_options);
     const generated_evaluator = module(builder, evaluator_source, options);
@@ -119,6 +142,17 @@ pub fn build(builder: *Build) void {
             builder.path("tests/test_generated_evaluator.zig"),
             generated_test_options,
         ),
+    });
+    var stress_test_options = options;
+    stress_test_options.imports = &.{
+        .{ .name = "zast", .module = zast },
+        .{
+            .name = "generated_stress",
+            .module = module(builder, stress_generated.output, options),
+        },
+    };
+    const stress_tests = builder.addTest(.{
+        .root_module = module(builder, stress_path, stress_test_options),
     });
 
     inline for (.{
@@ -162,11 +196,22 @@ pub fn build(builder: *Build) void {
     }
     const flatbuf_run = &builder.addRunArtifact(flatbuf).step;
     const generated_tests_run = &builder.addRunArtifact(generated_tests).step;
+    const stress_tests_run = &builder.addRunArtifact(stress_tests).step;
+    const bench_run = builder.addRunArtifact(stress_generated.executable);
+    bench_run.addPassthruArgs();
+    const check_step = builder.step("check", "Compile the test suites without running them");
+    check_step.dependOn(&tests.step);
+    check_step.dependOn(&stress_tests.step);
     inline for (.{
         .{ .docs, "Generate API documentation", &docs.step },
         .{ .@"run-flatbuf-json", "Run the small FlatBuffers schema JSON example", flatbuf_run },
-        .{ .check, "Compile the test suite without running it", &tests.step },
         .{ .@"test-generated", "Test the generated computational evaluator", generated_tests_run },
+        .{
+            .@"test-stress",
+            "Run the stress, determinism, and property test suite",
+            stress_tests_run,
+        },
+        .{ .bench, "Run the code-generation benchmark suite", &bench_run.step },
         .{ .@"test", "Test the generator", &builder.addRunArtifact(tests).step },
     }) |command| builder.step(@tagName(command[0]), command[1]).dependOn(command[2]);
 }

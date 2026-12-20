@@ -382,3 +382,18 @@ Run these commands from this directory:
 | `zig build run-json-schema` | [Original JSON playground](examples/json_schema/main.zig) | [Schema enums](tests/test_enum_declaration.zig) |
 | `zig build run-flatbuf-json` | [Small FlatBuffers schema JSON example](examples/flatbuf_json/README.md) | [JSON example](tests/test_flatbuf_json.zig) |
 | `zig build run-computational-evaluator` | [Generic computational evaluator](examples/computational_evaluator.zig) | [Generated evaluator](tests/test_generated_evaluator.zig) (`zig build test-generated`) |
+
+## Stress testing and benchmarks
+
+Run the opt-in stress, determinism, seeded property, and compiled 1,000-statement
+qualification suite or print fresh local performance baselines:
+
+```sh
+zig build test-stress
+zig build test-stress -Doptimize=ReleaseSafe
+zig build bench -Doptimize=ReleaseFast
+```
+
+See [docs/benchmarks.md](docs/benchmarks.md) for measured `Debug`, `ReleaseSafe`,
+and `ReleaseFast` baselines, scaling notes, and configured `Validation.Options`
+limits (`tests/test_stress.zig` is also compile-checked by `zig build check`).
