@@ -1,9 +1,10 @@
 //! Run with `zig build run-access`.
-//! Array indexing, open/bounded/sentinel slicing, optional unwrap, and pointer dereference
-//! chain at suffix precedence. Indexing, dereference, and chained targets such as
-//! `maybe_out.?.*` are writable assignment targets; bare slices cannot be assigned directly.
-//! Calling the generated `inspect` function requires `items.len >= 2`, `items[2] == 0`, and
-//! `maybe_out != null`.
+//! Array indexing, all four slice layouts (bounded, open, bounded sentinel, and
+//! open sentinel), optional unwrap, and pointer dereference chain at suffix
+//! precedence. Indexing, dereference, and chained targets such as
+//! `maybe_out.?.*` are writable assignment targets; bare slices cannot be
+//! assigned directly. Calling the generated `inspect` function requires
+//! `items.len >= 2`, `items[2] == 0`, and `maybe_out != null`.
 //!
 //! Expected output:
 //! ```zig
@@ -11,8 +12,10 @@
 //!     const first = items[0];
 //!     const head = items[0..2 :0];
 //!     const tail = items[1..];
+//!     const rest = items[1.. :0];
 //!     maybe_out.?.* = first;
 //!     _ = head;
+//!     _ = rest;
 //!     return tail[0..1];
 //! }
 //! ```
@@ -56,6 +59,9 @@ pub fn main(init: std.process.Init) !void {
             .{ .declaration = .{ .name = "tail", .declaration = .{
                 .value = .{ .slice = .{ .base = &items, .start = &one } },
             } } },
+            .{ .declaration = .{ .name = "rest", .declaration = .{
+                .value = .{ .slice = .{ .base = &items, .start = &one, .sentinel = &zero } },
+            } } },
             .{ .assignment = .{
                 .target = .{ .deref = &unwrapped_out },
                 .value = .{ .identifier = "first" },
@@ -63,6 +69,10 @@ pub fn main(init: std.process.Init) !void {
             .{ .assignment = .{
                 .target = .{ .identifier = "_" },
                 .value = .{ .identifier = "head" },
+            } },
+            .{ .assignment = .{
+                .target = .{ .identifier = "_" },
+                .value = .{ .identifier = "rest" },
             } },
             .{ .return_value = .{ .slice = .{ .base = &tail, .start = &zero, .end = &one } } },
         } },

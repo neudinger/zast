@@ -1,12 +1,25 @@
 //! Run with `zig build run-control-flow`.
-//! Statement `if`/`else`, value-producing `if`, `for`, `inline for`, `while` with a
-//! continue clause, `break`, and `continue` compose inside function blocks.
+//! Statement `if`/`else if`/`else` with payload and error captures, value-producing
+//! `if`, `for`, `inline for`, `while` with continue and `else` clauses, `break`,
+//! and `continue` compose inside function blocks.
 //!
 //! Expected output:
 //! ```zig
-//! pub fn accumulate(values: []usize, limit: usize) usize {
+//! pub fn accumulate(items: []usize, limit: usize, seed: ?usize, step: anyerror!usize) !usize {
 //!     var total: usize = 0;
-//!     for (values, 0..) |*slot, index| {
+//!     if (seed) |bonus| {
+//!         total = total + bonus;
+//!     } else if (limit == 0) {
+//!         return 0;
+//!     } else {
+//!         total = total + 1;
+//!     }
+//!     if (step) |extra| {
+//!         total = total + extra;
+//!     } else |err| {
+//!         return err;
+//!     }
+//!     for (items, 0..) |*slot, index| {
 //!         if (index == 0) continue;
 //!         slot.* = if (slot.* == 0) 1 else slot.*;
 //!     }
@@ -20,6 +33,8 @@
 //!         } else {
 //!             total = total + count;
 //!         }
+//!     } else {
+//!         total = total + 1;
 //!     }
 //!     return total;
 //! }
@@ -29,18 +44,42 @@ const std = @import("std");
 const zast = @import("zast");
 const printDeclaration = @import("support.zig").printDeclaration;
 
+fn addToTotal(
+    total: *const zast.Expression,
+    rhs: *const zast.Expression,
+) zast.Block.Statement {
+    return .{ .assignment = .{
+        .target = total.*,
+        .value = .{ .binary = .{ .operator = .add, .left = total, .right = rhs } },
+    } };
+}
+
 pub fn main(init: std.process.Init) !void {
     const uint_type: zast.Expression = .{ .identifier = "usize" };
+    const anyerr_type: zast.Expression = .{ .identifier = "anyerror" };
+    const err_uint: zast.Expression = .{ .error_union_type = .{
+        .error_set = &anyerr_type,
+        .payload_type = &uint_type,
+    } };
     const zero: zast.Expression = .{ .integer_literal = "0" };
     const one: zast.Expression = .{ .integer_literal = "1" };
     const four: zast.Expression = .{ .integer_literal = "4" };
     const total: zast.Expression = .{ .identifier = "total" };
+    const bonus: zast.Expression = .{ .identifier = "bonus" };
+    const extra: zast.Expression = .{ .identifier = "extra" };
+    const seed: zast.Expression = .{ .identifier = "seed" };
+    const step: zast.Expression = .{ .identifier = "step" };
     const index: zast.Expression = .{ .identifier = "index" };
     const offset: zast.Expression = .{ .identifier = "offset" };
     const count: zast.Expression = .{ .identifier = "count" };
     const limit: zast.Expression = .{ .identifier = "limit" };
     const slot: zast.Expression = .{ .identifier = "slot" };
     const slot_deref: zast.Expression = .{ .deref = &slot };
+    const limit_is_zero: zast.Expression = .{ .binary = .{
+        .operator = .equal_equal,
+        .left = &limit,
+        .right = &zero,
+    } };
     const index_is_zero: zast.Expression = .{ .binary = .{
         .operator = .equal_equal,
         .left = &index,
@@ -61,6 +100,14 @@ pub fn main(init: std.process.Init) !void {
         .left = &count,
         .right = &four,
     } };
+    const add_one_body: zast.ControlFlow.Body = .{ .block = .{
+        .statements = &.{addToTotal(&total, &one)},
+    } };
+    const else_if_limit: zast.Block.Statement = .{ .@"if" = .{
+        .condition = &limit_is_zero,
+        .then_body = .{ .block = .{ .statements = &.{.{ .return_value = zero }} } },
+        .else_body = add_one_body,
+    } };
     const skip_first: zast.Block.Statement = .{ .@"continue" = {} };
     const advance_count: zast.ControlFlow.ContinueExpression = .{ .assignment = .{
         .target = count,
@@ -68,11 +115,14 @@ pub fn main(init: std.process.Init) !void {
     } };
     const accumulate: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = "values", .type_expression = .{ .slice_type = .{
+            .{ .name = "items", .type_expression = .{ .slice_type = .{
                 .child_type = &uint_type,
             } } },
             .{ .name = "limit", .type_expression = uint_type },
+            .{ .name = "seed", .type_expression = .{ .optional_type = &uint_type } },
+            .{ .name = "step", .type_expression = err_uint },
         },
+        .inferred_error_set = true,
         .return_type = uint_type,
         .body = .{ .statements = &.{
             .{ .declaration = .{ .name = "total", .declaration = .{
@@ -80,9 +130,24 @@ pub fn main(init: std.process.Init) !void {
                 .type_expression = uint_type,
                 .value = zero,
             } } },
+            .{ .@"if" = .{
+                .condition = &seed,
+                .payload_capture = .{ .name = "bonus" },
+                .then_body = .{ .block = .{ .statements = &.{addToTotal(&total, &bonus)} } },
+                .else_body = .{ .statement = &else_if_limit },
+            } },
+            .{ .@"if" = .{
+                .condition = &step,
+                .payload_capture = .{ .name = "extra" },
+                .then_body = .{ .block = .{ .statements = &.{addToTotal(&total, &extra)} } },
+                .else_capture = "err",
+                .else_body = .{ .block = .{ .statements = &.{
+                    .{ .return_value = .{ .identifier = "err" } },
+                } } },
+            } },
             .{ .@"for" = .{
                 .inputs = &.{
-                    .{ .expression = .{ .identifier = "values" } },
+                    .{ .expression = .{ .identifier = "items" } },
                     .{ .range = .{ .start = zero, .end = null } },
                 },
                 .captures = &.{ .{ .name = "slot", .by_pointer = true }, .{ .name = "index" } },
@@ -105,10 +170,7 @@ pub fn main(init: std.process.Init) !void {
                 .is_inline = true,
                 .inputs = &.{.{ .range = .{ .start = zero, .end = .{ .integer_literal = "2" } } }},
                 .captures = &.{.{ .name = "offset" }},
-                .body = .{ .block = .{ .statements = &.{.{ .assignment = .{
-                    .target = total,
-                    .value = .{ .binary = .{ .operator = .add, .left = &total, .right = &offset } },
-                } }} } },
+                .body = .{ .block = .{ .statements = &.{addToTotal(&total, &offset)} } },
             } },
             .{ .declaration = .{ .name = "count", .declaration = .{
                 .kind = .variable,
@@ -121,15 +183,9 @@ pub fn main(init: std.process.Init) !void {
                 .body = .{ .block = .{ .statements = &.{.{ .@"if" = .{
                     .condition = &count_is_four,
                     .then_body = .{ .block = .{ .statements = &.{.{ .@"break" = null }} } },
-                    .else_body = .{ .block = .{ .statements = &.{.{ .assignment = .{
-                        .target = total,
-                        .value = .{ .binary = .{
-                            .operator = .add,
-                            .left = &total,
-                            .right = &count,
-                        } },
-                    } }} } },
+                    .else_body = .{ .block = .{ .statements = &.{addToTotal(&total, &count)} } },
                 } }} } },
+                .else_body = add_one_body,
             } },
             .{ .return_value = total },
         } },

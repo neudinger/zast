@@ -16,9 +16,8 @@ pub fn toAst(allocator: std.mem.Allocator, schema: Schema) !std.zig.Ast {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const descriptions = arena.allocator();
-    var context: zast.AstContext = .{};
+    var context = try zast.AstContext.init(allocator);
     defer context.deinit(allocator);
-    _ = try context.addNode(allocator, .root, 0, undefined);
 
     for (schema.enums) |schema_enum| {
         if (schema_enum.is_union or schema_enum.underlying_type.base_type != .UByte)
@@ -27,8 +26,8 @@ pub fn toAst(allocator: std.mem.Allocator, schema: Schema) !std.zig.Ast {
         for (schema_enum.values, fields) |enum_value, *field| {
             const value = std.math.cast(u8, enum_value.value) orelse return error.InvalidEnumValue;
             field.* = .{
-                .name = try identifier(descriptions, enum_value.name),
-                .value = .{ .integer_literal = try std.fmt.allocPrint(descriptions, "{d}", .{value}) },
+                .name = try zast.Identifier.escape(descriptions, enum_value.name),
+                .value = try zast.Literal.uint(descriptions, value),
             };
         }
         const declaration: zast.EnumDeclaration = .{
@@ -36,7 +35,8 @@ pub fn toAst(allocator: std.mem.Allocator, schema: Schema) !std.zig.Ast {
             .non_exhaustive = fields.len < 256,
             .fields = fields,
         };
-        try declaration.emit(allocator, &context, try identifier(descriptions, schema_enum.name), .public);
+        const enum_name = try zast.Identifier.escape(descriptions, schema_enum.name);
+        try context.emitChecked(allocator, declaration, enum_name, .public);
     }
 
     for (schema.objects) |object| {
@@ -46,21 +46,19 @@ pub fn toAst(allocator: std.mem.Allocator, schema: Schema) !std.zig.Ast {
             if (field.type.base_type != .UInt or field.type.index != -1 or
                 field.optional or field.deprecated or field.required or field.offset64)
                 return error.UnsupportedField;
-            const default_value = std.math.cast(u32, field.default_integer) orelse return error.InvalidDefault;
+            const default_value = std.math.cast(u32, field.default_integer) orelse
+                return error.InvalidDefault;
             member.* = .{ .field = .{
-                .name = try identifier(descriptions, field.name),
+                .name = try zast.Identifier.escape(descriptions, field.name),
                 .type_expression = .{ .identifier = "u32" },
-                .value = .{ .integer_literal = try std.fmt.allocPrint(descriptions, "{d}", .{default_value}) },
+                .value = try zast.Literal.uint(descriptions, default_value),
             } };
         }
         const declaration: zast.StructDeclaration = .{ .members = members };
-        try declaration.emit(allocator, &context, try identifier(descriptions, object.name), .public);
+        const object_name = try zast.Identifier.escape(descriptions, object.name);
+        try context.emitChecked(allocator, declaration, object_name, .public);
     }
     return context.finish(allocator);
-}
-
-fn identifier(allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(allocator, "{f}", .{std.zig.fmtId(name)});
 }
 
 pub fn main(init: std.process.Init) !void {

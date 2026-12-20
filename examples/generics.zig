@@ -1,6 +1,7 @@
 //! Run with `zig build run-generics`.
-//! Generic functions mix `comptime` type parameters, `anytype` parameters, and
-//! dependent parameter or return types.
+//! Generic functions mix `comptime` type parameters, `anytype` parameters
+//! (including `comptime` and `noalias` `anytype`), and dependent parameter or
+//! return types.
 //!
 //! Expected output:
 //! ```zig
@@ -10,6 +11,9 @@
 //! }
 //! pub fn forwardAll(writer: anytype, items: anytype) void {
 //!     writer.write(items);
+//! }
+//! pub fn copyTagged(comptime label: anytype, noalias target: anytype, source: anytype) void {
+//!     target.writeTagged(label, source);
 //! }
 //! ```
 
@@ -63,6 +67,20 @@ pub fn main(init: std.process.Init) !void {
         } } }} },
     };
 
+    const target: zast.Expression = .{ .identifier = "target" };
+    const copy_tagged: zast.FunctionDeclaration = .{
+        .parameters = &.{
+            .{ .name = "label", .is_comptime = true, .is_anytype = true },
+            .{ .name = "target", .is_noalias = true, .is_anytype = true },
+            .{ .name = "source", .is_anytype = true },
+        },
+        .body = .{ .statements = &.{.{ .expression = .{ .call = .{
+            .callee = &.{ .field_access = .{ .base = &target, .name = "writeTagged" } },
+            .arguments = &.{ .{ .identifier = "label" }, source },
+        } } }} },
+    };
+
     try printDeclaration(init, &read_first, "readFirst", .public);
     try printDeclaration(init, &forward_all, "forwardAll", .public);
+    try printDeclaration(init, &copy_tagged, "copyTagged", .public);
 }

@@ -19,7 +19,7 @@ Build Zig source with composable descriptions backed by `std.zig.Ast`.
   <a href="#10-comments-and-documentation">Comments</a> ·
   <a href="src/root.zig">API</a> ·
   <a href="examples/flatbuf_json/README.md">FlatBuffers JSON</a> ·
-  <a href="#license">License</a>
+  <a href="LICENSE">License</a>
 </p>
 
 <p align="center">
@@ -41,12 +41,15 @@ Build Zig source with composable descriptions backed by `std.zig.Ast`.
 ## Reading the examples
 
 Click an illustration or its **Copy code** link to open the matching example
-in [Copyable examples](docs/examples.md). The Zig snippets use the shared
-[complete runner](docs/examples.md#complete-runner). The JSON sections use
-their linked generators and inputs.
+in [Examples guide](docs/examples.md). Sections 1–13 include copyable **zast**
+snippets for the shared [complete runner](docs/examples.md#complete-runner),
+sections 14–15 use their linked JSON generators and inputs, and sections 16–27
+document standalone runnable examples (`examples/*.zig`) with their expected
+output and `zig build run-...` commands.
 
-Descriptions provide values and types; `emit` adds a named declaration to the
-file. The runner calls `finishOwned` and `renderAlloc` once after generation.
+Descriptions provide values and types; `emitChecked` (or raw `emit`) adds a
+named declaration to the file. The runner calls `finishOwned` and `renderAlloc`
+once after generation.
 
 ```mermaid
 flowchart LR
@@ -70,7 +73,7 @@ expressions. Set `.kind = .variable` to emit `var` instead of `const`.
 [![A byte slice wrapped in an optional type on the left and its formatted Zig alias on the right.](docs/assets/types-preview.svg)](docs/examples.md#2-compose-types)
 
 [Copy code](docs/examples.md#2-compose-types) ·
-[Runnable example](examples/compound_types.zig) · [Related tests](tests/test_declaration.zig)
+[Runnable example](examples/compound_types.zig) · [Related tests](tests/test_expression.zig)
 
 The child expressions remain alive until emission finishes. Arrays, pointers,
 sentinels, qualifiers, and error unions compose in the same way; see
@@ -233,45 +236,59 @@ Read a small compiler-generated FlatBuffers schema JSON describing an enum
 and a table, then emit ordinary Zig declarations. This demonstrates one use
 of `zast`; the linked guide contains the complete input and output.
 
-## 16. Operators and precedence
+## 16. Checked AST lifecycle and errors
 
-[Copyable guide](docs/examples.md#16-operators-and-precedence) ·
+[Example guide](docs/examples.md#16-checked-ast-lifecycle-and-errors) ·
+[Runnable example](examples/checked_lifecycle.zig) · [AST lifecycle tests](tests/test_ast_context.zig)
+
+Initialize a checked `AstContext` (`AstContext.init`), guard `u32` buffer limits
+(`checkedEnd`, `checkedSourceEnd`, `max_node_count`), inspect `LifecycleState`
+transitions across untouched preflight failures (`.building`), mid-emission
+poisoning (`.failed`), and `OwnedAst` transfer via `finishOwned` (`.finalized`),
+and handle centralized error sets (`IndexError`, `ContextError`, `Error`).
+
+## 17. Operators and precedence
+
+[Example guide](docs/examples.md#17-operators-and-precedence) ·
 [Runnable example](examples/operators.zig) · [Related tests](tests/test_operator_expression.zig)
 
-Compose binary and unary operators (`BinaryOperator`, `UnaryOperator`) without
-manual parentheses. `zast` groups lower-precedence operands automatically,
-including merged error sets (`error{Invalid} || error{Missing}`) inside function return types.
+Compose binary and unary operators (`BinaryOperator`, `UnaryOperator`),
+including wrapping negation (`-%`), logical `or`, explicit `.grouped`
+parentheses, and automatic precedence grouping such as merged error sets
+(`error{Invalid} || error{Missing}`) inside function return types.
 
-## 17. Indexing, slicing, and dereference
+## 18. Indexing, slicing, and dereference
 
-[Copyable guide](docs/examples.md#17-indexing-slicing-and-dereference) ·
+[Example guide](docs/examples.md#18-indexing-slicing-and-dereference) ·
 [Runnable example](examples/access.zig) · [Related tests](tests/test_access_expression.zig)
 
-Index arrays, emit open, bounded, and sentinel-terminated slices, unwrap
-optionals (`.?`), and dereference pointers (`.*`) at suffix precedence,
-including chained writable assignment targets (`maybe_out.?.* = first;`;
-bare slices cannot be assigned directly).
+Index arrays, emit all four `.slice` layouts (bounded, open, bounded sentinel,
+and open sentinel), unwrap optionals (`.?`), and dereference pointers (`.*`) at
+suffix precedence, including chained writable assignment targets
+(`maybe_out.?.* = first;`; bare slices cannot be assigned directly).
 
-## 18. Control flow
+## 19. Control flow
 
-[Copyable guide](docs/examples.md#18-control-flow) ·
+[Example guide](docs/examples.md#19-control-flow) ·
 [Runnable example](examples/control_flow.zig) · [Related tests](tests/test_control_flow.zig)
 
-Emit statement `if`/`else`, value-producing `if`, multi-input `for` with
-pointer captures, `inline for`, `while` with a `: (...)` continue clause,
-`break`, and `continue` with Zig-accurate statement termination.
+Emit statement `if`/`else if`/`else` with optional payload and `else |err|`
+captures, value-producing `if`, multi-input `for` with pointer captures,
+`inline for`, `while` with `: (...)` continue and `else` clauses, `break`, and
+`continue` with Zig-accurate statement termination.
 
-## 19. Generic anytype functions
+## 20. Generic anytype functions
 
-[Copyable guide](docs/examples.md#19-generic-anytype-functions) ·
+[Example guide](docs/examples.md#20-generic-anytype-functions) ·
 [Runnable example](examples/generics.zig) · [Related tests](tests/test_generic_function.zig)
 
-Combine `comptime` type parameters, `anytype` parameters (`.is_anytype = true`),
-and dependent parameter or return types in generic function signatures.
+Combine `comptime` type parameters, `anytype` parameters (including `comptime`
+and `noalias` `anytype`), and dependent parameter or return types in generic
+function signatures.
 
-## 20. Computational evaluator
+## 21. Computational evaluator
 
-[Copyable guide](docs/examples.md#20-computational-evaluator) ·
+[Example guide](docs/examples.md#21-computational-evaluator) ·
 [Runnable example](examples/computational_evaluator.zig) · [Related tests](tests/test_generated_evaluator.zig)
 
 Generate generic computational evaluators (`evaluateTransition` and
@@ -283,9 +300,20 @@ module tested against an independent mod-17 reference fixture. This is an
 illustrative code-generation example, not a proof system or cryptographic
 implementation.
 
-## 21. Owning builder, safe identifiers, and wide literals
+## 22. Standalone identifiers, NameScope, and literals
 
-[Copyable guide](docs/examples.md#21-owning-builder-safe-identifiers-and-wide-literals) ·
+[Example guide](docs/examples.md#22-standalone-identifiers-namescope-and-literals) ·
+[Runnable example](examples/identifiers_and_literals.zig) · [Related tests](tests/test_builder.zig)
+
+Call `Identifier` (`escape`, `escapeCapture`, `decode`, `validate`,
+`validateBuiltin`), `NameScope` (`reserve`, `reserveRaw`, `contains`, `fresh`),
+and `Literal` (`uint`, `uintHex`, `int`, `bigUintDecimal`, `bigUintHex`,
+`string`, `char`, `boolean`, `nullValue`, `undefinedValue`, and `validate*`)
+directly with an arena and borrowed descriptors without `Builder`.
+
+## 23. Owning builder
+
+[Example guide](docs/examples.md#23-owning-builder) ·
 [Runnable example](examples/builder.zig) · [Related tests](tests/test_builder.zig)
 
 Use `Builder` when constructing AST descriptions dynamically in loops. It owns
@@ -294,40 +322,50 @@ formats wide hex, signed `minInt`, string, and char values via `Literal`, and
 generates deterministic collision-free names via `NameScope` (`reserveName`,
 `freshName`, `stmtDeclRaw`, `identRaw`).
 
-## 22. Preflight validation and diagnostics
+## 24. Preflight validation and diagnostics
 
-[Copyable guide](docs/examples.md#22-preflight-validation-and-diagnostics) ·
+[Example guide](docs/examples.md#24-preflight-validation-and-diagnostics) ·
 [Runnable example](examples/validation.zig) · [Related tests](tests/test_validation.zig)
 
-Inspect shared expression DAGs with `Validation.validate`, catch cycles,
-depth/node-budget blowup, malformed spellings, and structural errors before any
-AST writes via `AstContext.emitChecked` / `emitCheckedWithOptions` (leaving the
-context untouched on preflight failure and formatting exact graph paths through
-`Diagnostics.Diagnostic`), and rely on automatic zero-allocation
-`Validation.validateAstInvariants` during `finishOwned` / `finish`. Default
-preflight limits (`max_depth = 512`, `max_emitted_nodes = 1_000_000`,
-integer-only `.integer_literal`, `[*c]allowzero` rejection) can be tuned via
-`Validation.Options` or bypassed with raw `emit`.
+Inspect shared expression DAGs and opaque `Expression.fromType` descriptors with
+`Validation.validate` and `Validation.validateDeclaration`, reject cycles,
+malformed spellings, custom `max_depth` / `max_emitted_nodes` limits, and
+`.reject` opaque policies through `AstContext.emitCheckedWithOptions` with
+structured `Diagnostics.Diagnostic` paths and `Diagnostics.codeFromError`
+without mutating `AstContext`, and verify AST buffers via
+`Validation.validateAstInvariants` before `finishOwned`.
 
-## 23. Extended control flow and statements
+## 25. Extended control flow and statements
 
-[Copyable guide](docs/examples.md#23-extended-control-flow-and-statements) ·
+[Example guide](docs/examples.md#25-extended-control-flow-and-statements) ·
 [Runnable example](examples/extended_control_flow.zig) · [Related tests](tests/test_extended_control_flow.zig)
 
-Combine compound assignments (`+=`, `+%=`, `|=`, etc.), `comptime` blocks and
-local `comptime var`, labeled blocks and loops with break values, `switch`
-expressions and statements (ranges, `inline`, captures, labels), `orelse`,
-`catch |err|`, `defer`, and `errdefer` in one checked `Builder` pipeline.
+Combine native compound assignments (`+=`, `+%=`, `|=`, including in a `while`
+continue clause), `comptime` blocks, `comptime` expressions, and local
+`comptime var`, labeled block expressions (`break :step_blk value`), `orelse`,
+captureless and capturing `catch`, single-statement `defer`, and block-bodied
+`errdefer` in one checked `Builder` pipeline.
 
-## 24. Function modifiers and packed struct backing
+## 26. Switch and labeled control flow
 
-[Copyable guide](docs/examples.md#24-function-modifiers-and-packed-struct-backing) ·
+[Example guide](docs/examples.md#26-switch-and-labeled-control-flow) ·
+[Runnable example](examples/switch_and_labels.zig) · [Related tests](tests/test_extended_control_flow.zig)
+
+Emit labeled `switch` expressions with multi-item prongs, inclusive ranges,
+value captures, and `continue :label value`, `switch` statements with `inline`
+multi-item prongs and pointer captures (`|*amount|`), labeled `for` and `while`
+loops, labeled block statements, `labeled_continue`, `labeled_break`, and
+`orelse break :label` via `Builder`.
+
+## 27. Function modifiers and packed struct backing
+
+[Example guide](docs/examples.md#27-function-modifiers-and-packed-struct-backing) ·
 [Runnable example](examples/function_modifiers.zig) · [Function tests](tests/test_function_declaration.zig) · [Struct tests](tests/test_struct_declaration.zig)
 
-Emit explicit `packed struct(T)` backing integers alongside function modifiers
-(`inline`, `noinline`, `export`, `extern`, `extern "lib"`), `noalias`
-parameters, inferred error sets (`!T`), `align(...)`, and `callconv(...)` via
-`FunctionDeclaration`, `StructDeclaration`, `Builder.funcWithOptions`, and
+Emit explicit `packed struct(u32)` backing integers alongside `inline`,
+`noinline`, `export`, bare `extern`, and `extern "c"` functions, `noalias`
+parameters, inferred error sets (`!T`), `align(16)`, and `callconv(.c)` on both
+declarations and function pointer types via `Builder.funcWithOptions` and
 `Builder.packedStructDecl`.
 
 ## Complete runner
@@ -371,14 +409,17 @@ Run these commands from this directory:
 | `zig build run-initializers` | [Named and positional initializers](examples/initializers.zig) | [Initializers](tests/test_initializer_expression.zig) |
 | `zig build run-type-composition` | [Nested types and type-returning functions](examples/type_composition.zig) | [Type composition](tests/test_type_composition.zig) |
 | `zig build run-rich-functions` | [Comptime parameters, assignments, and error propagation](examples/rich_functions.zig) | [Function bodies](tests/test_function_declaration.zig), [calls](tests/test_call_expression.zig) |
-| `zig build run-operators` | [Binary/unary operators, precedence grouping, and error-set merges](examples/operators.zig) | [Operators](tests/test_operator_expression.zig) |
-| `zig build run-access` | [Indexing, slicing, optional unwrap, and pointer dereference](examples/access.zig) | [Access expressions](tests/test_access_expression.zig) |
-| `zig build run-control-flow` | [Conditionals, value `if`, `for`/`inline for`, `while`, `break`, and `continue`](examples/control_flow.zig) | [Control flow](tests/test_control_flow.zig) |
-| `zig build run-generics` | [Generic `comptime` and `anytype` function signatures](examples/generics.zig) | [Generic functions](tests/test_generic_function.zig) |
+| `zig build run-checked-lifecycle` | [Checked `AstContext` lifecycle, bounds guards, `.failed` poisoning, and `errors.zig`](examples/checked_lifecycle.zig) | [AST lifecycle](tests/test_ast_context.zig) |
+| `zig build run-operators` | [Binary/unary operators, `-%`, `.grouped`, precedence grouping, and error-set merges](examples/operators.zig) | [Operators](tests/test_operator_expression.zig) |
+| `zig build run-access` | [Indexing, all four slice layouts, optional unwrap, and pointer dereference](examples/access.zig) | [Access expressions](tests/test_access_expression.zig) |
+| `zig build run-control-flow` | [Conditionals with captures/`else if`, value `if`, `for`/`inline for`, `while`+`else`, `break`, `continue`](examples/control_flow.zig) | [Control flow](tests/test_control_flow.zig) |
+| `zig build run-generics` | [Generic `comptime`, `noalias`, and `anytype` function signatures](examples/generics.zig) | [Generic functions](tests/test_generic_function.zig) |
+| `zig build run-identifiers-and-literals` | [Standalone `Identifier`, `NameScope`, and `Literal` APIs without `Builder`](examples/identifiers_and_literals.zig) | [Builder and identifiers](tests/test_builder.zig) |
 | `zig build run-builder` | [Arena-backed `Builder`, safe identifiers, wide literals, and `NameScope`](examples/builder.zig) | [Builder and identifiers](tests/test_builder.zig) |
-| `zig build run-validation` | [Preflight DAG validation, structured diagnostics, and untouched-context recovery](examples/validation.zig) | [Validation and diagnostics](tests/test_validation.zig) |
-| `zig build run-extended-control-flow` | [Compound assignments, `comptime`, labels, `switch`, `orelse`/`catch`, and `defer`/`errdefer`](examples/extended_control_flow.zig) | [Extended control flow](tests/test_extended_control_flow.zig) |
-| `zig build run-function-modifiers` | [Function modifiers (`inline`, `export`, `callconv`), `noalias`, `!T`, and `packed struct(T)`](examples/function_modifiers.zig) | [Functions](tests/test_function_declaration.zig), [structs](tests/test_struct_declaration.zig) |
+| `zig build run-validation` | [Preflight DAG validation, custom `Options`, structured diagnostics, and AST invariants](examples/validation.zig) | [Validation and diagnostics](tests/test_validation.zig) |
+| `zig build run-extended-control-flow` | [Compound assignments, `comptime` blocks/exprs/vars, labeled blocks, `orelse`/`catch`, `defer`/`errdefer`](examples/extended_control_flow.zig) | [Extended control flow](tests/test_extended_control_flow.zig) |
+| `zig build run-switch-and-labels` | [Labeled `switch`, `switch` statements with `inline`/captures, labeled loops, and labeled jumps](examples/switch_and_labels.zig) | [Extended control flow](tests/test_extended_control_flow.zig) |
+| `zig build run-function-modifiers` | [`inline`/`noinline`/`export`/`extern`, `noalias`, `!T`, `align`, `callconv`, and `packed struct(T)`](examples/function_modifiers.zig) | [Functions](tests/test_function_declaration.zig), [structs](tests/test_struct_declaration.zig) |
 | `zig build run-json-schema` | [Original JSON playground](examples/json_schema/main.zig) | [Schema enums](tests/test_enum_declaration.zig) |
 | `zig build run-flatbuf-json` | [Small FlatBuffers schema JSON example](examples/flatbuf_json/README.md) | [JSON example](tests/test_flatbuf_json.zig) |
 | `zig build run-computational-evaluator` | [Generic computational evaluator](examples/computational_evaluator.zig) | [Generated evaluator](tests/test_generated_evaluator.zig) (`zig build test-generated`) |

@@ -52,9 +52,10 @@ pub const Reading = struct {
 
 ## Follow the code
 
-`toAst` creates one `zast.AstContext`, emits the enum and struct into it, and
-finishes the tree. `main` renders the tree and writes the result to stdout.
-The names are escaped with `std.zig.fmtId`; fields keep their JSON order.
+`toAst` initializes one `zast.AstContext`, emits the enum and struct through
+`emitChecked`, and finishes the tree. `main` renders the tree and writes the
+result to stdout. The names are escaped with `zast.Identifier.escape`; fields
+keep their JSON order.
 Root, file, and layout metadata remain in the JSON but are unused by this small
 mapping. The FlatBuffers compiler is needed only to regenerate the fixture.
 

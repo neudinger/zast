@@ -20,27 +20,29 @@ fn module(builder: *Build, source: Build.LazyPath, options: Module.CreateOptions
     return builder.createModule(configuration);
 }
 
-const HostSource = struct {
-    executable: *Build.Step.Compile,
-    output: Build.LazyPath,
-};
-
 fn generateHostSource(
     builder: *Build,
     name: []const u8,
     source: Build.LazyPath,
     host_options: Module.CreateOptions,
-    args: []const []const u8,
     basename: []const u8,
-) HostSource {
-    const root_module = module(builder, source, host_options);
-    const executable = builder.addExecutable(.{ .name = name, .root_module = root_module });
-    const run = builder.addRunArtifact(executable);
-    run.addArgs(args);
-    return .{
-        .executable = executable,
-        .output = run.captureStdOut(.{ .basename = basename }),
-    };
+) Build.LazyPath {
+    const executable = builder.addExecutable(.{
+        .name = name,
+        .root_module = module(builder, source, host_options),
+    });
+    return builder.addRunArtifact(executable).captureStdOut(.{ .basename = basename });
+}
+
+fn addTest(
+    builder: *Build,
+    source: Build.LazyPath,
+    base_options: Module.CreateOptions,
+    imports: []const Module.Import,
+) *Build.Step.Compile {
+    var test_options = base_options;
+    test_options.imports = imports;
+    return builder.addTest(.{ .root_module = module(builder, source, test_options) });
 }
 
 pub fn build(builder: *Build) void {
@@ -76,49 +78,46 @@ pub fn build(builder: *Build) void {
     host_options.target = builder.graph.host;
     const host_zast = builder.createModule(host_options);
     const host_reflection = module(builder, reflection_source, host_options);
-    host_options.imports = &.{
+    var host_flatbuf_options = host_options;
+    host_flatbuf_options.imports = &.{
         .{ .name = "zast", .module = host_zast },
         .{ .name = "reflection", .module = host_reflection },
     };
+    host_options.imports = &.{.{ .name = "zast", .module = host_zast }};
     const reading_source = generateHostSource(
         builder,
         "zast-flatbuf-json",
         flatbuf_source,
-        host_options,
-        &.{},
+        host_flatbuf_options,
         "reading.zig",
-    ).output;
-    host_options.imports = &.{.{ .name = "zast", .module = host_zast }};
+    );
     const smoke_source = generateHostSource(
         builder,
         "zast-test-smoke",
         builder.path("tests/generate_smoke.zig"),
         host_options,
-        &.{},
         "test_smoke.zig",
-    ).output;
+    );
     const evaluator_path = builder.path("examples/computational_evaluator.zig");
     const evaluator_source = generateHostSource(
         builder,
         "zast-computational-evaluator",
         evaluator_path,
         host_options,
-        &.{},
         "computational_evaluator_generated.zig",
-    ).output;
-    const stress_path = builder.path("tests/test_stress.zig");
-    const stress_generated = generateHostSource(
-        builder,
-        "zast-bench",
-        stress_path,
-        host_options,
-        &.{"--emit-kernel"},
-        "stress_kernel_generated.zig",
     );
+    const stress_path = builder.path("tests/test_stress.zig");
+    const bench_exe = builder.addExecutable(.{
+        .name = "zast-bench",
+        .root_module = module(builder, stress_path, host_options),
+    });
+    const emit_kernel = builder.addRunArtifact(bench_exe);
+    emit_kernel.addArg("--emit-kernel");
+    const stress_source = emit_kernel.captureStdOut(.{ .basename = "stress_kernel_generated.zig" });
+
     const evaluator_module = module(builder, evaluator_path, example_options);
     const generated_evaluator = module(builder, evaluator_source, options);
-    var test_options = options;
-    test_options.imports = &.{
+    const tests = addTest(builder, builder.path("tests/test_all.zig"), options, &.{
         .{ .name = "zast", .module = zast },
         .{ .name = "reflection", .module = reflection },
         .{ .name = "flatbuf_json", .module = flatbuf_json },
@@ -126,33 +125,20 @@ pub fn build(builder: *Build) void {
         .{ .name = "generated_reading", .module = module(builder, reading_source, options) },
         .{ .name = "generated_smoke", .module = module(builder, smoke_source, options) },
         .{ .name = "generated_evaluator", .module = generated_evaluator },
-    };
-    const tests = builder.addTest(.{
-        .root_module = module(builder, builder.path("tests/test_all.zig"), test_options),
     });
-    var generated_test_options = options;
-    generated_test_options.imports = &.{
-        .{ .name = "zast", .module = zast },
-        .{ .name = "computational_evaluator", .module = evaluator_module },
-        .{ .name = "generated_evaluator", .module = generated_evaluator },
-    };
-    const generated_tests = builder.addTest(.{
-        .root_module = module(
-            builder,
-            builder.path("tests/test_generated_evaluator.zig"),
-            generated_test_options,
-        ),
-    });
-    var stress_test_options = options;
-    stress_test_options.imports = &.{
-        .{ .name = "zast", .module = zast },
-        .{
-            .name = "generated_stress",
-            .module = module(builder, stress_generated.output, options),
+    const generated_tests = addTest(
+        builder,
+        builder.path("tests/test_generated_evaluator.zig"),
+        options,
+        &.{
+            .{ .name = "zast", .module = zast },
+            .{ .name = "computational_evaluator", .module = evaluator_module },
+            .{ .name = "generated_evaluator", .module = generated_evaluator },
         },
-    };
-    const stress_tests = builder.addTest(.{
-        .root_module = module(builder, stress_path, stress_test_options),
+    );
+    const stress_tests = addTest(builder, stress_path, options, &.{
+        .{ .name = "zast", .module = zast },
+        .{ .name = "generated_stress", .module = module(builder, stress_source, options) },
     });
 
     inline for (.{
@@ -169,13 +155,16 @@ pub fn build(builder: *Build) void {
         .{ "initializers", "examples/initializers.zig" },
         .{ "type-composition", "examples/type_composition.zig" },
         .{ "compound-types", "examples/compound_types.zig" },
+        .{ "checked-lifecycle", "examples/checked_lifecycle.zig" },
         .{ "operators", "examples/operators.zig" },
         .{ "access", "examples/access.zig" },
         .{ "control-flow", "examples/control_flow.zig" },
         .{ "generics", "examples/generics.zig" },
+        .{ "identifiers-and-literals", "examples/identifiers_and_literals.zig" },
         .{ "builder", "examples/builder.zig" },
         .{ "validation", "examples/validation.zig" },
         .{ "extended-control-flow", "examples/extended_control_flow.zig" },
+        .{ "switch-and-labels", "examples/switch_and_labels.zig" },
         .{ "function-modifiers", "examples/function_modifiers.zig" },
         .{ "computational-evaluator", "examples/computational_evaluator.zig" },
         .{ "json-schema", "examples/json_schema/main.zig" },
@@ -194,22 +183,27 @@ pub fn build(builder: *Build) void {
         command.dependOn(&run.step);
         if (is_schema) builder.step("run", "Run the JSON schema playground").dependOn(&run.step);
     }
-    const flatbuf_run = &builder.addRunArtifact(flatbuf).step;
-    const generated_tests_run = &builder.addRunArtifact(generated_tests).step;
-    const stress_tests_run = &builder.addRunArtifact(stress_tests).step;
-    const bench_run = builder.addRunArtifact(stress_generated.executable);
+
+    const bench_run = builder.addRunArtifact(bench_exe);
     bench_run.addPassthruArgs();
     const check_step = builder.step("check", "Compile the test suites without running them");
-    check_step.dependOn(&tests.step);
-    check_step.dependOn(&stress_tests.step);
+    for ([_]*Build.Step{ &tests.step, &stress_tests.step }) |step| check_step.dependOn(step);
     inline for (.{
         .{ .docs, "Generate API documentation", &docs.step },
-        .{ .@"run-flatbuf-json", "Run the small FlatBuffers schema JSON example", flatbuf_run },
-        .{ .@"test-generated", "Test the generated computational evaluator", generated_tests_run },
+        .{
+            .@"run-flatbuf-json",
+            "Run the small FlatBuffers schema JSON example",
+            &builder.addRunArtifact(flatbuf).step,
+        },
+        .{
+            .@"test-generated",
+            "Test the generated computational evaluator",
+            &builder.addRunArtifact(generated_tests).step,
+        },
         .{
             .@"test-stress",
             "Run the stress, determinism, and property test suite",
-            stress_tests_run,
+            &builder.addRunArtifact(stress_tests).step,
         },
         .{ .bench, "Run the code-generation benchmark suite", &bench_run.step },
         .{ .@"test", "Test the generator", &builder.addRunArtifact(tests).step },

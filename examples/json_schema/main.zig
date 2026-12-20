@@ -6,17 +6,14 @@ const reflection = @import("reflection");
 const zast = @import("zast");
 
 /// Generate UByte enums, a tagged union example, and structs with UInt fields.
-/// Declaration descriptions use a temporary arena; returned AST uses allocator.
-fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !std.zig.Ast {
+/// Declaration descriptions use a temporary arena; returned `OwnedAst` uses allocator.
+fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !zast.AstContext.OwnedAst {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const builder_allocator = arena.allocator();
 
-    var context: zast.AstContext = .{};
+    var context = try zast.AstContext.init(allocator);
     defer context.deinit(allocator);
-
-    // Reserve node zero; connect it after all declarations exist.
-    _ = try context.addNode(allocator, .root, 0, undefined);
 
     {
         var enum_fields: std.ArrayList(zast.Field) = .empty;
@@ -35,7 +32,7 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !std.zig.Ast {
             enum_fields.items,
         );
 
-        try enum_decl.emit(allocator, &context, "Status", .public);
+        try context.emitChecked(allocator, enum_decl, "Status", .public);
     }
 
     {
@@ -50,12 +47,7 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !std.zig.Ast {
             &enum_fields,
         );
 
-        try enum_decl.emit(
-            allocator,
-            &context,
-            "enumName0",
-            .public,
-        );
+        try context.emitChecked(allocator, enum_decl, "enumName0", .public);
     }
 
     {
@@ -84,7 +76,7 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !std.zig.Ast {
             .{ .name = "negative_flag", .value = .{ .negate = &shifted_value } },
         };
 
-        try enum_decl.emit(allocator, &context, "ComputedStatus", .public);
+        try context.emitChecked(allocator, enum_decl, "ComputedStatus", .public);
     }
 
     {
@@ -95,12 +87,7 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !std.zig.Ast {
             null,
         );
 
-        try enum_decl.emit(
-            allocator,
-            &context,
-            "enumName1",
-            .public,
-        );
+        try context.emitChecked(allocator, enum_decl, "enumName1", .public);
     }
 
     {
@@ -118,12 +105,7 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !std.zig.Ast {
             .{ .name = "ok" },
         };
 
-        try enum_decl.emit(
-            allocator,
-            &context,
-            "enumName",
-            .public,
-        );
+        try context.emitChecked(allocator, enum_decl, "enumName", .public);
     }
 
     {
@@ -134,7 +116,7 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !std.zig.Ast {
         };
         const union_decl = try zast.UnionDeclaration.init(builder_allocator, .inferred, &union_fields);
 
-        try union_decl.emit(allocator, &context, "Payload", .public);
+        try context.emitChecked(allocator, union_decl, "Payload", .public);
     }
 
     for (schema.enums) |schema_enum| {
@@ -161,12 +143,7 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !std.zig.Ast {
         }
         enum_decl.fields = enum_fields.items;
 
-        try enum_decl.emit(
-            allocator,
-            &context,
-            schema_enum.name,
-            .public,
-        );
+        try context.emitChecked(allocator, enum_decl, schema_enum.name, .public);
     }
 
     for (schema.objects) |object| {
@@ -195,9 +172,13 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !std.zig.Ast {
             .declaration = method,
             .visibility = .public,
         } });
-        const struct_decl = try zast.StructDeclaration.init(builder_allocator, .automatic, struct_members.items);
-        const object_name = try std.fmt.allocPrint(builder_allocator, "{f}", .{std.zig.fmtId(object.name)});
-        try struct_decl.emit(allocator, &context, object_name, .public);
+        const struct_decl = try zast.StructDeclaration.init(
+            builder_allocator,
+            .automatic,
+            struct_members.items,
+        );
+        const object_name = try zast.Identifier.escape(builder_allocator, object.name);
+        try context.emitChecked(allocator, struct_decl, object_name, .public);
     }
 
     const function_decl = try zast.FunctionDeclaration.init(
@@ -208,15 +189,10 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !std.zig.Ast {
             .{ .return_value = .{ .integer_literal = "42" } },
         } },
     );
-    try function_decl.emit(
-        allocator,
-        &context,
-        "answer",
-        .public,
-    );
+    try context.emitChecked(allocator, function_decl, "answer", .public);
 
     std.debug.print("{s}\n", .{context.source.items});
-    return context.finish(allocator);
+    return context.finishOwned(allocator);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -259,11 +235,9 @@ pub fn main(init: std.process.Init) !void {
     // The parsed value owns the borrowed JSON strings and slices.
     defer parsed.deinit();
 
-    var tree = try toAst(allocator, parsed.value);
-    const source = tree.source;
-    defer allocator.free(source);
-    defer tree.deinit(allocator);
-    const rendered = try tree.renderAlloc(allocator);
+    var owned = try toAst(allocator, parsed.value);
+    defer owned.deinit(allocator);
+    const rendered = try owned.renderAlloc(allocator);
     defer allocator.free(rendered);
     try std.Io.File.stdout().writeStreamingAll(init.io, rendered);
 }

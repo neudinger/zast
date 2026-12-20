@@ -1,14 +1,16 @@
 //! Run with `zig build run-operators`.
-//! Binary and unary operators group sub-expressions automatically by Zig precedence,
-//! including merged error-set annotations in type positions.
+//! Binary and unary operators group sub-expressions automatically by Zig
+//! precedence, including merged error-set annotations in type positions,
+//! wrapping negation (`-%`), logical `or`, and explicit `.grouped` parentheses.
 //!
 //! Expected output:
 //! ```zig
 //! pub const Callback = fn () (error{Invalid} || error{Missing});
-//! pub fn combine(flag: bool, left: u32, right: u32) bool {
+//! pub fn combine(flag: bool, left: u32, right: u32, delta: i32) bool {
 //!     const scaled = (left +% right) *% 2;
 //!     const masked = ~left & 15;
-//!     return !flag and scaled >= masked;
+//!     const wrapped = (-%delta) +% 1;
+//!     return !flag and (scaled >= masked or wrapped == 0);
 //! }
 //! ```
 
@@ -30,9 +32,13 @@ pub fn main(init: std.process.Init) !void {
 
     const bool_type: zast.Expression = .{ .identifier = "bool" };
     const uint_type: zast.Expression = .{ .identifier = "u32" };
+    const signed_type: zast.Expression = .{ .identifier = "i32" };
     const flag: zast.Expression = .{ .identifier = "flag" };
     const left: zast.Expression = .{ .identifier = "left" };
     const right: zast.Expression = .{ .identifier = "right" };
+    const delta: zast.Expression = .{ .identifier = "delta" };
+    const zero: zast.Expression = .{ .integer_literal = "0" };
+    const one: zast.Expression = .{ .integer_literal = "1" };
     const two: zast.Expression = .{ .integer_literal = "2" };
     const mask_bits: zast.Expression = .{ .integer_literal = "15" };
     const sum: zast.Expression = .{ .binary = .{
@@ -41,19 +47,35 @@ pub fn main(init: std.process.Init) !void {
         .right = &right,
     } };
     const bit_not_left: zast.Expression = .{ .unary = .{ .operator = .bit_not, .operand = &left } };
+    const neg_wrap_delta: zast.Expression = .{
+        .unary = .{ .operator = .negation_wrap, .operand = &delta },
+    };
+    const grouped_neg: zast.Expression = .{ .grouped = &neg_wrap_delta };
     const not_flag: zast.Expression = .{ .unary = .{ .operator = .bool_not, .operand = &flag } };
     const scaled: zast.Expression = .{ .identifier = "scaled" };
     const masked: zast.Expression = .{ .identifier = "masked" };
+    const wrapped: zast.Expression = .{ .identifier = "wrapped" };
     const at_least: zast.Expression = .{ .binary = .{
         .operator = .greater_or_equal,
         .left = &scaled,
         .right = &masked,
+    } };
+    const wrapped_zero: zast.Expression = .{ .binary = .{
+        .operator = .equal_equal,
+        .left = &wrapped,
+        .right = &zero,
+    } };
+    const either_ok: zast.Expression = .{ .binary = .{
+        .operator = .bool_or,
+        .left = &at_least,
+        .right = &wrapped_zero,
     } };
     const combine: zast.FunctionDeclaration = .{
         .parameters = &.{
             .{ .name = "flag", .type_expression = bool_type },
             .{ .name = "left", .type_expression = uint_type },
             .{ .name = "right", .type_expression = uint_type },
+            .{ .name = "delta", .type_expression = signed_type },
         },
         .return_type = bool_type,
         .body = .{ .statements = &.{
@@ -67,10 +89,17 @@ pub fn main(init: std.process.Init) !void {
                     .right = &mask_bits,
                 } },
             } } },
+            .{ .declaration = .{ .name = "wrapped", .declaration = .{
+                .value = .{ .binary = .{
+                    .operator = .add_wrap,
+                    .left = &grouped_neg,
+                    .right = &one,
+                } },
+            } } },
             .{ .return_value = .{ .binary = .{
                 .operator = .bool_and,
                 .left = &not_flag,
-                .right = &at_least,
+                .right = &either_ok,
             } } },
         } },
     };
