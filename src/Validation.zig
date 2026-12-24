@@ -192,279 +192,297 @@ pub fn validate(
 /// Covers all Zig `0.17.0` `Ast.Node.Tag` layouts (including nodes produced by
 /// trusted custom `Expression.fromType` emitters). Does not check node-graph
 /// acyclicity or Zig syntax/semantics.
-pub fn validateAstInvariants(context: *const AstContext) errors.ContextError!void {
-    const node_count = context.nodes.len;
-    if (node_count == 0) return error.MissingRootNode;
+pub const validateAstInvariants = AstInvariants.validate;
 
-    const node_tags = context.nodes.items(.tag);
-    const main_tokens = context.nodes.items(.main_token);
-    const node_data = context.nodes.items(.data);
-    if (node_tags[0] != .root) return error.InvalidRootNode;
-    if (main_tokens[0] != 0) return error.InvalidAstInvariant;
+/// Zero-allocation structural AST buffer verifier isolated from descriptor-graph DFS.
+pub const AstInvariants = struct {
+    /// Verify structural AST buffer invariants on an unfinalized `AstContext`.
+    ///
+    /// See `Validation.validateAstInvariants` for the complete list of checked invariants.
+    pub fn validate(context: *const AstContext) errors.ContextError!void {
+        const node_count = context.nodes.len;
+        if (node_count == 0) return error.MissingRootNode;
 
-    const token_tags = context.tokens.items(.tag);
-    const token_starts = context.tokens.items(.start);
-    const source_len = context.source.items.len;
-    var prev_start: Ast.ByteOffset = 0;
-    for (token_tags, token_starts, 0..) |tok_tag, tok_start, tok_idx| {
-        if (tok_tag == .eof or tok_start > source_len) return error.InvalidAstInvariant;
-        if (tok_idx != 0 and tok_start < prev_start) return error.InvalidAstInvariant;
-        prev_start = tok_start;
-    }
+        const node_tags = context.nodes.items(.tag);
+        const main_tokens = context.nodes.items(.main_token);
+        const node_data = context.nodes.items(.data);
+        if (node_tags[0] != .root) return error.InvalidRootNode;
+        if (main_tokens[0] != 0) return error.InvalidAstInvariant;
 
-    const bounds: AstBounds = .{
-        .node_count = node_count,
-        .token_count = token_tags.len,
-        .extra = context.extra_data.items,
-    };
-    for (context.declarations.items) |decl_word| try bounds.nodeWord(decl_word);
-    for (1..node_count) |node_index| {
-        try bounds.token(main_tokens[node_index]);
-        try bounds.validateNodeData(node_tags[node_index], node_data[node_index]);
-    }
-}
-
-const DataField = std.meta.FieldEnum(Ast.Node.Data);
-
-const ExtraKind = enum {
-    none,
-    SubRange,
-    GlobalVarDecl,
-    LocalVarDecl,
-    FnProtoOne,
-    FnProto,
-    PtrType,
-    PtrTypeBitRange,
-    ArrayTypeSentinel,
-    Slice,
-    SliceSentinel,
-    If,
-    WhileCont,
-    While,
-    ContainerField,
-    Asm,
-};
-
-const NodeLayout = struct {
-    kind: union(enum) { invalid, none, assign_destructure, data: DataField },
-    extra: ExtraKind = .none,
-};
-
-fn layoutOf(field: DataField) NodeLayout {
-    return .{ .kind = .{ .data = field } };
-}
-
-fn extraLayout(field: DataField, extra: ExtraKind) NodeLayout {
-    return .{ .kind = .{ .data = field }, .extra = extra };
-}
-
-const node_layouts: std.EnumArray(Ast.Node.Tag, NodeLayout) = buildNodeLayouts();
-
-fn baseNodeLayout(tag: Ast.Node.Tag) ?NodeLayout {
-    return switch (tag) {
-        .root => .{ .kind = .invalid },
-        .identifier, .number_literal, .string_literal, .char_literal => .{ .kind = .none },
-        .enum_literal, .anyframe_literal, .unreachable_literal, .error_value => .{ .kind = .none },
-        .optional_type, .deref, .@"errdefer", .@"defer" => layoutOf(.node),
-        .@"suspend", .@"resume", .@"comptime", .@"nosuspend" => layoutOf(.node),
-        .@"return" => layoutOf(.opt_node),
-        .assign, .fn_decl, .array_type, .array_init_one => layoutOf(.node_and_node),
-        .error_union, .@"catch", .array_access, .if_simple => layoutOf(.node_and_node),
-        .while_simple, .for_simple, .slice_open, .switch_range => layoutOf(.node_and_node),
-        .container_field_align => layoutOf(.node_and_node),
-        .simple_var_decl, .fn_proto_simple, .block_two => layoutOf(.opt_node_and_opt_node),
-        .builtin_call_two, .struct_init_dot_two => layoutOf(.opt_node_and_opt_node),
-        .array_init_dot_two, .container_decl_two => layoutOf(.opt_node_and_opt_node),
-        .tagged_union_two => layoutOf(.opt_node_and_opt_node),
-        .aligned_var_decl, .container_field_init, .call_one => layoutOf(.node_and_opt_node),
-        .struct_init_one, .for_range => layoutOf(.node_and_opt_node),
-        .ptr_type_aligned, .ptr_type_sentinel, .switch_case_one => layoutOf(.opt_node_and_node),
-        .grouped_expression, .field_access, .unwrap_optional => layoutOf(.node_and_token),
-        .asm_simple, .asm_input => layoutOf(.node_and_token),
-        .asm_output => layoutOf(.opt_node_and_token),
-        .anyframe_type => layoutOf(.token_and_node),
-        .test_decl => layoutOf(.opt_token_and_node),
-        .error_set_decl, .multiline_string_literal => layoutOf(.token_and_token),
-        .@"break", .@"continue" => layoutOf(.opt_token_and_opt_node),
-        .block, .builtin_call, .struct_init_dot => layoutOf(.extra_range),
-        .array_init_dot, .container_decl, .tagged_union => layoutOf(.extra_range),
-        .fn_proto_multi => extraLayout(.extra_and_opt_node, .SubRange),
-        .global_var_decl => extraLayout(.extra_and_opt_node, .GlobalVarDecl),
-        .local_var_decl => extraLayout(.extra_and_opt_node, .LocalVarDecl),
-        .fn_proto_one => extraLayout(.extra_and_opt_node, .FnProtoOne),
-        .fn_proto => extraLayout(.extra_and_opt_node, .FnProto),
-        .ptr_type => extraLayout(.extra_and_node, .PtrType),
-        .ptr_type_bit_range => extraLayout(.extra_and_node, .PtrTypeBitRange),
-        .switch_case => extraLayout(.extra_and_node, .SubRange),
-        .assign_destructure => .{ .kind = .assign_destructure },
-        .call, .struct_init, .array_init => extraLayout(.node_and_extra, .SubRange),
-        .container_decl_arg, .@"switch" => extraLayout(.node_and_extra, .SubRange),
-        .tagged_union_enum_tag => extraLayout(.node_and_extra, .SubRange),
-        .array_type_sentinel => extraLayout(.node_and_extra, .ArrayTypeSentinel),
-        .slice => extraLayout(.node_and_extra, .Slice),
-        .slice_sentinel => extraLayout(.node_and_extra, .SliceSentinel),
-        .@"if" => extraLayout(.node_and_extra, .If),
-        .while_cont => extraLayout(.node_and_extra, .WhileCont),
-        .@"while" => extraLayout(.node_and_extra, .While),
-        .container_field => extraLayout(.node_and_extra, .ContainerField),
-        .@"asm" => extraLayout(.node_and_extra, .Asm),
-        .@"for" => layoutOf(.@"for"),
-        else => null,
-    };
-}
-
-fn buildNodeLayouts() std.EnumArray(Ast.Node.Tag, NodeLayout) {
-    @setEvalBranchQuota(4_000);
-    var table = std.EnumArray(Ast.Node.Tag, ?NodeLayout).initFill(null);
-    for (@typeInfo(Expression.BinaryOperator).@"enum".field_names) |name|
-        table.set(@field(Ast.Node.Tag, name), layoutOf(.node_and_node));
-    for (@typeInfo(Block.CompoundAssignOperator).@"enum".field_names) |name|
-        table.set(@field(Ast.Node.Tag, "assign_" ++ name), layoutOf(.node_and_node));
-    for (@typeInfo(Expression.UnaryOperator).@"enum".field_names) |name|
-        table.set(@field(Ast.Node.Tag, name), layoutOf(.node));
-    for (std.meta.tags(Ast.Node.Tag)) |tag|
-        if (baseNodeLayout(tag)) |layout| table.set(tag, layout);
-    var resolved: std.EnumArray(Ast.Node.Tag, NodeLayout) = undefined;
-    for (std.meta.tags(Ast.Node.Tag)) |tag| {
-        if (table.get(tag)) |layout| {
-            resolved.set(tag, layout);
-            continue;
+        const token_tags = context.tokens.items(.tag);
+        const token_starts = context.tokens.items(.start);
+        const source_len = context.source.items.len;
+        var prev_start: Ast.ByteOffset = 0;
+        for (token_tags, token_starts, 0..) |tok_tag, tok_start, tok_idx| {
+            if (tok_tag == .eof or tok_start > source_len) return error.InvalidAstInvariant;
+            if (tok_idx != 0 and tok_start < prev_start) return error.InvalidAstInvariant;
+            prev_start = tok_start;
         }
-        const name = @tagName(tag);
-        const base_name: []const u8 = derived_blk: {
-            if (std.mem.startsWith(u8, name, "switch_case_inline"))
-                break :derived_blk "switch_case" ++ name["switch_case_inline".len..];
-            for ([_][]const u8{ "_comma", "_trailing", "_semicolon" }) |suffix| {
-                if (std.mem.endsWith(u8, name, suffix))
-                    break :derived_blk name[0 .. name.len - suffix.len];
-            }
-            @compileError("missing Ast.Node.Tag layout: " ++ name);
+
+        const bounds: AstBounds = .{
+            .node_count = node_count,
+            .token_count = token_tags.len,
+            .extra = context.extra_data.items,
         };
-        resolved.set(tag, table.get(@field(Ast.Node.Tag, base_name)) orelse
-            @compileError("missing base layout: " ++ name));
-    }
-    return resolved;
-}
-
-const AstBounds = struct {
-    node_count: usize,
-    token_count: usize,
-    extra: []const u32,
-
-    fn nodeWord(self: AstBounds, word: u32) errors.ContextError!void {
-        if (word == 0 or word >= self.node_count) return error.InvalidAstInvariant;
-    }
-
-    fn token(self: AstBounds, index: Ast.TokenIndex) errors.ContextError!void {
-        if (index >= self.token_count) return error.InvalidAstInvariant;
-    }
-
-    fn extraSlice(
-        self: AstBounds,
-        extra_index: Ast.ExtraIndex,
-        count: usize,
-    ) errors.ContextError![]const u32 {
-        const start: usize = @backingInt(extra_index);
-        if (start > self.extra.len or count > self.extra.len - start)
-            return error.InvalidAstInvariant;
-        return self.extra[start .. start + count];
-    }
-
-    fn subRange(self: AstBounds, range: Ast.Node.SubRange) errors.ContextError!void {
-        const start: usize = @backingInt(range.start);
-        const end: usize = @backingInt(range.end);
-        if (start > end or end > self.extra.len) return error.InvalidAstInvariant;
-        for (self.extra[start..end]) |word| try self.nodeWord(word);
-    }
-
-    fn validateField(self: AstBounds, value: anytype) errors.ContextError!void {
-        switch (@TypeOf(value)) {
-            Ast.Node.Index => try self.nodeWord(@backingInt(value)),
-            Ast.Node.OptionalIndex => if (value.unwrap()) |idx| try self.nodeWord(@backingInt(idx)),
-            Ast.TokenIndex => try self.token(value),
-            Ast.OptionalTokenIndex => if (value.unwrap()) |idx| try self.token(idx),
-            Ast.Node.SubRange => try self.subRange(value),
-            else => inline for (value) |elem| try self.validateField(elem),
+        for (context.declarations.items) |decl_word| try bounds.nodeWord(decl_word);
+        for (1..node_count) |node_index| {
+            try bounds.token(main_tokens[node_index]);
+            try bounds.validateNodeData(node_tags[node_index], node_data[node_index]);
         }
     }
 
-    fn validateExtra(
-        self: AstBounds,
-        extra_index: Ast.ExtraIndex,
-        kind: ExtraKind,
-    ) errors.ContextError!void {
-        switch (kind) {
-            .none => unreachable,
-            inline else => |active| {
-                const Extra = @field(Ast.Node, @tagName(active));
-                const field_types = @typeInfo(Extra).@"struct".field_types;
-                const words = try self.extraSlice(extra_index, field_types.len);
-                comptime var offset: usize = 0;
-                inline while (offset < field_types.len) {
-                    const FieldType = field_types[offset];
-                    if (FieldType == Ast.ExtraIndex) {
-                        comptime std.debug.assert(offset + 1 < field_types.len and
-                            field_types[offset + 1] == Ast.ExtraIndex);
-                        try self.subRange(.{
-                            .start = @fromBackingInt(words[offset]),
-                            .end = @fromBackingInt(words[offset + 1]),
-                        });
-                        offset += 2;
-                    } else {
-                        const val: FieldType = if (FieldType == Ast.TokenIndex)
-                            words[offset]
-                        else
-                            @fromBackingInt(words[offset]);
-                        try self.validateField(val);
-                        offset += 1;
-                    }
+    const DataField = std.meta.FieldEnum(Ast.Node.Data);
+
+    const ExtraKind = enum {
+        none,
+        SubRange,
+        GlobalVarDecl,
+        LocalVarDecl,
+        FnProtoOne,
+        FnProto,
+        PtrType,
+        PtrTypeBitRange,
+        ArrayTypeSentinel,
+        Slice,
+        SliceSentinel,
+        If,
+        WhileCont,
+        While,
+        ContainerField,
+        Asm,
+    };
+
+    const NodeLayout = struct {
+        kind: union(enum) { invalid, none, assign_destructure, data: DataField },
+        extra: ExtraKind = .none,
+    };
+
+    fn layoutOf(field: DataField) NodeLayout {
+        return .{ .kind = .{ .data = field } };
+    }
+
+    fn extraLayout(field: DataField, extra: ExtraKind) NodeLayout {
+        return .{ .kind = .{ .data = field }, .extra = extra };
+    }
+
+    const node_layouts: std.EnumArray(Ast.Node.Tag, NodeLayout) = buildNodeLayouts();
+
+    fn baseNodeLayout(tag: Ast.Node.Tag) ?NodeLayout {
+        return switch (tag) {
+            .root => .{ .kind = .invalid },
+            .identifier, .number_literal, .string_literal, .char_literal => .{ .kind = .none },
+            .enum_literal,
+            .anyframe_literal,
+            .unreachable_literal,
+            .error_value,
+            => .{ .kind = .none },
+            .optional_type, .deref, .@"errdefer", .@"defer" => layoutOf(.node),
+            .@"suspend", .@"resume", .@"comptime", .@"nosuspend" => layoutOf(.node),
+            .@"return" => layoutOf(.opt_node),
+            .assign, .fn_decl, .array_type, .array_init_one => layoutOf(.node_and_node),
+            .error_union, .@"catch", .array_access, .if_simple => layoutOf(.node_and_node),
+            .while_simple, .for_simple, .slice_open, .switch_range => layoutOf(.node_and_node),
+            .container_field_align => layoutOf(.node_and_node),
+            .simple_var_decl, .fn_proto_simple, .block_two => layoutOf(.opt_node_and_opt_node),
+            .builtin_call_two, .struct_init_dot_two => layoutOf(.opt_node_and_opt_node),
+            .array_init_dot_two, .container_decl_two => layoutOf(.opt_node_and_opt_node),
+            .tagged_union_two => layoutOf(.opt_node_and_opt_node),
+            .aligned_var_decl, .container_field_init, .call_one => layoutOf(.node_and_opt_node),
+            .struct_init_one, .for_range => layoutOf(.node_and_opt_node),
+            .ptr_type_aligned,
+            .ptr_type_sentinel,
+            .switch_case_one,
+            => layoutOf(.opt_node_and_node),
+            .grouped_expression, .field_access, .unwrap_optional => layoutOf(.node_and_token),
+            .asm_simple, .asm_input => layoutOf(.node_and_token),
+            .asm_output => layoutOf(.opt_node_and_token),
+            .anyframe_type => layoutOf(.token_and_node),
+            .test_decl => layoutOf(.opt_token_and_node),
+            .error_set_decl, .multiline_string_literal => layoutOf(.token_and_token),
+            .@"break", .@"continue" => layoutOf(.opt_token_and_opt_node),
+            .block, .builtin_call, .struct_init_dot => layoutOf(.extra_range),
+            .array_init_dot, .container_decl, .tagged_union => layoutOf(.extra_range),
+            .fn_proto_multi => extraLayout(.extra_and_opt_node, .SubRange),
+            .global_var_decl => extraLayout(.extra_and_opt_node, .GlobalVarDecl),
+            .local_var_decl => extraLayout(.extra_and_opt_node, .LocalVarDecl),
+            .fn_proto_one => extraLayout(.extra_and_opt_node, .FnProtoOne),
+            .fn_proto => extraLayout(.extra_and_opt_node, .FnProto),
+            .ptr_type => extraLayout(.extra_and_node, .PtrType),
+            .ptr_type_bit_range => extraLayout(.extra_and_node, .PtrTypeBitRange),
+            .switch_case => extraLayout(.extra_and_node, .SubRange),
+            .assign_destructure => .{ .kind = .assign_destructure },
+            .call, .struct_init, .array_init => extraLayout(.node_and_extra, .SubRange),
+            .container_decl_arg, .@"switch" => extraLayout(.node_and_extra, .SubRange),
+            .tagged_union_enum_tag => extraLayout(.node_and_extra, .SubRange),
+            .array_type_sentinel => extraLayout(.node_and_extra, .ArrayTypeSentinel),
+            .slice => extraLayout(.node_and_extra, .Slice),
+            .slice_sentinel => extraLayout(.node_and_extra, .SliceSentinel),
+            .@"if" => extraLayout(.node_and_extra, .If),
+            .while_cont => extraLayout(.node_and_extra, .WhileCont),
+            .@"while" => extraLayout(.node_and_extra, .While),
+            .container_field => extraLayout(.node_and_extra, .ContainerField),
+            .@"asm" => extraLayout(.node_and_extra, .Asm),
+            .@"for" => layoutOf(.@"for"),
+            else => null,
+        };
+    }
+
+    fn buildNodeLayouts() std.EnumArray(Ast.Node.Tag, NodeLayout) {
+        @setEvalBranchQuota(4_000);
+        var table = std.EnumArray(Ast.Node.Tag, ?NodeLayout).initFill(null);
+        for (@typeInfo(Expression.BinaryOperator).@"enum".field_names) |name|
+            table.set(@field(Ast.Node.Tag, name), layoutOf(.node_and_node));
+        for (@typeInfo(Block.CompoundAssignOperator).@"enum".field_names) |name|
+            table.set(@field(Ast.Node.Tag, "assign_" ++ name), layoutOf(.node_and_node));
+        for (@typeInfo(Expression.UnaryOperator).@"enum".field_names) |name|
+            table.set(@field(Ast.Node.Tag, name), layoutOf(.node));
+        for (std.meta.tags(Ast.Node.Tag)) |tag|
+            if (baseNodeLayout(tag)) |layout| table.set(tag, layout);
+        var resolved: std.EnumArray(Ast.Node.Tag, NodeLayout) = undefined;
+        for (std.meta.tags(Ast.Node.Tag)) |tag| {
+            if (table.get(tag)) |layout| {
+                resolved.set(tag, layout);
+                continue;
+            }
+            const name = @tagName(tag);
+            const base_name: []const u8 = derived_blk: {
+                if (std.mem.startsWith(u8, name, "switch_case_inline"))
+                    break :derived_blk "switch_case" ++ name["switch_case_inline".len..];
+                for ([_][]const u8{ "_comma", "_trailing", "_semicolon" }) |suffix| {
+                    if (std.mem.endsWith(u8, name, suffix))
+                        break :derived_blk name[0 .. name.len - suffix.len];
                 }
-            },
+                @compileError("missing Ast.Node.Tag layout: " ++ name);
+            };
+            resolved.set(tag, table.get(@field(Ast.Node.Tag, base_name)) orelse
+                @compileError("missing base layout: " ++ name));
         }
+        return resolved;
     }
 
-    fn validateNodeData(
-        self: AstBounds,
-        tag: Ast.Node.Tag,
-        data: Ast.Node.Data,
-    ) errors.ContextError!void {
-        const layout = node_layouts.get(tag);
-        switch (layout.kind) {
-            .invalid => return error.InvalidAstInvariant,
-            .none => {},
-            .assign_destructure => {
-                const extra_index, const value_expr = data.extra_and_node;
-                const count_word = (try self.extraSlice(extra_index, 1))[0];
-                if (count_word == 0) return error.InvalidAstInvariant;
-                const start: Ast.ExtraIndex = @fromBackingInt(@backingInt(extra_index) + 1);
-                for (try self.extraSlice(start, count_word)) |word| try self.nodeWord(word);
-                try self.validateField(value_expr);
-            },
-            .data => |field| switch (field) {
-                .token_and_token => {
-                    try self.validateField(data.token_and_token);
-                    if (data.token_and_token[0] > data.token_and_token[1])
-                        return error.InvalidAstInvariant;
-                },
-                inline .extra_and_opt_node, .extra_and_node => |active| {
-                    const extra_index, const node = @field(data, @tagName(active));
-                    try self.validateExtra(extra_index, layout.extra);
-                    try self.validateField(node);
-                },
-                .node_and_extra => {
-                    try self.validateField(data.node_and_extra[0]);
-                    try self.validateExtra(data.node_and_extra[1], layout.extra);
-                },
-                .@"for" => {
-                    const extra_index, const for_info = data.@"for";
-                    if (for_info.inputs == 0) return error.InvalidAstInvariant;
-                    const count = @as(usize, for_info.inputs) + 1 + @intFromBool(for_info.has_else);
-                    for (try self.extraSlice(extra_index, count)) |word| try self.nodeWord(word);
-                },
-                inline else => |active| try self.validateField(@field(data, @tagName(active))),
-            },
+    const AstBounds = struct {
+        node_count: usize,
+        token_count: usize,
+        extra: []const u32,
+
+        fn nodeWord(self: AstBounds, word: u32) errors.ContextError!void {
+            if (word == 0 or word >= self.node_count) return error.InvalidAstInvariant;
         }
-    }
+
+        fn token(self: AstBounds, index: Ast.TokenIndex) errors.ContextError!void {
+            if (index >= self.token_count) return error.InvalidAstInvariant;
+        }
+
+        fn extraSlice(
+            self: AstBounds,
+            extra_index: Ast.ExtraIndex,
+            count: usize,
+        ) errors.ContextError![]const u32 {
+            const start: usize = @backingInt(extra_index);
+            if (start > self.extra.len or count > self.extra.len - start)
+                return error.InvalidAstInvariant;
+            return self.extra[start .. start + count];
+        }
+
+        fn subRange(self: AstBounds, range: Ast.Node.SubRange) errors.ContextError!void {
+            const start: usize = @backingInt(range.start);
+            const end: usize = @backingInt(range.end);
+            if (start > end or end > self.extra.len) return error.InvalidAstInvariant;
+            for (self.extra[start..end]) |word| try self.nodeWord(word);
+        }
+
+        fn validateField(self: AstBounds, value: anytype) errors.ContextError!void {
+            switch (@TypeOf(value)) {
+                Ast.Node.Index => try self.nodeWord(@backingInt(value)),
+                Ast.Node.OptionalIndex => if (value.unwrap()) |idx|
+                    try self.nodeWord(@backingInt(idx)),
+                Ast.TokenIndex => try self.token(value),
+                Ast.OptionalTokenIndex => if (value.unwrap()) |idx| try self.token(idx),
+                Ast.Node.SubRange => try self.subRange(value),
+                else => inline for (value) |elem| try self.validateField(elem),
+            }
+        }
+
+        fn validateExtra(
+            self: AstBounds,
+            extra_index: Ast.ExtraIndex,
+            kind: ExtraKind,
+        ) errors.ContextError!void {
+            switch (kind) {
+                .none => unreachable,
+                inline else => |active| {
+                    const Extra = @field(Ast.Node, @tagName(active));
+                    const field_types = @typeInfo(Extra).@"struct".field_types;
+                    const words = try self.extraSlice(extra_index, field_types.len);
+                    comptime var offset: usize = 0;
+                    inline while (offset < field_types.len) {
+                        const FieldType = field_types[offset];
+                        if (FieldType == Ast.ExtraIndex) {
+                            comptime std.debug.assert(offset + 1 < field_types.len and
+                                field_types[offset + 1] == Ast.ExtraIndex);
+                            try self.subRange(.{
+                                .start = @fromBackingInt(words[offset]),
+                                .end = @fromBackingInt(words[offset + 1]),
+                            });
+                            offset += 2;
+                        } else {
+                            const val: FieldType = if (FieldType == Ast.TokenIndex)
+                                words[offset]
+                            else
+                                @fromBackingInt(words[offset]);
+                            try self.validateField(val);
+                            offset += 1;
+                        }
+                    }
+                },
+            }
+        }
+
+        fn validateNodeData(
+            self: AstBounds,
+            tag: Ast.Node.Tag,
+            data: Ast.Node.Data,
+        ) errors.ContextError!void {
+            const layout = node_layouts.get(tag);
+            switch (layout.kind) {
+                .invalid => return error.InvalidAstInvariant,
+                .none => {},
+                .assign_destructure => {
+                    const extra_index, const value_expr = data.extra_and_node;
+                    const count_word = (try self.extraSlice(extra_index, 1))[0];
+                    if (count_word == 0) return error.InvalidAstInvariant;
+                    const start: Ast.ExtraIndex = @fromBackingInt(@backingInt(extra_index) + 1);
+                    for (try self.extraSlice(start, count_word)) |word| try self.nodeWord(word);
+                    try self.validateField(value_expr);
+                },
+                .data => |field| switch (field) {
+                    .token_and_token => {
+                        try self.validateField(data.token_and_token);
+                        if (data.token_and_token[0] > data.token_and_token[1])
+                            return error.InvalidAstInvariant;
+                    },
+                    inline .extra_and_opt_node, .extra_and_node => |active| {
+                        const extra_index, const node = @field(data, @tagName(active));
+                        try self.validateExtra(extra_index, layout.extra);
+                        try self.validateField(node);
+                    },
+                    .node_and_extra => {
+                        try self.validateField(data.node_and_extra[0]);
+                        try self.validateExtra(data.node_and_extra[1], layout.extra);
+                    },
+                    .@"for" => {
+                        const extra_index, const for_info = data.@"for";
+                        if (for_info.inputs == 0) return error.InvalidAstInvariant;
+                        const count = @as(usize, for_info.inputs) + 1 +
+                            @intFromBool(for_info.has_else);
+                        for (try self.extraSlice(extra_index, count)) |word|
+                            try self.nodeWord(word);
+                    },
+                    inline else => |active| try self.validateField(@field(data, @tagName(active))),
+                },
+            }
+        }
+    };
 };
 
 const SubtreeMetrics = struct {

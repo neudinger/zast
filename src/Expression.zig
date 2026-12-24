@@ -136,23 +136,42 @@ pub fn emitGroupedIf(
             if (kind == .enum_literal) try out.syntax(.period);
             return out.addNode(tag, try out.token(@field(Token.Tag, syn), text), undefined);
         },
-        inline .unary, .optional_type, .@"comptime" => |payload, kind| {
-            const tok_tag: Token.Tag, const node_tag: Ast.Node.Tag = switch (kind) {
-                .unary => .{ payload.operator.tokenTag(), astNodeTag(payload.operator) },
-                .optional_type => .{ .question_mark, .optional_type },
-                .@"comptime" => .{ .keyword_comptime, .@"comptime" },
-                else => unreachable,
-            };
-            const operand = if (kind == .unary) payload.operand.* else payload.*;
-            const floor: Expression.Precedence = switch (kind) {
-                .optional_type => .type_prefix,
-                .@"comptime" => Expression.Precedence.lowest,
-                else => .prefix,
-            };
-            const op_tok = try out.token(tok_tag, null);
-            const inner = try emitAtPrecedence(operand, out, floor);
-            return out.addNode(node_tag, op_tok, .{ .node = inner });
-        },
+        .array_type,
+        .pointer_type,
+        .error_set_type,
+        .error_union_type,
+        => return emitTypeConstructor(expression, out),
+        .unary,
+        .optional_type,
+        .@"comptime",
+        .binary,
+        .@"catch",
+        => return emitOperator(expression, out),
+        .field_access,
+        .unwrap_optional,
+        .deref,
+        .array_access,
+        .slice,
+        => return emitAccess(expression, out),
+        .struct_init,
+        .array_init,
+        .call,
+        .builtin_call,
+        => return emitInvocationOrInit(expression, out),
+        inline .@"if", .@"switch" => |ptr| return ControlFlow.emit(ptr.*, out),
+        .block => |ptr| return ptr.emit(out),
+        inline .@"return", .@"break", .@"continue" => |payload, kind| return emitJump(
+            out,
+            @field(JumpKind, @tagName(kind)),
+            if (kind == .@"return") null else payload.label,
+            if (kind == .@"return") (if (payload) |val| val.* else null) else payload.value,
+        ),
+        .grouped => unreachable, // Handled before the switch.
+    }
+}
+
+fn emitTypeConstructor(expression: Expression, out: Emitter) errors.EmitError!NodeIndex {
+    return switch (expression) {
         .array_type => |array| {
             const open = try out.token(.l_bracket, null);
             const len = try emit(array.length.*, out);
@@ -214,6 +233,29 @@ pub fn emitGroupedIf(
             const rhs = try emitTypeExpression(err_union.payload_type.*, out);
             return out.addNode(.error_union, op_tok, .{ .node_and_node = .{ lhs, rhs } });
         },
+        else => unreachable,
+    };
+}
+
+fn emitOperator(expression: Expression, out: Emitter) errors.EmitError!NodeIndex {
+    return switch (expression) {
+        inline .unary, .optional_type, .@"comptime" => |payload, kind| {
+            const tok_tag: Token.Tag, const node_tag: Ast.Node.Tag = switch (kind) {
+                .unary => .{ payload.operator.tokenTag(), astNodeTag(payload.operator) },
+                .optional_type => .{ .question_mark, .optional_type },
+                .@"comptime" => .{ .keyword_comptime, .@"comptime" },
+                else => unreachable,
+            };
+            const operand = if (kind == .unary) payload.operand.* else payload.*;
+            const floor: Expression.Precedence = switch (kind) {
+                .optional_type => .type_prefix,
+                .@"comptime" => Expression.Precedence.lowest,
+                else => .prefix,
+            };
+            const op_tok = try out.token(tok_tag, null);
+            const inner = try emitAtPrecedence(operand, out, floor);
+            return out.addNode(node_tag, op_tok, .{ .node = inner });
+        },
         inline .binary, .@"catch" => |ops, kind| {
             const is_unwrap = kind == .@"catch" or (kind == .binary and ops.operator == .@"orelse");
             const tok_tag: Token.Tag, const node_tag: Ast.Node.Tag = if (kind == .@"catch")
@@ -230,6 +272,12 @@ pub fn emitGroupedIf(
             const rhs = try emitGroupedIf(ops.right.*, out, group_rhs);
             return out.addNode(node_tag, op_tok, .{ .node_and_node = .{ lhs, rhs } });
         },
+        else => unreachable,
+    };
+}
+
+fn emitAccess(expression: Expression, out: Emitter) errors.EmitError!NodeIndex {
+    return switch (expression) {
         inline .field_access, .unwrap_optional, .deref => |payload, kind| {
             const base = try emitAtPrecedence(
                 if (kind == .field_access) payload.base.* else payload.*,
@@ -281,6 +329,12 @@ pub fn emitGroupedIf(
             }
             return out.addNode(.slice_open, open, .{ .node_and_node = .{ base, first } });
         },
+        else => unreachable,
+    };
+}
+
+fn emitInvocationOrInit(expression: Expression, out: Emitter) errors.EmitError!NodeIndex {
+    return switch (expression) {
         inline .struct_init, .array_init => |init_desc, kind| {
             const type_node: ?Ast.Node.Index = if (init_desc.type_expression) |type_expr|
                 try emitTypeExpression(type_expr.*, out)
@@ -340,16 +394,8 @@ pub fn emitGroupedIf(
                 return children.finishDirect(out, main, .builtin_call_two, .builtin_call);
             return children.finishWithNode(out, main, callee.?, .call_one, .call, false);
         },
-        inline .@"if", .@"switch" => |ptr| return ControlFlow.emit(ptr.*, out),
-        .block => |ptr| return ptr.emit(out),
-        inline .@"return", .@"break", .@"continue" => |payload, kind| return emitJump(
-            out,
-            @field(JumpKind, @tagName(kind)),
-            if (kind == .@"return") null else payload.label,
-            if (kind == .@"return") (if (payload) |val| val.* else null) else payload.value,
-        ),
-        .grouped => unreachable, // Handled before the switch.
-    }
+        else => unreachable,
+    };
 }
 
 /// Return the Zig token tag for a binary operator.
