@@ -51,6 +51,9 @@ pub const ContextError = IndexError || error{
 pub const DeclarationError = error{
     /// `is_comptime = true` was used on a `const` binding or outside a private local `var`.
     InvalidComptimeDeclaration,
+    /// A declaration uses an invalid modifier, clause, initializer, local/global qualifier,
+    /// doc comment on a local binding, or labeled `test` block.
+    InvalidDeclaration,
 };
 
 /// Function descriptor validation and parameter-count consistency errors.
@@ -78,6 +81,8 @@ pub const ContainerError = DeclarationError || FunctionError || error{
     NonContiguousFields,
     /// A struct specifies a non-null `backing_type` when `layout != .@"packed"`.
     UnexpectedBackingType,
+    /// A container field uses `comptime` on a non-struct or `align` on an enum or untyped field.
+    InvalidFieldQualifier,
 };
 
 /// Control-flow descriptor validation failures reported before control-flow syntax is emitted.

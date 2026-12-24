@@ -72,6 +72,7 @@ const Expression = @import("Expression.zig").Expression;
 const Field = @import("Field.zig");
 const FunctionDeclaration = @import("FunctionDeclaration.zig");
 const Literal = @import("Literal.zig");
+const token_check = @import("token_check.zig");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const Diagnostic = Diagnostics.Diagnostic;
@@ -163,7 +164,11 @@ pub fn validate(
         else => raw_ptr,
     };
     _ = switch (@typeInfo(@TypeOf(target_ptr)).pointer.child) {
-        Declaration, Container, FunctionDeclaration => try validator.visitValue(target_ptr, 0),
+        Declaration,
+        Declaration.Test,
+        Container,
+        FunctionDeclaration,
+        => try validator.visitValue(target_ptr, 0),
         Expression, Block => if (options.declaration_name != null)
             try validator.visitOpaque(0)
         else
@@ -627,6 +632,13 @@ const Validator = struct {
         };
     }
 
+    fn checkDocComment(self: *Validator, text: ?[]const u8) CheckError!void {
+        if (!self.options.validate_token_spellings) return;
+        descriptor_check.docComment(text) catch |err| {
+            return self.fail(&.{.{ .slot = "doc_comment" }}, err);
+        };
+    }
+
     fn mergeChild(
         self: *Validator,
         metrics: *SubtreeMetrics,
@@ -677,7 +689,11 @@ const Validator = struct {
             const field_val = @field(value, field_name);
             const FieldType = @TypeOf(field_val);
             const slot = comptime slotName(ParentType, prefix, field_name);
-            if (FieldType == []const u8 or FieldType == ?[]const u8) {
+            if (comptime std.mem.eql(u8, field_name, "doc_comment")) {
+                try self.checkDocComment(field_val);
+            } else if (FieldType == Declaration.Modifier) {
+                // Validated in visitDeclaration.
+            } else if (FieldType == []const u8 or FieldType == ?[]const u8) {
                 const role = comptime descriptor_check.stringFieldRole(ParentType, field_name);
                 try self.checkName(&.{.{ .slot = slot }}, role, field_val);
             } else if (FieldType == ControlFlow.Capture or FieldType == ?ControlFlow.Capture) {
@@ -765,6 +781,11 @@ const Validator = struct {
                 .field => |field| {
                     slice_metrics.merge(try self.visitField(field, index, child_depth), 0);
                 },
+                .@"test" => |test_item| {
+                    try self.pushPath(.{ .indexed = .{ "members", index } });
+                    defer self.popPath();
+                    slice_metrics.merge(try self.visitTest(test_item, child_depth), 0);
+                },
                 inline .function, .declaration => |entry| {
                     const seg: Segment = .{ .indexed = .{ "members", index } };
                     try self.checkName(&.{seg}, .binding, entry.name);
@@ -817,6 +838,7 @@ const Validator = struct {
         return switch (ValueType) {
             Expression => self.visitExpr(value, depth),
             Declaration => self.visitDeclaration(value, false, depth),
+            Declaration.Test => self.visitTest(value, depth),
             Block, Block.Assignment, Block.Jump, ControlFlow.SwitchProng => struct_blk: {
                 try self.enterDepth(depth);
                 const has_label = @hasField(ValueType, "label");
@@ -865,13 +887,38 @@ const Validator = struct {
         depth: usize,
     ) CheckError!SubtreeMetrics {
         try self.enterDepth(depth);
-        try descriptor_check.comptimeDeclaration(decl, allow_local, .private, self);
+        try descriptor_check.declaration(decl, allow_local, .private, self);
+        if (self.options.validate_token_spellings) {
+            descriptor_check.externLibrary(decl.modifier, true) catch |err|
+                return self.fail(&.{.{ .slot = "modifier.extern" }}, err);
+        }
         return self.visitNodeStruct("", false, decl, depth);
+    }
+
+    fn visitTest(
+        self: *Validator,
+        test_decl: Declaration.Test,
+        depth: usize,
+    ) CheckError!SubtreeMetrics {
+        try self.enterDepth(depth);
+        try descriptor_check.testDeclaration(test_decl, self);
+        switch (test_decl.name) {
+            .none => {},
+            .string => |text| if (self.options.validate_token_spellings) {
+                Literal.validateStringLiteral(text) catch |err|
+                    return self.fail(&.{.{ .slot = "name" }}, err);
+            },
+            .identifier => |ident| try self.checkName(&.{.{ .slot = "name" }}, .identifier, ident),
+        }
+        var metrics = try self.beginNode(1);
+        try self.mergeChild(&metrics, "body", test_decl.body, depth);
+        return metrics;
     }
 
     fn visitContainer(self: *Validator, desc: Container, depth: usize) CheckError!SubtreeMetrics {
         try self.enterDepth(depth);
         try descriptor_check.container(desc, self);
+        try self.checkDocComment(desc.doc_comment);
         const is_non_exhaustive = desc.kind == .@"enum" and desc.kind.@"enum".non_exhaustive;
         var metrics = try self.beginNode(1 + @as(usize, @intFromBool(is_non_exhaustive)));
         switch (desc.kind) {
@@ -902,7 +949,9 @@ const Validator = struct {
         var metrics = try self.beginNode(1);
         try self.pushPath(descriptor_check.namedOrIndexed("field", "fields", field.name, index));
         defer self.popPath();
+        try self.checkDocComment(field.doc_comment);
         try self.mergeChild(&metrics, "type_expression", field.type_expression, depth);
+        try self.mergeChild(&metrics, "alignment", field.alignment, depth);
         try self.mergeChild(&metrics, "value", field.value, depth);
         return metrics;
     }
@@ -927,6 +976,7 @@ const Validator = struct {
     ) CheckError!SubtreeMetrics {
         try self.enterDepth(depth);
         try descriptor_check.functionHeader(&function, is_named, self);
+        try self.checkDocComment(function.doc_comment);
         if (self.options.validate_token_spellings) {
             descriptor_check.externLibrary(function.modifier, true) catch |err|
                 return self.fail(&.{.{ .slot = "modifier.extern" }}, err);
@@ -938,7 +988,13 @@ const Validator = struct {
         const cost: usize = if (!is_named or function.modifier == .@"extern") 1 else 2;
         var metrics = try self.beginNode(cost);
         try self.mergeSlice(&metrics, function.parameters, .element, depth);
-        inline for (.{ "alignment", "calling_convention", "return_type" }) |slot| {
+        inline for (.{
+            "alignment",
+            "addrspace",
+            "linksection",
+            "calling_convention",
+            "return_type",
+        }) |slot| {
             try self.mergeChild(&metrics, slot, @field(function, slot), depth);
         }
         if (is_named and function.modifier != .@"extern")
@@ -1027,7 +1083,20 @@ const Validator = struct {
                     check catch |err| return self.fail(&.{}, err);
                 }
             },
-            .identifier, .enum_literal => |name| try self.checkName(&.{}, .identifier, name),
+            .unreachable_literal => {},
+            .identifier,
+            .enum_literal,
+            .error_value,
+            => |name| try self.checkName(&.{}, .identifier, name),
+            .multiline_string_literal => |lines| if (self.options.validate_token_spellings) {
+                if (lines.len == 0) return self.fail(&.{}, error.InvalidLiteral);
+                for (lines, 0..) |line, idx| {
+                    if (!token_check.validateMultilineLine(line)) {
+                        const seg: Segment = .{ .indexed = .{ "multiline_string_literal", idx } };
+                        return self.fail(&.{seg}, error.InvalidLiteral);
+                    }
+                }
+            },
             .error_set_type => |names| for (names, 0..) |err_name, index| {
                 const seg: Segment = .{ .indexed = .{ "error_set", index } };
                 try self.checkName(&.{seg}, .identifier, err_name);

@@ -89,10 +89,16 @@ const expr_mod = @import("Expression.zig");
 const Expression = expr_mod.Expression;
 const Ast = std.zig.Ast;
 
+/// Optional `///` doc-comment text (without leading `///`), emitted before the field.
+doc_comment: ?[]const u8 = null,
+/// When `true`, emit `comptime` before the field name (valid only on `struct` fields).
+is_comptime: bool = false,
 /// Complete Zig identifier spelling, borrowed until emission finishes.
 name: []const u8,
 /// Optional `: T`; enum fields should leave this `null`.
 type_expression: ?Expression = null,
+/// Optional `align(expr)` qualifier emitted after `: T` (valid on typed struct/union fields).
+alignment: ?Expression = null,
 /// Optional `= expression`; enum tag value or a struct field's default value.
 value: ?Expression = null,
 
@@ -106,15 +112,28 @@ value: ?Expression = null,
 /// Uses the context's allocator; allocation and child type errors propagate
 /// and may leave partial output on failure.
 pub fn emit(field: @This(), out: AstContext.Emitter) errors.EmitError!Ast.Node.Index {
+    try out.docComment(.doc_comment, field.doc_comment);
+    if (field.is_comptime) try out.syntax(.keyword_comptime);
     const field_token = try out.token(.identifier, field.name);
     const type_node = if (field.type_expression) |type_expr| type_blk: {
         try out.syntax(.colon);
         break :type_blk try expr_mod.emitTypeExpression(type_expr, out);
     } else try out.addNode(.identifier, field_token, undefined);
+    const align_node = try expr_mod.emitClause(out, field.alignment, .keyword_align);
     const val = try expr_mod.emitOpt(out, field.value, .{ .prefix = &.{.equal} });
-    const node = try out.addNode(.container_field_init, field_token, .{
-        .node_and_opt_node = .{ type_node, val },
-    });
+    const node = if (align_node == .none)
+        try out.addNode(.container_field_init, field_token, .{
+            .node_and_opt_node = .{ type_node, val },
+        })
+    else if (val == .none)
+        try out.addNode(.container_field_align, field_token, .{
+            .node_and_node = .{ type_node, align_node.unwrap().? },
+        })
+    else
+        try out.addNodeWithExtra(.container_field, field_token, type_node, Ast.Node.ContainerField{
+            .align_expr = align_node.unwrap().?,
+            .value_expr = val.unwrap().?,
+        }, .node_and_extra);
     try out.syntax(.comma);
     return node;
 }

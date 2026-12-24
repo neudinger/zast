@@ -155,11 +155,14 @@ pub const Member = union(enum) {
     function: Named(*const FunctionDeclaration),
     /// A namespace `const`/`var` declaration, including nested type aliases.
     declaration: Named(Declaration),
+    /// A nested `test` block inside this container.
+    @"test": Declaration.Test,
 
     /// Emit a member and return its node without root registration.
     pub fn emit(member: Member, out: Emitter) errors.EmitError!Ast.Node.Index {
         return switch (member) {
             .field => |field| field.emit(out),
+            .@"test" => |item| item.emitNode(out),
             inline .function, .declaration => |bind| bind.declaration.emitNode(
                 out,
                 bind.name,
@@ -169,6 +172,8 @@ pub const Member = union(enum) {
     }
 };
 
+/// Optional `//!` container doc-comment text (without leading `//!`), emitted inside `{`.
+doc_comment: ?[]const u8 = null,
 /// Container kind (`struct`, `union`, or `enum`) and header options.
 kind: Kind,
 /// Borrowed ordered members. For structs, all `.field` members must be contiguous.
@@ -243,12 +248,14 @@ pub fn emitType(self: *const Self, out: Emitter) errors.EmitError!Ast.Node.Index
     const trailing_separator = non_exhaustive or (self.members.len != 0 and
         switch (self.members[self.members.len - 1]) {
             .field, .declaration => true,
+            .@"test" => false,
             .function => |func| func.declaration.modifier == .@"extern",
         });
     const trailing_offset: usize = @intFromBool(trailing_separator);
     var children = try ChildNodes.init(out, member_count, 0);
 
     try out.syntax(.l_brace);
+    try out.docComment(.container_doc_comment, self.doc_comment);
     for (self.members) |member| {
         children.appendAssumeCapacity(out, try member.emit(out));
     }

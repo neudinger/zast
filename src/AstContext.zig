@@ -91,6 +91,7 @@ const expr_mod = @import("Expression.zig");
 const Expression = expr_mod.Expression;
 const Field = @import("Field.zig");
 const FunctionDeclaration = @import("FunctionDeclaration.zig");
+const token_check = @import("token_check.zig");
 const Validation = @import("Validation.zig");
 const Ast = std.zig.Ast;
 const Token = std.zig.Token;
@@ -517,6 +518,7 @@ pub fn emitNode(
     return switch (Unwrap(@TypeOf(item))) {
         Expression => expr_mod.emit(deref(item), out),
         Block, Block.Statement, Block.Assignment, Field, Container.Member => deref(item).emit(out),
+        Declaration.Test => deref(item).emitNode(out),
         ControlFlow.If,
         ControlFlow.IfExpression,
         ControlFlow.For,
@@ -525,6 +527,43 @@ pub fn emitNode(
         => ControlFlow.emit(deref(item), out),
         else => @compileError("unsupported emitNode type: " ++ @typeName(@TypeOf(item))),
     };
+}
+
+/// Emit one top-level `//!` container doc-comment block into the file source.
+///
+/// Validates `text` via `token_check.validateDocComment` before writing tokens,
+/// returning `error.InvalidLiteral` if any byte is not `'\n'` or a valid line-text byte.
+pub fn emitContainerDoc(
+    context: *Self,
+    allocator: Allocator,
+    text: []const u8,
+) (Allocator.Error || Error || errors.LiteralError)!void {
+    if (!token_check.validateDocComment(text)) return error.InvalidLiteral;
+    try context.emitter(allocator).docComment(.container_doc_comment, text);
+}
+
+/// Emit one top-level `test` declaration and register it at file root without preflight validation.
+pub fn emitTest(
+    context: *Self,
+    allocator: Allocator,
+    test_decl: Declaration.Test,
+) errors.EmitError!void {
+    return test_decl.emitRoot(context.emitter(allocator));
+}
+
+/// Validate with default `Validation.Options` and emit one top-level `test` declaration.
+///
+/// Readiness and preflight validation run before any buffer writes; failures there leave
+/// `state` and buffers untouched. Mid-emission failures poison `state` to `.failed`.
+pub fn emitCheckedTest(
+    context: *Self,
+    allocator: Allocator,
+    test_decl: Declaration.Test,
+) (Allocator.Error || errors.Error)!void {
+    try context.validateReady();
+    _ = try Validation.validate(allocator, test_decl, .{}, null);
+    errdefer context.state = .failed;
+    try context.emitTest(allocator, test_decl);
 }
 
 fn recordDeclDiagnostic(
@@ -849,6 +888,47 @@ pub const Emitter = struct {
     /// Emit a single optional capture (`|name|` or `|*name|`) when non-null.
     pub fn optCapture(self: Emitter, maybe_item: anytype) ResultError!void {
         if (maybe_item) |item| try self.captures(&[_]@TypeOf(item){item});
+    }
+
+    /// Append a line-terminated token (`prefix` + `body` + `'\n'`, no trailing space).
+    ///
+    /// Used for `///`, `//!`, and `\\` multiline string literal line tokens.
+    pub fn lineToken(
+        self: Emitter,
+        tag: Token.Tag,
+        prefix: []const u8,
+        body: []const u8,
+    ) ResultError!Ast.TokenIndex {
+        try self.context.ensureTokenWritable();
+        const token_end = try checkedEnd(self.context.tokens.len, 1, max_token_count);
+        const src_len = self.context.source.items.len;
+        const lead_nl: usize = @intFromBool(
+            src_len != 0 and self.context.source.items[src_len - 1] != '\n',
+        );
+        const total_len = lead_nl + prefix.len + body.len;
+        _ = try checkedSourceEnd(src_len, total_len, tag);
+        try self.context.source.ensureUnusedCapacity(self.allocator, total_len + 1);
+        const start: Ast.ByteOffset = @intCast(src_len + lead_nl);
+        try self.context.tokens.append(self.allocator, .{ .tag = tag, .start = start });
+        if (lead_nl != 0) self.context.source.appendAssumeCapacity('\n');
+        self.context.source.appendSliceAssumeCapacity(prefix);
+        self.context.source.appendSliceAssumeCapacity(body);
+        self.context.source.appendAssumeCapacity('\n');
+        return token_end - 1;
+    }
+
+    /// Emit `///` (`.doc_comment`) or `//!` (`.container_doc_comment`) when `text` is non-null.
+    pub fn docComment(
+        self: Emitter,
+        comptime tag: Token.Tag,
+        text: ?[]const u8,
+    ) ResultError!void {
+        const content = text orelse return;
+        const base = if (tag == .container_doc_comment) "//!" else "///";
+        var lines = std.mem.splitScalar(u8, content, '\n');
+        while (lines.next()) |line| {
+            _ = try self.lineToken(tag, if (line.len == 0) base else base ++ " ", line);
+        }
     }
 };
 

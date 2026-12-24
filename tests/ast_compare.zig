@@ -246,7 +246,6 @@ const CanonicalWriter = struct {
             .@"suspend",
             .@"resume",
             .@"nosuspend",
-            .multiline_string_literal,
             .asm_simple,
             .@"asm",
             .asm_output,
@@ -325,6 +324,14 @@ const CanonicalWriter = struct {
                 return self.writeRecord(@tagName(tag), &.{
                     .{ .text = self.tree.tokenSlice(self.tree.nodeMainToken(node)) },
                 });
+            },
+            .multiline_string_literal => {
+                const first_tok, const last_tok = self.tree.nodeData(node).token_and_token;
+                try self.writer.writeAll("(multiline_string_literal [");
+                for (first_tok..last_tok + 1) |tok_idx| {
+                    try self.writeText(self.tree.tokenSlice(@intCast(tok_idx)));
+                }
+                return self.writer.writeAll("])");
             },
             .bool_not,
             .negation,

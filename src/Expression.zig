@@ -121,6 +121,30 @@ pub fn emitGroupedIf(
             out.context,
         ),
         inline .container, .function_type => |desc| return desc.emitType(out),
+        .unreachable_literal => return out.addNode(
+            .unreachable_literal,
+            try out.token(.keyword_unreachable, null),
+            undefined,
+        ),
+        .error_value => |name| {
+            const main = try out.token(.keyword_error, null);
+            try out.syntax(.period);
+            _ = try out.token(.identifier, name);
+            return out.addNode(.error_value, main, undefined);
+        },
+        .multiline_string_literal => |lines| {
+            if (lines.len == 0) return error.InvalidAstInvariant;
+            var first: Ast.TokenIndex = undefined;
+            var last: Ast.TokenIndex = undefined;
+            for (lines, 0..) |line, idx| {
+                const tok = try out.lineToken(.multiline_string_literal_line, "\\\\", line);
+                if (idx == 0) first = tok;
+                last = tok;
+            }
+            return out.addNode(.multiline_string_literal, first, .{
+                .token_and_token = .{ first, last },
+            });
+        },
         inline .identifier,
         .enum_literal,
         .integer_literal,
@@ -202,14 +226,15 @@ fn emitTypeConstructor(expression: Expression, out: Emitter) errors.EmitError!No
             }
             if (desc.is_allowzero) try out.syntax(.keyword_allowzero);
             const align_node = try emitClause(out, desc.alignment, .keyword_align);
+            const addrspace_node = try emitClause(out, desc.@"addrspace", .keyword_addrspace);
             if (desc.is_const) try out.syntax(.keyword_const);
             if (desc.is_volatile) try out.syntax(.keyword_volatile);
             const child = try emitTypeExpression(desc.child_type.*, out);
-            if (sent != .none and align_node != .none) {
+            if (addrspace_node != .none or (sent != .none and align_node != .none)) {
                 const extra: Ast.Node.PtrType = .{
                     .sentinel = sent,
                     .align_node = align_node,
-                    .addrspace_node = .none,
+                    .addrspace_node = addrspace_node,
                 };
                 return out.addNodeWithExtra(.ptr_type, main, child, extra, .extra_and_node);
             }
@@ -853,6 +878,12 @@ pub const Expression = union(enum) {
     string_literal: []const u8,
     /// Complete Zig character spelling, e.g. `.char_literal = "'x'"`.
     char_literal: []const u8,
+    /// Non-empty slice of raw line contents emitted as `\\line` tokens.
+    multiline_string_literal: []const []const u8,
+    /// Error value `error.Name`; supply the identifier spelling without `error.`.
+    error_value: []const u8,
+    /// The `unreachable` expression literal.
+    unreachable_literal: void,
     /// A variable/type identifier such as `counter` or `u32`, or an identifier
     /// AST literal such as `true`, `false`, or `null`. No name lookup is done.
     identifier: []const u8,
@@ -931,6 +962,8 @@ pub const Expression = union(enum) {
         is_allowzero: bool = false,
         /// Borrowed byte-alignment expression; null omits `align(...)`.
         alignment: ?*const Expression = null,
+        /// Borrowed address-space expression; null omits `addrspace(...)`.
+        @"addrspace": ?*const Expression = null,
     },
     /// Borrowed complete identifier spellings, such as `&.{"Invalid", "Missing"}`.
     /// Emits `error{ Invalid, Missing }`; an empty slice emits `error{}`.
@@ -1340,6 +1373,9 @@ pub const Expression = union(enum) {
             .integer_literal,
             .string_literal,
             .char_literal,
+            .multiline_string_literal,
+            .error_value,
+            .unreachable_literal,
             .error_set_type,
             .builtin_call,
             .grouped,

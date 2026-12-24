@@ -76,6 +76,7 @@ const Expression = @import("Expression.zig").Expression;
 const FunctionDeclaration = @import("FunctionDeclaration.zig");
 const Identifier = @import("Identifier.zig");
 const Literal = @import("Literal.zig");
+const token_check = @import("token_check.zig");
 const Allocator = std.mem.Allocator;
 
 const Self = @This();
@@ -106,17 +107,25 @@ pub const ParamOptions = struct {
     qualifier: FunctionDeclaration.Qualifier = .none,
 };
 
-/// Optional modifier, error-set, alignment, and calling-convention settings for `func`.
+/// Optional modifier, doc comment, clauses, variadic, and error-set settings for `func`.
 pub const FuncOptions = struct {
+    /// Optional `///` doc-comment text (without leading `///`), cloned into the builder arena.
+    doc_comment: ?[]const u8 = null,
     /// Function-level modifier (`inline`, `noinline`, `export`, or `extern`).
     ///
     /// A non-null `.@"extern"` payload must already be a quoted Zig string literal (for example
     /// `"\"c\""` or `(try builder.string("c")).string_literal`).
     modifier: FunctionDeclaration.Modifier = .none,
+    /// When `true`, emit a trailing variadic `...` parameter.
+    is_var_args: bool = false,
     /// Prefix the return type with `!` to emit an inferred error set (`!ReturnType`).
     inferred_error_set: bool = false,
     /// Optional `align(...)` expression, deep-copied into the builder arena when non-null.
     alignment: ?*const Expression = null,
+    /// Optional `addrspace(...)` expression, deep-copied into the builder arena when non-null.
+    @"addrspace": ?*const Expression = null,
+    /// Optional `linksection(...)` expression, deep-copied into the builder arena when non-null.
+    @"linksection": ?*const Expression = null,
     /// Optional `callconv(...)` expression, deep-copied into the builder arena when non-null.
     calling_convention: ?*const Expression = null,
 };
@@ -475,17 +484,23 @@ pub fn func(
     options: FuncOptions,
 ) (BuildError || errors.FunctionError)!*const FunctionDeclaration {
     try descriptor_check.functionHeader(&.{
+        .doc_comment = options.doc_comment,
         .modifier = options.modifier,
+        .@"linksection" = if (options.@"linksection" != null) true_expr else null,
         .calling_convention = if (options.calling_convention != null) true_expr else null,
         .inferred_error_set = options.inferred_error_set,
         .body = .{ .statements = body_statements },
     }, true, descriptor_check.FastSink{});
     return self.create(FunctionDeclaration, .{
+        .doc_comment = options.doc_comment,
         .modifier = options.modifier,
         .parameters = parameters,
+        .is_var_args = options.is_var_args,
         .inferred_error_set = options.inferred_error_set,
         .return_type = return_type orelse &void_expr,
         .alignment = options.alignment,
+        .@"addrspace" = options.@"addrspace",
+        .@"linksection" = options.@"linksection",
         .calling_convention = options.calling_convention,
         .body = .{ .statements = body_statements },
     });
@@ -573,6 +588,27 @@ fn validateStringList(payload: anytype) BuildError!void {
     for (source) |name| try Identifier.validate(name);
 }
 
+fn validateMultilineLines(payload: anytype) BuildError!void {
+    const ValueType = @TypeOf(payload);
+    const is_ptr = comptime isSinglePtr(ValueType);
+    const BaseType = if (is_ptr) @typeInfo(ValueType).pointer.child else ValueType;
+    if (comptime @typeInfo(BaseType) == .@"struct" and @typeInfo(BaseType).@"struct".is_tuple) {
+        const tuple = if (is_ptr) payload.* else payload;
+        const fields = @typeInfo(BaseType).@"struct".field_names;
+        if (fields.len == 0) return error.InvalidLiteral;
+        inline for (fields) |field_name| {
+            if (!token_check.validateMultilineLine(@field(tuple, field_name)))
+                return error.InvalidLiteral;
+        }
+        return;
+    }
+    const source = if (is_ptr and @typeInfo(BaseType) == .array) payload[0..] else payload;
+    if (source.len == 0) return error.InvalidLiteral;
+    for (source) |line| {
+        if (!token_check.validateMultilineLine(line)) return error.InvalidLiteral;
+    }
+}
+
 fn importUnionVariant(
     self: *Self,
     comptime Target: type,
@@ -585,12 +621,22 @@ fn importUnionVariant(
         .integer_literal => try Literal.validateIntegerLiteral(payload),
         .string_literal => try Literal.validateStringLiteral(payload),
         .char_literal => try Literal.validateCharLiteral(payload),
-        .identifier, .enum_literal => try Identifier.validate(payload),
+        .identifier, .enum_literal, .error_value => try Identifier.validate(payload),
+        .multiline_string_literal => try validateMultilineLines(payload),
         .error_set_type => try validateStringList(payload),
         else => {},
     };
+    if (Target == Declaration.Test.Name) {
+        switch (@field(std.meta.Tag(Declaration.Test.Name), tag_name)) {
+            .none => {},
+            .string => try Literal.validateStringLiteral(payload),
+            .identifier => try Identifier.validate(payload),
+        }
+    }
     const result = @unionInit(Target, tag_name, try self.importVal(FieldType, payload, memo));
-    if (Target == FunctionDeclaration.Modifier) try descriptor_check.externLibrary(result, true);
+    if (Target == FunctionDeclaration.Modifier or Target == Declaration.Modifier) {
+        try descriptor_check.externLibrary(result, true);
+    }
     return result;
 }
 
@@ -634,12 +680,18 @@ fn validateStructLeaves(comptime Target: type, value: anytype) BuildError!void {
         const field_val = @field(value, name);
         if (FieldType == []const u8 or FieldType == ?[]const u8) {
             if (unwrapStringField(Target, name, FieldType, field_val)) |spelling| {
-                const role = comptime descriptor_check.stringFieldRole(Target, name);
-                try descriptor_check.validateNameRole(role, spelling);
+                if (comptime std.mem.eql(u8, name, "doc_comment")) {
+                    try descriptor_check.docComment(spelling);
+                } else {
+                    const role = comptime descriptor_check.stringFieldRole(Target, name);
+                    try descriptor_check.validateNameRole(role, spelling);
+                }
             }
-        } else if (FieldType == FunctionDeclaration.Modifier) {
+        } else if (FieldType == FunctionDeclaration.Modifier or
+            FieldType == Declaration.Modifier)
+        {
             const ModType = @TypeOf(field_val);
-            if (ModType == FunctionDeclaration.Modifier) {
+            if (ModType == FieldType) {
                 try descriptor_check.externLibrary(field_val, true);
             } else if (comptime @typeInfo(ModType) == .@"struct" and
                 @hasField(ModType, "extern"))
@@ -649,7 +701,10 @@ fn validateStructLeaves(comptime Target: type, value: anytype) BuildError!void {
                     null
                 else
                     lib_val;
-                try descriptor_check.externLibrary(.{ .@"extern" = opt_lib }, true);
+                try descriptor_check.externLibrary(
+                    @as(FieldType, .{ .@"extern" = opt_lib }),
+                    true,
+                );
             }
         }
     }

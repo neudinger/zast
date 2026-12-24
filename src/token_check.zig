@@ -65,3 +65,27 @@ pub fn checkQuotedString(
 pub fn validateQuotedString(quoted: []const u8, for_identifier: bool) bool {
     return checkQuotedString(quoted, for_identifier, null, null);
 }
+
+/// Report whether `byte` is permitted inside a single-line Zig doc comment or `\\` string line.
+///
+/// Matches Zig `0.17.0` `Tokenizer.zig`: rejects NUL, `\r`, `\t`, ASCII control characters
+/// (`0x00..0x1f`), and DEL (`0x7f`).
+pub fn isLineTextByte(byte: u8) bool {
+    return byte >= 0x20 and byte != 0x7f;
+}
+
+/// Verify that `text` contains only valid Zig doc-comment bytes (`'\n'` or `isLineTextByte`).
+pub fn validateDocComment(text: []const u8) bool {
+    for (text) |byte| {
+        if (byte != '\n' and !isLineTextByte(byte)) return false;
+    }
+    return true;
+}
+
+/// Verify that a single `\\` multiline string line contains only `isLineTextByte` bytes.
+pub fn validateMultilineLine(line: []const u8) bool {
+    for (line) |byte| {
+        if (!isLineTextByte(byte)) return false;
+    }
+    return true;
+}

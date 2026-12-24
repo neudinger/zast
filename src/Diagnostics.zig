@@ -148,6 +148,10 @@ fn errorInfo(err: anyerror) struct { Code, []const u8 } {
         error.MissingTokenSpelling => .{ desc, "token tag requires an explicit spelling" },
         error.InvalidAstInvariant => .{ .invalid_ast_invariant, "AST violates an invariant" },
         error.InvalidComptimeDeclaration => .{ desc, "comptime var requires private local var" },
+        error.InvalidDeclaration => .{
+            desc,
+            "invalid declaration modifier, clause, or initializer",
+        },
         error.MissingBackingType => .{ desc, "enum requires an explicit backing_type" },
         error.MissingFieldType => .{ desc, "field requires a type_expression" },
         error.MissingParameterName => .{ desc, "named function parameter requires a name" },
@@ -156,6 +160,7 @@ fn errorInfo(err: anyerror) struct { Code, []const u8 } {
         error.ParameterCountMismatch => .{ desc, "emitted parameter count diverged" },
         error.NonContiguousFields => .{ desc, "struct fields must be one contiguous group" },
         error.UnexpectedBackingType => .{ desc, "only packed structs allow backing_type" },
+        error.InvalidFieldQualifier => .{ desc, "invalid comptime or align field qualifier" },
         error.EmptyForInputs => .{ desc, "for loop requires at least one input" },
         error.CaptureCountMismatch => .{ desc, "for loop capture count must match inputs" },
         error.InvalidBranchStatement => .{ desc, "invalid statement kind in branch" },

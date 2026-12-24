@@ -35,11 +35,11 @@
 //!
 //! | Component | Use it to describe |
 //! | --- | --- |
-//! | `Expression` | Values, operators, types, calls, and initializers |
-//! | `Field` | A container field and its optional value |
-//! | `Declaration` | A named `const` or `var` binding |
-//! | `Container` | Structs (`extern`, `packed struct(T)`), unions, and enums with members |
-//! | `FunctionDeclaration` | Functions and function types (`noalias`, `align`/`callconv`, `!T`) |
+//! | `Expression` | Values, operators, types, calls, initializers, `\\`, `error.E`, `unreachable` |
+//! | `Field` | A container field (`comptime`, `align`, `///` doc comments) and value |
+//! | `Declaration` | Named `const`/`var` (`export`/`extern`/`threadlocal`/clauses) & `Test` |
+//! | `Container` | Structs, unions, and enums with `//!` doc comments, fields, decls, and `test` |
+//! | `FunctionDeclaration` | Functions & function types (`...`, `align`/`addrspace`/`linksection`) |
 //! | `Block` | Statement blocks, compound assign, `comptime`, `defer`/`errdefer`, labels |
 //! | `ControlFlow` | `if`, value `if`, `for`, `inline for`, `while`, `switch`, and labels |
 //! | `Identifier` | Safe identifier escaping, validation, and deterministic `NameScope` |
@@ -147,15 +147,17 @@ pub const IndexError = errors.IndexError;
 /// (`IndexOverflow`, `MissingRootNode`, `InvalidRootNode`, `InvalidLifecycle`,
 /// `MissingTokenSpelling`, `InvalidAstInvariant`).
 pub const ContextError = errors.ContextError;
-/// Declaration descriptor validation error set (`InvalidComptimeDeclaration`).
+/// Declaration descriptor validation error set (`InvalidComptimeDeclaration`,
+/// `InvalidDeclaration`).
 pub const DeclarationError = errors.DeclarationError;
 /// Function descriptor validation and emission error set (`MissingParameterName`,
 /// `InvalidFunctionModifier`, `UnexpectedFunctionBody`, `ParameterCountMismatch`).
 pub const FunctionError = errors.FunctionError;
 /// Container descriptor validation and emission error set (`InvalidComptimeDeclaration`,
-/// `MissingBackingType`, `MissingFieldType`, `NonContiguousFields`,
-/// `UnexpectedBackingType`, `MissingParameterName`, `InvalidFunctionModifier`,
-/// `UnexpectedFunctionBody`, `ParameterCountMismatch`).
+/// `InvalidDeclaration`, `MissingBackingType`, `MissingFieldType`,
+/// `NonContiguousFields`, `UnexpectedBackingType`, `InvalidFieldQualifier`,
+/// `MissingParameterName`, `InvalidFunctionModifier`, `UnexpectedFunctionBody`,
+/// `ParameterCountMismatch`).
 pub const ContainerError = errors.ContainerError;
 /// Control-flow descriptor validation error set (`EmptyForInputs`, `CaptureCountMismatch`,
 /// `InvalidBranchStatement`, `InvalidSwitchProng`).

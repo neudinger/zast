@@ -59,6 +59,7 @@ const std = @import("std");
 const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
+const Block = @import("Block.zig");
 const expr_mod = @import("Expression.zig");
 const Expression = expr_mod.Expression;
 /// Standard AST node and token definitions used by this emitter.
@@ -77,6 +78,57 @@ pub const Visibility = enum {
     public,
 };
 
+/// Global linkage modifier for a `const` or `var` declaration (`export` or `extern ["lib"]`).
+pub const Modifier = union(enum) {
+    /// Ordinary declaration without `export` or `extern`.
+    none,
+    /// Emit `export` before `const`/`var`; requires an initializer.
+    @"export",
+    /// Emit `extern` (optionally followed by a quoted library string literal);
+    /// requires a non-null `type_expression` and `value == null`.
+    @"extern": ?[]const u8,
+};
+
+/// A borrowed `test` block declaration (`test { ... }`, `test "name" { ... }`, or `test T { ... }`)
+pub const Test = struct {
+    /// Optional name following the `test` keyword.
+    pub const Name = union(enum) {
+        /// Unnamed `test { ... }`.
+        none,
+        /// String-named `test "description" { ... }` (complete quoted Zig string literal).
+        string: []const u8,
+        /// Identifier-named `test DeclName { ... }` (complete Zig identifier spelling).
+        identifier: []const u8,
+    };
+
+    /// Optional test name (defaulting to `.none` for `test { ... }`).
+    name: Name = .none,
+    /// Borrowed statement block; must be unlabeled (`body.label == null`).
+    body: Block = .{},
+
+    /// Emit `test [name] { ... }` and return its `.test_decl` node without root registration.
+    pub fn emitNode(self: Test, out: AstContext.Emitter) errors.EmitError!Ast.Node.Index {
+        try descriptor_check.testDeclaration(self, descriptor_check.fast_sink);
+        const test_tok = try out.token(.keyword_test, null);
+        const name_tok: Ast.OptionalTokenIndex = switch (self.name) {
+            .none => .none,
+            .string => |text| .fromToken(try out.token(.string_literal, text)),
+            .identifier => |ident| .fromToken(try out.token(.identifier, ident)),
+        };
+        const body_node = try self.body.emit(out);
+        return out.addNode(.test_decl, test_tok, .{
+            .opt_token_and_node = .{ name_tok, body_node },
+        });
+    }
+
+    /// Emit `test [name] { ... }` and register its `.test_decl` node at file root.
+    pub fn emitRoot(self: Test, out: AstContext.Emitter) errors.EmitError!void {
+        try out.addDeclaration(try self.emitNode(out));
+    }
+};
+
+/// Optional `///` doc-comment text (without leading `///`), emitted before root/container decls.
+doc_comment: ?[]const u8 = null,
 /// `.constant` writes `const`; `.variable` writes `var` for a mutable binding.
 kind: enum {
     /// An immutable `const` binding, including a type alias.
@@ -84,68 +136,63 @@ kind: enum {
     /// A reassignable `var` binding.
     variable,
 } = .constant,
+/// Optional global linkage modifier (`export` or `extern ["lib"]`); rejected on local bindings.
+modifier: Modifier = .none,
+/// When `true`, emit `threadlocal` before `var` (global `.variable` bindings only).
+is_threadlocal: bool = false,
 /// When `true`, emit `comptime var` (only valid on private local `.variable`
 /// bindings inside a `Block`; rejected on `.constant`, `.public`, or root/container
 /// declarations with `error.InvalidComptimeDeclaration`).
 is_comptime: bool = false,
-/// Optional `: T` annotation. Null lets Zig infer the type from `value`.
+/// Optional `: T` annotation. Required for `.@"extern"`; null lets Zig infer the type.
 type_expression: ?Expression = null,
-/// Required initializer after `=`; may represent either a value or a type.
-value: Expression,
+/// Optional `align(expr)` clause emitted after `: T`.
+alignment: ?Expression = null,
+/// Optional `addrspace(expr)` clause (global declarations only).
+@"addrspace": ?Expression = null,
+/// Optional `linksection(expr)` clause (global declarations only).
+@"linksection": ?Expression = null,
+/// Initializer after `=`; required unless `modifier == .@"extern"` (which requires `null`).
+value: ?Expression = null,
 
-/// Emit `[pub] const/var name[: type] = value;` and register its root node.
+/// Emit `[pub] [modifier] [threadlocal] const/var name[: T] [clauses] [= value];` at root.
 ///
 /// Prefer `AstContext.emitChecked` or `AstContext.emitDecl`. `name` must
 /// already be a valid identifier spelling; it is not escaped. Reserve the
 /// context's root first and finalize its declaration range before rendering.
-///
-/// ### Errors
-///
-/// Returns `error.InvalidComptimeDeclaration` when `is_comptime` is `true`
-/// (Zig forbids `comptime var` at file scope) before writing tokens. Allocation
-/// and child type errors propagate; partial output is retained.
 pub fn emitRoot(
     declaration: Self,
     out: AstContext.Emitter,
     name: []const u8,
     visibility: Visibility,
 ) errors.EmitError!void {
-    const fast = descriptor_check.fast_sink;
-    try descriptor_check.comptimeDeclaration(declaration, false, visibility, fast);
     const node = try declaration.emitNode(out, name, visibility);
     try out.addDeclaration(node);
 }
 
-/// Emit the declaration and return its node without registering it at root.
+/// Emit a container/global declaration and return its node without registering it at root.
 ///
-/// Prefer `AstContext.emitMember`. Blocks use this for local bindings;
-/// container emitters can attach it as a member. Use `.private` inside blocks.
-/// Names and errors follow `emitRoot`.
-///
-/// ### Example
-///
-/// With `counter` from the module example and a fresh context:
-///
-/// ```zig
-/// const binding_node = try context.emitMember(allocator, counter, "counter", .private);
-/// // Attach binding_node to a block or container member list.
-/// ```
-///
-/// ### Expected output
-///
-/// Formatted binding inside its enclosing construct:
-///
-/// ```zig
-/// var counter: u32 = 0;
-/// ```
+/// Prefer `AstContext.emitMember`. Validates global declaration rules before writing tokens.
 pub fn emitNode(
     declaration: Self,
     out: AstContext.Emitter,
     name: []const u8,
     visibility: Visibility,
 ) errors.EmitError!Ast.Node.Index {
-    const fast = descriptor_check.fast_sink;
-    try descriptor_check.comptimeDeclaration(declaration, true, visibility, fast);
+    try descriptor_check.declaration(declaration, false, visibility, descriptor_check.fast_sink);
+    return emitBinding(out, name, visibility, declaration, declaration.value);
+}
+
+/// Emit a local block declaration and return its node without registering it at root.
+///
+/// Used by `Block.Statement.declaration`; validates local declaration rules before writing tokens.
+pub fn emitLocal(
+    declaration: Self,
+    out: AstContext.Emitter,
+    name: []const u8,
+    visibility: Visibility,
+) errors.EmitError!Ast.Node.Index {
+    try descriptor_check.declaration(declaration, true, visibility, descriptor_check.fast_sink);
     return emitBinding(out, name, visibility, declaration, declaration.value);
 }
 
@@ -157,7 +204,7 @@ pub fn emitRootType(
     name: []const u8,
     visibility: Visibility,
 ) !void {
-    const default_header: Self = .{ .value = .{ .identifier = "" } };
+    const default_header: Self = .{};
     const node = try emitBinding(out, name, visibility, default_header, type_description);
     try out.addDeclaration(node);
 }
@@ -169,7 +216,17 @@ fn emitBinding(
     header: Self,
     value_emitter: anytype,
 ) !Ast.Node.Index {
+    try out.docComment(.doc_comment, header.doc_comment);
     if (visibility == .public) try out.syntax(.keyword_pub);
+    switch (header.modifier) {
+        .none => {},
+        .@"export" => try out.syntax(.keyword_export),
+        .@"extern" => |maybe_lib| {
+            try out.syntax(.keyword_extern);
+            if (maybe_lib) |lib| _ = try out.token(.string_literal, lib);
+        },
+    }
+    if (header.is_threadlocal) try out.syntax(.keyword_threadlocal);
     if (header.is_comptime) try out.syntax(.keyword_comptime);
     const keyword: std.zig.Token.Tag = if (header.kind == .variable)
         .keyword_var
@@ -181,13 +238,42 @@ fn emitBinding(
         .prefix = &.{.colon},
         .min_prec = .type_prefix,
     });
-    try out.syntax(.equal);
-    const value_node = if (@TypeOf(value_emitter) == Expression)
-        try expr_mod.emit(value_emitter, out)
-    else
-        try value_emitter.emitType(out);
+    const align_node = try expr_mod.emitClause(out, header.alignment, .keyword_align);
+    const addrspace_node = try expr_mod.emitClause(out, header.@"addrspace", .keyword_addrspace);
+    const section_node = try expr_mod.emitClause(out, header.@"linksection", .keyword_linksection);
+    const init_node: Ast.Node.OptionalIndex = if (@TypeOf(value_emitter) == ?Expression)
+        try expr_mod.emitOpt(out, value_emitter, .{ .prefix = &.{.equal} })
+    else type_val_blk: {
+        try out.syntax(.equal);
+        break :type_val_blk (try value_emitter.emitType(out)).toOptional();
+    };
     try out.syntax(.semicolon);
-    return out.addNode(.simple_var_decl, decl_token, .{
-        .opt_node_and_opt_node = .{ type_node, value_node.toOptional() },
+    if (addrspace_node != .none or section_node != .none) {
+        const extra = try out.addExtraStruct(Ast.Node.GlobalVarDecl{
+            .type_node = type_node,
+            .align_node = align_node,
+            .addrspace_node = addrspace_node,
+            .section_node = section_node,
+        });
+        return out.addNode(.global_var_decl, decl_token, .{
+            .extra_and_opt_node = .{ extra, init_node },
+        });
+    }
+    if (align_node == .none) {
+        return out.addNode(.simple_var_decl, decl_token, .{
+            .opt_node_and_opt_node = .{ type_node, init_node },
+        });
+    }
+    if (type_node == .none) {
+        return out.addNode(.aligned_var_decl, decl_token, .{
+            .node_and_opt_node = .{ align_node.unwrap().?, init_node },
+        });
+    }
+    const extra = try out.addExtraStruct(Ast.Node.LocalVarDecl{
+        .type_node = type_node.unwrap().?,
+        .align_node = align_node.unwrap().?,
+    });
+    return out.addNode(.local_var_decl, decl_token, .{
+        .extra_and_opt_node = .{ extra, init_node },
     });
 }

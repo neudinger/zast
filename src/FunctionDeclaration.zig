@@ -351,10 +351,14 @@ pub const Parameter = struct {
     }
 };
 
+/// Optional `///` doc-comment text (without leading `///`), emitted before named functions.
+doc_comment: ?[]const u8 = null,
 /// Borrowed parameters in source order, defaulting to an empty list.
 /// The slice is borrowed until emission finishes. Every named definition
 /// parameter needs a name, including unused `_`.
 parameters: []const Parameter = &.{},
+/// When `true`, emit a trailing variadic `...` parameter (C-ABI `extern` / variadic functions).
+is_var_args: bool = false,
 /// Return type description, defaulting to `void`; not inferred from the body.
 /// Child expressions and spellings are borrowed. Zig checks return compatibility.
 return_type: Expression = .{ .identifier = "void" },
@@ -373,7 +377,14 @@ inferred_error_set: bool = false,
 /// Null omits `align(...)`. Rejected on `emitType` (`InvalidFunctionModifier`).
 /// Child expressions remain borrowed until emission ends.
 alignment: ?Expression = null,
-/// Optional calling-convention expression emitted as `callconv(expr)` after `align(...)`.
+/// Optional address-space expression emitted as `addrspace(expr)` after `align(...)`.
+/// Null omits `addrspace(...)`. Child expressions remain borrowed until emission ends.
+@"addrspace": ?Expression = null,
+/// Optional link-section expression emitted as `linksection(expr)` after `addrspace(...)`.
+/// Null omits `linksection(...)`. Rejected on `emitType` (`InvalidFunctionModifier`).
+/// Child expressions remain borrowed until emission ends.
+@"linksection": ?Expression = null,
+/// Optional calling-convention expression emitted as `callconv(expr)` after `linksection(...)`.
 /// Null omits `callconv(...)`. Allowed on `emitType`; rejected with `.@"inline"`
 /// (`InvalidFunctionModifier`). Child expressions remain borrowed until emission ends.
 calling_convention: ?Expression = null,
@@ -564,6 +575,7 @@ fn emitPrototype(
     }
     var children = try ChildNodes.init(out, typed_count, 1);
 
+    try out.docComment(.doc_comment, self.doc_comment);
     if (visibility == .public) try out.syntax(.keyword_pub);
     switch (self.modifier) {
         .none => {},
@@ -585,6 +597,10 @@ fn emitPrototype(
         }
     }
     if (children.len != children.count) return error.ParameterCountMismatch;
+    if (self.is_var_args) {
+        if (self.parameters.len != 0) try out.syntax(.comma);
+        try out.syntax(.ellipsis3);
+    }
     try out.syntax(.r_paren);
 
     const none_word = @backingInt(Ast.Node.OptionalIndex.none);
@@ -597,6 +613,8 @@ fn emitPrototype(
     };
     inline for (.{
         .{ self.alignment, std.zig.Token.Tag.keyword_align, 2 },
+        .{ self.@"addrspace", std.zig.Token.Tag.keyword_addrspace, 3 },
+        .{ self.@"linksection", std.zig.Token.Tag.keyword_linksection, 4 },
         .{ self.calling_convention, std.zig.Token.Tag.keyword_callconv, 5 },
     }) |clause| {
         const node = try expr_mod.emitClause(out, clause[0], clause[1]);
@@ -605,7 +623,8 @@ fn emitPrototype(
     if (self.inferred_error_set) try out.syntax(.bang);
     const return_node = try expr_mod.emitTypeExpression(self.return_type, out);
 
-    const has_clauses = extra_words[2] != none_word or extra_words[5] != none_word;
+    const has_clauses = extra_words[2] != none_word or extra_words[3] != none_word or
+        extra_words[4] != none_word or extra_words[5] != none_word;
     if (!has_clauses and !children.uses_extra) {
         return out.addNode(.fn_proto_simple, function_token, .{
             .opt_node_and_opt_node = .{ children.inline_nodes[0], return_node.toOptional() },

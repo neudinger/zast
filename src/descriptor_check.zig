@@ -171,22 +171,61 @@ inline fn failOne(
     return sink.fail(&.{segment}, err);
 }
 
-/// Validate `Declaration.is_comptime`: only private local `.variable` bindings
-/// may emit `comptime var` in Zig.
-pub fn comptimeDeclaration(
-    declaration: Declaration,
-    allow_local_comptime: bool,
-    visibility: Declaration.Visibility,
-    sink: anytype,
-) SinkError(@TypeOf(sink), errors.DeclarationError)!void {
-    if (declaration.is_comptime and
-        (!allow_local_comptime or declaration.kind != .variable or visibility != .private))
-    {
-        return failOne(sink, .{ .slot = "is_comptime" }, error.InvalidComptimeDeclaration);
+/// Validate an optional doc-comment text payload against Zig line-text byte rules.
+pub fn docComment(text: ?[]const u8) errors.LiteralError!void {
+    if (text) |content| {
+        if (!token_check.validateDocComment(content)) return error.InvalidLiteral;
     }
 }
 
-/// Validate container header rules, field types/contiguity, and member declarations/methods.
+/// Validate a `Declaration`'s qualifiers, clauses, and initializer rules for local or global scope.
+pub fn declaration(
+    decl: Declaration,
+    is_local: bool,
+    visibility: Declaration.Visibility,
+    sink: anytype,
+) SinkError(@TypeOf(sink), errors.DeclarationError)!void {
+    if (decl.is_comptime and
+        (!is_local or decl.kind != .variable or visibility != .private))
+    {
+        return failOne(sink, .{ .slot = "is_comptime" }, error.InvalidComptimeDeclaration);
+    }
+    if (is_local) {
+        if (decl.modifier != .none)
+            return failOne(sink, .{ .slot = "modifier" }, error.InvalidDeclaration);
+        if (decl.is_threadlocal)
+            return failOne(sink, .{ .slot = "is_threadlocal" }, error.InvalidDeclaration);
+        if (decl.@"addrspace" != null)
+            return failOne(sink, .{ .slot = "addrspace" }, error.InvalidDeclaration);
+        if (decl.@"linksection" != null)
+            return failOne(sink, .{ .slot = "linksection" }, error.InvalidDeclaration);
+        if (decl.doc_comment != null)
+            return failOne(sink, .{ .slot = "doc_comment" }, error.InvalidDeclaration);
+    }
+    if (decl.is_threadlocal and decl.kind != .variable) {
+        return failOne(sink, .{ .slot = "is_threadlocal" }, error.InvalidDeclaration);
+    }
+    if (decl.modifier == .@"extern") {
+        if (decl.value != null)
+            return failOne(sink, .{ .slot = "value" }, error.InvalidDeclaration);
+        if (decl.type_expression == null)
+            return failOne(sink, .{ .slot = "type_expression" }, error.InvalidDeclaration);
+    } else if (decl.value == null) {
+        return failOne(sink, .{ .slot = "value" }, error.InvalidDeclaration);
+    }
+}
+
+/// Validate a `Declaration.Test` descriptor (test blocks cannot be labeled).
+pub fn testDeclaration(
+    test_decl: Declaration.Test,
+    sink: anytype,
+) SinkError(@TypeOf(sink), errors.DeclarationError)!void {
+    if (test_decl.body.label != null) {
+        return failOne(sink, .{ .slot = "body.label" }, error.InvalidDeclaration);
+    }
+}
+
+/// Validate container header rules, field types/qualifiers/contiguity, and member declarations.
 pub fn container(
     desc: Container,
     sink: anytype,
@@ -202,11 +241,19 @@ pub fn container(
     var fields_ended = false;
     for (desc.members, 0..) |member, index| switch (member) {
         .field => |field| {
+            const field_seg = namedOrIndexed("field", "fields", field.name, index);
             const need_type = desc.kind == .@"struct" or
                 (desc.kind == .@"union" and desc.kind.@"union" == .untagged);
             if (need_type and field.type_expression == null) {
-                const seg = namedOrIndexed("field", "fields", field.name, index);
-                return failOne(sink, seg, error.MissingFieldType);
+                return failOne(sink, field_seg, error.MissingFieldType);
+            }
+            if (field.is_comptime and desc.kind != .@"struct") {
+                return failOne(sink, field_seg, error.InvalidFieldQualifier);
+            }
+            if (field.alignment != null and
+                (desc.kind == .@"enum" or field.type_expression == null))
+            {
+                return failOne(sink, field_seg, error.InvalidFieldQualifier);
             }
             if (desc.kind == .@"struct" and fields_ended)
                 return failOne(
@@ -223,11 +270,16 @@ pub fn container(
                 );
             fields_seen = true;
         },
+        .@"test" => |item| {
+            if (fields_seen) fields_ended = true;
+            const sub = prefixSink(sink, .{ .indexed = .{ "members", index } });
+            try testDeclaration(item, sub);
+        },
         inline .declaration, .function => |entry, member_tag| {
             if (fields_seen) fields_ended = true;
             const sub = prefixSink(sink, namedOrIndexed("member", "members", entry.name, index));
             if (member_tag == .declaration) {
-                try comptimeDeclaration(entry.declaration, false, entry.visibility, sub);
+                try declaration(entry.declaration, false, entry.visibility, sub);
             } else {
                 try functionHeader(entry.declaration, true, sub);
                 for (entry.declaration.parameters, 0..) |param, param_index| {
@@ -255,8 +307,10 @@ pub fn functionHeader(
 ) SinkError(@TypeOf(sink), errors.FunctionError)!void {
     const mod_err = error.InvalidFunctionModifier;
     if (!is_named) {
+        if (func.doc_comment != null) return failOne(sink, .{ .slot = "doc_comment" }, mod_err);
         if (func.modifier != .none) return failOne(sink, .{ .slot = "modifier" }, mod_err);
         if (func.alignment != null) return failOne(sink, .{ .slot = "alignment" }, mod_err);
+        if (func.@"linksection" != null) return failOne(sink, .{ .slot = "linksection" }, mod_err);
     }
     if ((!is_named or func.modifier == .@"extern") and func.inferred_error_set)
         return failOne(sink, .{ .slot = "inferred_error_set" }, mod_err);
@@ -270,7 +324,7 @@ pub fn functionHeader(
 /// single Zig string literal token whose decoded bytes are non-empty and NUL-free; `false`
 /// checks raw unquoted bytes).
 pub fn externLibrary(
-    modifier: FunctionDeclaration.Modifier,
+    modifier: anytype,
     comptime is_quoted: bool,
 ) errors.LiteralError!void {
     const bytes = switch (modifier) {

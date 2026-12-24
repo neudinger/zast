@@ -436,7 +436,10 @@ test "centralized error sets expose exact domain members and aliases" {
             "MissingTokenSpelling",
             "InvalidAstInvariant",
         } },
-        .{ zast.DeclarationError, &.{"InvalidComptimeDeclaration"} },
+        .{ zast.DeclarationError, &.{
+            "InvalidComptimeDeclaration",
+            "InvalidDeclaration",
+        } },
         .{ zast.FunctionError, &.{
             "MissingParameterName",
             "InvalidFunctionModifier",
@@ -445,6 +448,8 @@ test "centralized error sets expose exact domain members and aliases" {
         } },
         .{ zast.ContainerError, &.{
             "InvalidComptimeDeclaration",
+            "InvalidDeclaration",
+            "InvalidFieldQualifier",
             "MissingBackingType",
             "MissingFieldType",
             "NonContiguousFields",
@@ -476,6 +481,8 @@ test "centralized error sets expose exact domain members and aliases" {
         } },
         .{ zast.DescriptorError, &.{
             "InvalidComptimeDeclaration",
+            "InvalidDeclaration",
+            "InvalidFieldQualifier",
             "MissingBackingType",
             "MissingFieldType",
             "NonContiguousFields",
@@ -486,7 +493,6 @@ test "centralized error sets expose exact domain members and aliases" {
             "ParameterCountMismatch",
             "EmptyForInputs",
             "CaptureCountMismatch",
-
             "InvalidBranchStatement",
             "InvalidSwitchProng",
         } },
@@ -499,6 +505,8 @@ test "centralized error sets expose exact domain members and aliases" {
             "MissingTokenSpelling",
             "InvalidAstInvariant",
             "InvalidComptimeDeclaration",
+            "InvalidDeclaration",
+            "InvalidFieldQualifier",
             "MissingBackingType",
             "MissingFieldType",
             "NonContiguousFields",
@@ -520,6 +528,8 @@ test "centralized error sets expose exact domain members and aliases" {
             "MissingTokenSpelling",
             "InvalidAstInvariant",
             "InvalidComptimeDeclaration",
+            "InvalidDeclaration",
+            "InvalidFieldQualifier",
             "MissingBackingType",
             "MissingFieldType",
             "NonContiguousFields",
@@ -530,7 +540,6 @@ test "centralized error sets expose exact domain members and aliases" {
             "ParameterCountMismatch",
             "EmptyForInputs",
             "CaptureCountMismatch",
-
             "InvalidBranchStatement",
             "InvalidSwitchProng",
             "EmptyIdentifier",

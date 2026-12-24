@@ -235,7 +235,7 @@ pub const Statement = union(enum) {
             try descriptor_check.branchStatement(.{ .statement = &statement }, false, fast);
         const node = switch (statement) {
             .block => |body| return body.emit(out),
-            .declaration => |binding| return binding.declaration.emitNode(
+            .declaration => |binding| return binding.declaration.emitLocal(
                 out,
                 binding.name,
                 .private,
