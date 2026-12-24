@@ -1424,3 +1424,39 @@ test "Builder deep-clones and validates container and function_type expressions"
         builder.expr(.container, &invalid_container),
     );
 }
+
+test "Builder leaf-first pre-check rejects invalid flat descriptors with zero allocations" {
+    var zero_alloc = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var builder = Builder.init(zero_alloc.allocator());
+    defer builder.deinit();
+
+    const unowned_leaf: zast.Expression = .{ .identifier = "valid_leaf" };
+    const unowned_param: zast.FunctionDeclaration.Parameter = .{
+        .name = "arg",
+        .type_spec = .{ .explicit = .{ .identifier = "u32" } },
+    };
+
+    try testing.expectError(
+        error.InvalidIdentifier,
+        builder.expr(.field_access, .{ .base = &unowned_leaf, .name = "bad name" }),
+    );
+    try testing.expectError(
+        error.InvalidIdentifier,
+        builder.expr(.builtin_call, .{
+            .name = "missing_at",
+            .arguments = &.{&unowned_leaf},
+        }),
+    );
+    try testing.expectError(
+        error.InvalidIdentifier,
+        builder.expr(.error_set_type, &.{ "ValidErr", "bad err" }),
+    );
+    try testing.expectError(
+        error.InvalidLiteral,
+        builder.create(zast.FunctionDeclaration, .{
+            .modifier = .{ .@"extern" = "unquoted" },
+            .parameters = &.{unowned_param},
+        }),
+    );
+    try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
+}

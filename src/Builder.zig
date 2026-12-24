@@ -2,7 +2,7 @@
 //!
 //! `Builder` does not introduce a second AST or emitter system: every method returns standard
 //! `zast` descriptors (`*const Expression`, `*const FunctionDeclaration`, `Block.Statement`,
-//! `*const Container`, etc.) that emit directly through `AstContext.emitChecked` or `emit`.
+//! `*const Container`, etc.) that emit directly through `AstContext.emitChecked` or `emitDecl`.
 //!
 //! ## Ownership and lifetimes
 //!
@@ -31,13 +31,19 @@
 //!   pointer-to-array literals (`&.{ ... }`) into slices, coerce enum literals and 1-field
 //!   anonymous structs into tagged unions, and reject unknown or missing required fields at
 //!   compile time.
-//! - Universal constructors validate all identifier, builtin, literal, and `extern` library
-//!   spellings in one pass while cloning into the arena and never auto-escape or double-escape
-//!   strings. On a validation or allocation failure, the failing descriptor is never registered
-//!   in `owned_ptrs` and no memory leaks, though valid sibling fields cloned earlier in the same
-//!   call remain in the arena until `reset` or `deinit` (avoid looping over invalid external
-//!   inputs on one `Builder` without calling `reset`). Use `escape` / `escapeCapture` for raw
-//!   names, or `(try builder.string(raw)).string_literal` for `extern` library names.
+//! - Universal constructors pre-check direct string fields and `extern` library spellings on each
+//!   struct before allocating child slices or boxing child pointers, rejecting invalid flat calls
+//!   with zero arena allocations. Nested fields are validated while cloning in one pass and never
+//!   auto-escaped or double-escaped; on a nested validation or allocation failure, the failing
+//!   descriptor is never registered in `owned_ptrs` and no memory leaks, though valid sibling
+//!   subtrees already cloned in the same call remain in the arena until `reset` or `deinit`
+//!   (avoid looping over invalid external inputs on one `Builder` without calling `reset`). Use
+//!   `escape` / `escapeCapture` for raw names, or `(try builder.string(raw)).string_literal` for
+//!   `extern` library names.
+//! - For full ZLS/IDE field completion when calling `create`, `make`, `expr`, or `stmt`, pass a
+//!   concrete descriptor struct (for example `builder.create(zast.Container, zast.Container{ ... })`
+//!   or `builder.expr(.pointer_type, @FieldType(zast.Expression, "pointer_type"){ ... })`), which
+//!   universal constructors accept natively.
 //! - Ergonomic shorthands (`ident`, `enumLit`, `field`, `stmtDecl`, `param`) escape raw names
 //!   explicitly; `identRaw` and `stmtDeclRaw` validate pre-formatted spellings verbatim.
 //!
@@ -552,6 +558,21 @@ fn singleUnionField(comptime Target: type, comptime ValueType: type) []const u8 
     return tag_name;
 }
 
+fn validateStringList(payload: anytype) BuildError!void {
+    const ValueType = @TypeOf(payload);
+    const is_ptr = comptime isSinglePtr(ValueType);
+    const BaseType = if (is_ptr) @typeInfo(ValueType).pointer.child else ValueType;
+    if (comptime @typeInfo(BaseType) == .@"struct" and @typeInfo(BaseType).@"struct".is_tuple) {
+        const tuple = if (is_ptr) payload.* else payload;
+        inline for (@typeInfo(BaseType).@"struct".field_names) |field_name| {
+            try Identifier.validate(@field(tuple, field_name));
+        }
+        return;
+    }
+    const source = if (is_ptr and @typeInfo(BaseType) == .array) payload[0..] else payload;
+    for (source) |name| try Identifier.validate(name);
+}
+
 fn importUnionVariant(
     self: *Self,
     comptime Target: type,
@@ -565,11 +586,7 @@ fn importUnionVariant(
         .string_literal => try Literal.validateStringLiteral(payload),
         .char_literal => try Literal.validateCharLiteral(payload),
         .identifier, .enum_literal => try Identifier.validate(payload),
-        .error_set_type => {
-            const names = try self.importVal(FieldType, payload, memo);
-            for (names) |name| try Identifier.validate(name);
-            return .{ .error_set_type = names };
-        },
+        .error_set_type => try validateStringList(payload),
         else => {},
     };
     const result = @unionInit(Target, tag_name, try self.importVal(FieldType, payload, memo));
@@ -577,13 +594,12 @@ fn importUnionVariant(
     return result;
 }
 
-fn importStringField(
-    self: *Self,
+fn unwrapStringField(
     comptime ParentType: type,
     comptime field_name: []const u8,
     comptime FieldType: type,
     field_value: anytype,
-) BuildError!FieldType {
+) ?[]const u8 {
     const ValueType = @TypeOf(field_value);
     const spelling = if (FieldType == ?[]const u8 and ValueType == @TypeOf(null))
         return null
@@ -595,11 +611,48 @@ fn importStringField(
         @compileError("expected string for field '" ++ field_name ++ "' on " ++
             @typeName(ParentType));
     }
-    try descriptor_check.validateNameRole(
-        comptime descriptor_check.stringFieldRole(ParentType, field_name),
-        spelling,
-    );
-    return try self.dupeOwned(spelling);
+    return spelling;
+}
+
+fn copyStringField(
+    self: *Self,
+    comptime ParentType: type,
+    comptime field_name: []const u8,
+    comptime FieldType: type,
+    field_value: anytype,
+) AllocError!FieldType {
+    const maybe_spelling = unwrapStringField(ParentType, field_name, FieldType, field_value);
+    if (FieldType == []const u8) return self.dupeOwned(maybe_spelling.?);
+    return if (maybe_spelling) |spelling| try self.dupeOwned(spelling) else null;
+}
+
+fn validateStructLeaves(comptime Target: type, value: anytype) BuildError!void {
+    const ValueType = @TypeOf(value);
+    const info = @typeInfo(Target).@"struct";
+    inline for (info.field_names, info.field_types) |name, FieldType| {
+        if (!@hasField(ValueType, name)) continue;
+        const field_val = @field(value, name);
+        if (FieldType == []const u8 or FieldType == ?[]const u8) {
+            if (unwrapStringField(Target, name, FieldType, field_val)) |spelling| {
+                const role = comptime descriptor_check.stringFieldRole(Target, name);
+                try descriptor_check.validateNameRole(role, spelling);
+            }
+        } else if (FieldType == FunctionDeclaration.Modifier) {
+            const ModType = @TypeOf(field_val);
+            if (ModType == FunctionDeclaration.Modifier) {
+                try descriptor_check.externLibrary(field_val, true);
+            } else if (comptime @typeInfo(ModType) == .@"struct" and
+                @hasField(ModType, "extern"))
+            {
+                const lib_val = @field(field_val, "extern");
+                const opt_lib: ?[]const u8 = if (@TypeOf(lib_val) == @TypeOf(null))
+                    null
+                else
+                    lib_val;
+                try descriptor_check.externLibrary(.{ .@"extern" = opt_lib }, true);
+            }
+        }
+    }
 }
 
 fn importVal(
@@ -679,6 +732,7 @@ fn importVal(
         },
         .@"struct" => |info| struct_blk: {
             comptime checkStructFields(Target, ValueType);
+            try validateStructLeaves(Target, value);
             var copied: Target = undefined;
             inline for (
                 info.field_names,
@@ -687,7 +741,7 @@ fn importVal(
             ) |name, FieldType, attrs| {
                 @field(copied, name) = if (@hasField(ValueType, name))
                     (if (FieldType == []const u8 or FieldType == ?[]const u8)
-                        try self.importStringField(Target, name, FieldType, @field(value, name))
+                        try self.copyStringField(Target, name, FieldType, @field(value, name))
                     else
                         try self.importVal(FieldType, @field(value, name), memo))
                 else if (comptime attrs.defaultValue(FieldType)) |default_val|
