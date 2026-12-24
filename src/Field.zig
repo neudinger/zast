@@ -87,8 +87,6 @@ const AstContext = @import("AstContext.zig");
 const Expression = @import("Expression.zig").Expression;
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
-/// This file is the component struct; descriptions own no allocations.
-const Self = @This();
 
 /// Complete Zig identifier spelling, borrowed until emission finishes.
 name: []const u8,
@@ -106,22 +104,16 @@ value: ?Expression = null,
 ///
 /// Uses the context's allocator; allocation and child type errors propagate
 /// and may leave partial output on failure.
-pub fn emit(field: Self, allocator: Allocator, context: *AstContext) anyerror!Ast.Node.Index {
+pub fn emit(field: @This(), allocator: Allocator, context: *AstContext) anyerror!Ast.Node.Index {
     const out = context.emitter(allocator);
     const field_token = try out.token(.identifier, field.name);
     const type_node = if (field.type_expression) |type_expr| type_blk: {
         try out.syntax(.colon);
         break :type_blk try type_expr.emitTypeExpression(allocator, context);
     } else try out.addNode(.identifier, field_token, undefined);
-    const value_node = try Expression.emitOptional(
-        field.value,
-        allocator,
-        context,
-        &.{.equal},
-        &.{},
-    );
+    const val = try Expression.emitOptional(field.value, allocator, context, &.{.equal}, &.{});
     const node = try out.addNode(.container_field_init, field_token, .{
-        .node_and_opt_node = .{ type_node, value_node },
+        .node_and_opt_node = .{ type_node, val },
     });
     try out.syntax(.comma);
     return node;

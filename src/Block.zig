@@ -55,11 +55,15 @@ const ChildNodes = @import("ChildNodes.zig");
 const ControlFlow = @import("ControlFlow.zig");
 const Declaration = @import("Declaration.zig");
 const descriptor_check = @import("descriptor_check.zig");
-const expression_module = @import("Expression.zig");
-const Expression = expression_module.Expression;
-const emitJump = expression_module.emitJump;
+const expr_mod = @import("Expression.zig");
+const Expression = expr_mod.Expression;
+const emitJump = expr_mod.emitJump;
 /// Standard AST node and token definitions used by this emitter.
+const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
+const NodeIndex = Ast.Node.Index;
+const NodeTag = Ast.Node.Tag;
+const TokenTag = std.zig.Token.Tag;
 /// This file is the component struct; descriptions own no allocations.
 const Self = @This();
 
@@ -103,16 +107,13 @@ pub const CompoundAssignOperator = enum {
     /// `target >>= value`.
     shr,
 
-    fn tags(operator: CompoundAssignOperator) struct { std.zig.Token.Tag, Ast.Node.Tag } {
+    fn tags(operator: CompoundAssignOperator) struct { TokenTag, NodeTag } {
         return switch (operator) {
             inline else => |tag| .{
-                comptime @field(
-                    std.zig.Token.Tag,
-                    @tagName(expression_module.binaryTokenTag(
-                        @field(Expression.BinaryOperator, @tagName(tag)),
-                    )) ++ "_equal",
-                ),
-                @field(Ast.Node.Tag, "assign_" ++ @tagName(tag)),
+                comptime @field(TokenTag, @tagName(expr_mod.binaryTokenTag(
+                    @field(Expression.BinaryOperator, @tagName(tag)),
+                )) ++ "_equal"),
+                @field(NodeTag, "assign_" ++ @tagName(tag)),
             },
         };
     }
@@ -140,29 +141,18 @@ pub const Assignment = struct {
     ///
     /// Uses the supplied allocator; allocation, context, and child validation
     /// errors propagate and may leave partial output.
-    pub fn emit(
-        assignment: Assignment,
-        allocator: std.mem.Allocator,
-        context: *AstContext,
-    ) anyerror!Ast.Node.Index {
-        const emitter = context.emitter(allocator);
-        const group_target = assignment.target.precedence().below(.bool_or) or
-            expression_module.startsWithBlockOrSwitch(assignment.target);
-        const target_node = try expression_module.emitGroupedIf(
-            assignment.target,
-            allocator,
-            context,
-            group_target,
-        );
-        const token_tag, const node_tag = if (assignment.operator) |compound|
+    pub fn emit(self: Assignment, allocator: Allocator, context: *AstContext) anyerror!NodeIndex {
+        const out = context.emitter(allocator);
+        const group = self.target.precedence().below(.bool_or) or
+            expr_mod.startsWithBlockOrSwitch(self.target);
+        const target = try expr_mod.emitGroupedIf(self.target, allocator, context, group);
+        const tok_tag, const node_tag = if (self.operator) |compound|
             compound.tags()
         else
-            .{ std.zig.Token.Tag.equal, Ast.Node.Tag.assign };
-        const op_token = try emitter.token(token_tag, null);
-        const value_node = try assignment.value.emit(allocator, context);
-        return emitter.addNode(node_tag, op_token, .{
-            .node_and_node = .{ target_node, value_node },
-        });
+            .{ TokenTag.equal, NodeTag.assign };
+        const op_tok = try out.token(tok_tag, null);
+        const val = try self.value.emit(allocator, context);
+        return out.addNode(node_tag, op_tok, .{ .node_and_node = .{ target, val } });
     }
 };
 
@@ -237,15 +227,14 @@ pub const Statement = union(enum) {
     /// `error.InvalidBranchStatement` before writing syntax.
     pub fn emitWithMode(
         statement: Statement,
-        allocator: std.mem.Allocator,
+        allocator: Allocator,
         context: *AstContext,
         mode: StatementMode,
     ) anyerror!Ast.Node.Index {
-        if (mode != .block_statement) {
-            const fast = descriptor_check.fast_sink;
+        const fast = descriptor_check.fast_sink;
+        if (mode != .block_statement)
             try descriptor_check.branchStatement(.{ .statement = &statement }, false, fast);
-        }
-        const emitter = context.emitter(allocator);
+        const out = context.emitter(allocator);
         const node = switch (statement) {
             .block => |body| return body.emit(allocator, context),
             .declaration => |binding| return binding.declaration.emitNode(
@@ -260,45 +249,33 @@ pub const Statement = union(enum) {
                 context,
             ),
             inline .@"comptime", .@"defer", .@"errdefer" => |body, kind| {
-                try descriptor_check.branchStatement(body, false, descriptor_check.fast_sink);
-                const keyword_token = try emitter.token(
-                    @field(std.zig.Token.Tag, "keyword_" ++ @tagName(kind)),
-                    null,
-                );
-                const body_node = try ControlFlow.emitBody(body, emitter, .single_branch);
-                return emitter.addNode(
-                    @field(Ast.Node.Tag, @tagName(kind)),
-                    keyword_token,
-                    .{ .node = body_node },
-                );
+                try descriptor_check.branchStatement(body, false, fast);
+                const tok = try out.token(@field(TokenTag, "keyword_" ++ @tagName(kind)), null);
+                const inner = try ControlFlow.emitBody(body, out, .single_branch);
+                return out.addNode(@field(NodeTag, @tagName(kind)), tok, .{ .node = inner });
             },
             .expression => |expr| expr_blk: {
-                const grouped = expression_module.needsStatementGrouping(expr);
-                const expr_node = try expression_module.emitGroupedIf(
-                    expr,
-                    allocator,
-                    context,
-                    grouped,
-                );
+                const grouped = expr_mod.needsStatementGrouping(expr);
+                const inner = try expr_mod.emitGroupedIf(expr, allocator, context, grouped);
                 const omit_semi = mode == .unterminated or (!grouped and switch (mode) {
-                    .block_statement => expression_module.endsWithBlock(expr),
+                    .block_statement => expr_mod.endsWithBlock(expr),
                     .single_branch => expr == .block,
                     .unterminated => unreachable,
                 });
-                if (omit_semi) return expr_node;
-                break :expr_blk expr_node;
+                if (omit_semi) return inner;
+                break :expr_blk inner;
             },
             .assignment => |payload| try payload.emit(allocator, context),
             .return_value => |val| try emitJump(allocator, context, .@"return", null, val),
             inline .@"break", .@"continue" => |jmp, kind| try emitJump(
                 allocator,
                 context,
-                if (kind == .@"break") .@"break" else .@"continue",
+                @field(expr_mod.JumpKind, @tagName(kind)),
                 jmp.label,
                 jmp.value,
             ),
         };
-        if (mode != .unterminated) try emitter.syntax(.semicolon);
+        if (mode != .unterminated) try out.syntax(.semicolon);
         return node;
     }
 
@@ -310,12 +287,8 @@ pub const Statement = union(enum) {
     ///
     /// Uses the supplied allocator. Allocation, context, and child validation
     /// errors propagate and may leave partial output.
-    pub fn emit(
-        statement: Statement,
-        allocator: std.mem.Allocator,
-        context: *AstContext,
-    ) anyerror!Ast.Node.Index {
-        return statement.emitWithMode(allocator, context, .block_statement);
+    pub fn emit(self: Statement, allocator: Allocator, context: *AstContext) anyerror!NodeIndex {
+        return self.emitWithMode(allocator, context, .block_statement);
     }
 };
 
@@ -338,25 +311,18 @@ statements: []const Statement = &.{},
 ///
 /// Uses the supplied allocator; allocation and child type errors propagate
 /// and may leave partial output.
-pub fn emit(
-    body: Self,
-    allocator: std.mem.Allocator,
-    context: *AstContext,
-) anyerror!Ast.Node.Index {
-    const emitter = context.emitter(allocator);
+pub fn emit(body: Self, allocator: Allocator, context: *AstContext) anyerror!Ast.Node.Index {
+    const out = context.emitter(allocator);
     var children = try ChildNodes.init(allocator, context, body.statements.len, 2);
-    _ = try emitter.optLabel(body.label);
-    const opening_token = try emitter.token(.l_brace, null);
-    for (body.statements) |statement| {
-        children.appendAssumeCapacity(context, try statement.emit(allocator, context));
+    _ = try out.optLabel(body.label);
+    const open = try out.token(.l_brace, null);
+    for (body.statements) |stmt| {
+        children.appendAssumeCapacity(context, try stmt.emit(allocator, context));
     }
-    const trailing_semicolon = body.statements.len != 0 and
+    const semi = body.statements.len != 0 and
         context.tokens.items(.tag)[context.tokens.len - 1] == .semicolon;
-    try emitter.syntax(.r_brace);
-    return children.finishDirect(
-        emitter,
-        opening_token,
-        if (trailing_semicolon) .block_two_semicolon else .block_two,
-        if (trailing_semicolon) .block_semicolon else .block,
-    );
+    try out.syntax(.r_brace);
+    const two: NodeTag = if (semi) .block_two_semicolon else .block_two;
+    const multi: NodeTag = if (semi) .block_semicolon else .block;
+    return children.finishDirect(out, open, two, multi);
 }

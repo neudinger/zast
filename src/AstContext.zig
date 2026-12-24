@@ -237,11 +237,7 @@ pub fn deinit(self: *Self, allocator: Allocator) void {
 /// ### Expected result
 ///
 /// No text is printed. First call returns `15`; second returns `error.IndexOverflow`.
-pub fn checkedEnd(
-    current_len: usize,
-    added_len: usize,
-    max_end: u32,
-) errors.IndexError!u32 {
+pub fn checkedEnd(current_len: usize, added_len: usize, max_end: u32) errors.IndexError!u32 {
     const end = std.math.add(usize, current_len, added_len) catch return error.IndexOverflow;
     if (end > max_end) return error.IndexOverflow;
     return @intCast(end);
@@ -279,8 +275,7 @@ pub fn checkedSourceEnd(
     tag: Token.Tag,
 ) errors.IndexError!u32 {
     const after_lexeme = try checkedEnd(current_len, lexeme_len, max_source_bytes);
-    const trailing: usize = @as(usize, @intFromBool(tag != .eof)) + 1;
-    return checkedEnd(after_lexeme, trailing, max_source_bytes);
+    return checkedEnd(after_lexeme, @as(usize, @intFromBool(tag != .eof)) + 1, max_source_bytes);
 }
 
 /// Validate `.building` state, `.root` at node zero, and absence of a trailing `.eof`.
@@ -385,9 +380,11 @@ fn recordDeclDiagnostic(
     err: anyerror,
 ) Allocator.Error!void {
     const slot = diagnostic_out orelse return;
-    const path = try std.fmt.allocPrint(allocator, "declaration(\"{f}\")", .{
-        std.zig.fmtString(name),
-    });
+    const path = try std.fmt.allocPrint(
+        allocator,
+        "declaration(\"{f}\")",
+        .{std.zig.fmtString(name)},
+    );
     errdefer allocator.free(path);
     slot.* = try Diagnostics.Diagnostic.initOwned(
         allocator,
@@ -519,11 +516,7 @@ pub fn addNode(
     if (context.state != .building) return error.InvalidLifecycle;
     if (tag == .root and context.nodes.len != 0) return error.InvalidRootNode;
     const node_end = try checkedEnd(context.nodes.len, 1, max_node_count);
-    try context.nodes.append(allocator, .{
-        .tag = tag,
-        .main_token = main_token,
-        .data = data,
-    });
+    try context.nodes.append(allocator, .{ .tag = tag, .main_token = main_token, .data = data });
     return @fromBackingInt(node_end - 1);
 }
 

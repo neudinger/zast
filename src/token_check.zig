@@ -27,10 +27,8 @@ pub fn checkQuotedString(
         const chunk: []const u8 = if (quoted[index] == '\\') escape_blk: {
             const escape_index = index + 1;
             if (escape_index >= inner_end) return false;
-            const codepoint = switch (std.zig.string_literal.parseEscapeSequence(
-                quoted[0..inner_end],
-                &index,
-            )) {
+            const parsed = std.zig.string_literal.parseEscapeSequence(quoted[0..inner_end], &index);
+            const codepoint = switch (parsed) {
                 .success => |value| value,
                 .failure => return false,
             };
@@ -52,14 +50,13 @@ pub fn checkQuotedString(
         };
         if (hasher) |state| state.update(chunk);
         if (expected) |target| {
-            if (decoded_len + chunk.len > target.len) return false;
-            if (!std.mem.eql(u8, target[decoded_len..][0..chunk.len], chunk)) return false;
+            if (decoded_len + chunk.len > target.len or
+                !std.mem.eql(u8, target[decoded_len..][0..chunk.len], chunk)) return false;
         }
         decoded_len += chunk.len;
     }
     if (for_identifier and decoded_len == 0) return false;
-    if (expected) |target| return decoded_len == target.len;
-    return true;
+    return if (expected) |target| decoded_len == target.len else true;
 }
 
 /// Verify a single-token `"..."` literal with zero heap allocation.

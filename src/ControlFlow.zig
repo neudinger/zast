@@ -70,9 +70,14 @@ const Block = @import("Block.zig");
 const ChildNodes = @import("ChildNodes.zig");
 const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
-const expression_module = @import("Expression.zig");
-const Expression = expression_module.Expression;
+const expr_mod = @import("Expression.zig");
+const Expression = expr_mod.Expression;
+const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
+const Emitter = AstContext.Emitter;
+const NodeIndex = Ast.Node.Index;
+const NodeTag = Ast.Node.Tag;
+const OptNode = Ast.Node.OptionalIndex;
 const Token = std.zig.Token;
 
 /// Control-flow descriptor validation error set (`errors.ControlFlowError`).
@@ -288,11 +293,7 @@ pub const Switch = struct {
 ///
 /// Validates structural preconditions (`ControlFlowError`) before writing syntax.
 /// Allocation, context, and child validation errors propagate and may leave partial output.
-pub fn emit(
-    item: anytype,
-    allocator: std.mem.Allocator,
-    context: *AstContext,
-) anyerror!Ast.Node.Index {
+pub fn emit(item: anytype, allocator: Allocator, context: *AstContext) anyerror!Ast.Node.Index {
     const out = context.emitter(allocator);
     return switch (@TypeOf(item)) {
         IfExpression, If, While => emitConditional(item, out),
@@ -309,18 +310,14 @@ pub fn emit(
 }
 
 /// Package-internal helper shared with `Block` for emitting a `Body` under `mode`.
-pub fn emitBody(
-    body: Body,
-    out: AstContext.Emitter,
-    mode: Block.StatementMode,
-) anyerror!Ast.Node.Index {
+pub fn emitBody(body: Body, out: Emitter, mode: Block.StatementMode) anyerror!Ast.Node.Index {
     return switch (body) {
         .block => |block| block.emit(out.allocator, out.context),
         .statement => |stmt| stmt.emitWithMode(out.allocator, out.context, mode),
     };
 }
 
-fn emitFor(self: For, out: AstContext.Emitter) anyerror!Ast.Node.Index {
+fn emitFor(self: For, out: Emitter) anyerror!Ast.Node.Index {
     const fast = descriptor_check.fast_sink;
     try descriptor_check.forHeader(self.inputs.len, self.captures.len, fast);
     try descriptor_check.controlBranches("for", "body", self.body, self.else_body, fast);
@@ -328,15 +325,11 @@ fn emitFor(self: For, out: AstContext.Emitter) anyerror!Ast.Node.Index {
     const has_else = self.else_body != null;
     const uses_full = self.inputs.len > 1 or has_else;
     // Pre-reserve contiguous [inputs..., body, (else_body)] before child emission.
-    var children = try ChildNodes.init(
-        out.allocator,
-        out.context,
-        self.inputs.len + 1 + @intFromBool(has_else),
-        if (uses_full) 0 else 2,
-    );
+    const total = self.inputs.len + 1 + @intFromBool(has_else);
+    var children = try ChildNodes.init(out.allocator, out.context, total, if (uses_full) 0 else 2);
 
     try emitLoopPrefix(out, self.label, self.is_inline);
-    const for_token = try out.token(.keyword_for, null);
+    const for_tok = try out.token(.keyword_for, null);
     try out.syntax(.l_paren);
     try children.appendCommaSeparated(out, self.inputs, emit);
     try out.syntax(.r_paren);
@@ -346,74 +339,58 @@ fn emitFor(self: For, out: AstContext.Emitter) anyerror!Ast.Node.Index {
     children.appendAssumeCapacity(out.context, body_node);
     if (else_node) |fallback| children.appendAssumeCapacity(out.context, fallback);
 
-    if (!uses_full) return out.addNode(.for_simple, for_token, .{
-        .node_and_node = .{
-            children.inline_nodes[0].unwrap().?,
-            children.inline_nodes[1].unwrap().?,
-        },
-    });
-    return out.addNode(.@"for", for_token, .{
-        .@"for" = .{
-            children.range.start,
-            .{ .inputs = @intCast(self.inputs.len), .has_else = has_else },
-        },
-    });
+    if (!uses_full) return out.addNode(.for_simple, for_tok, .{ .node_and_node = .{
+        children.inline_nodes[0].unwrap().?, children.inline_nodes[1].unwrap().?,
+    } });
+    return out.addNode(.@"for", for_tok, .{ .@"for" = .{
+        children.range.start, .{ .inputs = @intCast(self.inputs.len), .has_else = has_else },
+    } });
 }
 
-fn emitSwitchProng(prong: SwitchProng, out: AstContext.Emitter) anyerror!Ast.Node.Index {
-    const item_count = if (prong.items) |items| items.len else 0;
-    var item_nodes = try ChildNodes.init(out.allocator, out.context, item_count, 1);
+fn emitSwitchProng(prong: SwitchProng, out: Emitter) anyerror!Ast.Node.Index {
+    const count = if (prong.items) |items| items.len else 0;
+    var nodes = try ChildNodes.init(out.allocator, out.context, count, 1);
     if (prong.is_inline) try out.syntax(.keyword_inline);
     if (prong.items) |items|
-        try item_nodes.appendCommaSeparated(out, items, emit)
+        try nodes.appendCommaSeparated(out, items, emit)
     else
         try out.syntax(.keyword_else);
     const arrow = try out.token(.equal_angle_bracket_right, null);
     try out.optCapture(prong.capture);
     const target = try emitBody(prong.body, out, .unterminated);
-    if (!item_nodes.uses_extra) {
-        const tag: Ast.Node.Tag =
-            if (prong.is_inline) .switch_case_inline_one else .switch_case_one;
-        return out.addNode(tag, arrow, .{
-            .opt_node_and_node = .{ item_nodes.inline_nodes[0], target },
-        });
+    if (!nodes.uses_extra) {
+        const tag: NodeTag = if (prong.is_inline) .switch_case_inline_one else .switch_case_one;
+        const first = nodes.inline_nodes[0];
+        return out.addNode(tag, arrow, .{ .opt_node_and_node = .{ first, target } });
     }
-    const range = try item_nodes.appendRange(out.allocator, out.context);
-    const tag: Ast.Node.Tag = if (prong.is_inline) .switch_case_inline else .switch_case;
+    const range = try nodes.appendRange(out.allocator, out.context);
+    const tag: NodeTag = if (prong.is_inline) .switch_case_inline else .switch_case;
     return out.addNode(tag, arrow, .{ .extra_and_node = .{ range, target } });
 }
 
-fn emitSwitch(self: Switch, out: AstContext.Emitter) anyerror!Ast.Node.Index {
+fn emitSwitch(self: Switch, out: Emitter) anyerror!Ast.Node.Index {
     for (self.prongs) |prong| try descriptor_check.switchProng(prong, descriptor_check.fast_sink);
-    var prong_nodes = try ChildNodes.init(out.allocator, out.context, self.prongs.len, 0);
-    const label_token = try out.optLabel(self.label);
-    const keyword_token, const cond_node = try emitConditionHeader(
-        out,
-        .keyword_switch,
-        self.condition.*,
-        null,
-    );
+    var nodes = try ChildNodes.init(out.allocator, out.context, self.prongs.len, 0);
+    const label_tok = try out.optLabel(self.label);
+    const tok, const cond = try emitConditionHeader(out, .keyword_switch, self.condition.*, null);
     try out.syntax(.l_brace);
-    try prong_nodes.appendCommaSeparated(out, self.prongs, emit);
+    try nodes.appendCommaSeparated(out, self.prongs, emit);
     const trailing = self.trailing_comma and self.prongs.len != 0;
     if (trailing) try out.syntax(.comma);
     try out.syntax(.r_brace);
-    const range_index = try prong_nodes.appendRange(out.allocator, out.context);
-    return out.addNode(
-        if (trailing) .switch_comma else .@"switch",
-        label_token orelse keyword_token,
-        .{ .node_and_extra = .{ cond_node, range_index } },
-    );
+    const range_idx = try nodes.appendRange(out.allocator, out.context);
+    const tag: Ast.Node.Tag = if (trailing) .switch_comma else .@"switch";
+    return out.addNode(tag, label_tok orelse tok, .{ .node_and_extra = .{ cond, range_idx } });
 }
 
-fn emitConditional(stmt: anytype, out: AstContext.Emitter) anyerror!Ast.Node.Index {
+fn emitConditional(stmt: anytype, out: Emitter) anyerror!NodeIndex {
     const is_expr = @TypeOf(stmt) == IfExpression;
     const is_while = @TypeOf(stmt) == While;
     const else_body: ?Body = if (!is_expr and stmt.else_branch != null)
         stmt.else_branch.?.body
     else
         null;
-    const else_capture: ?[]const u8 = if (is_expr)
+    const else_cap: ?[]const u8 = if (is_expr)
         stmt.else_capture
     else if (stmt.else_branch) |branch|
         branch.capture
@@ -430,133 +407,114 @@ fn emitConditional(stmt: anytype, out: AstContext.Emitter) anyerror!Ast.Node.Ind
         );
         if (is_while) try emitLoopPrefix(out, stmt.label, stmt.is_inline);
     }
+    const kw_tag: Token.Tag = if (is_while) .keyword_while else .keyword_if;
     const keyword, const cond = try emitConditionHeader(
         out,
-        if (is_while) .keyword_while else .keyword_if,
+        kw_tag,
         stmt.condition.*,
         stmt.payload_capture,
     );
     if (is_expr) {
-        const then_node = try expression_module.emitAtPrecedence(
+        const then_node = try expr_mod.emitAtPrecedence(
             stmt.then_expression.*,
             out.allocator,
             out.context,
             .bool_or,
         );
-        try emitElseHeader(out, else_capture);
+        try emitElseHeader(out, else_cap);
         const else_node = try stmt.else_expression.emit(out.allocator, out.context);
-        const data: Ast.Node.If = .{ .then_expr = then_node, .else_expr = else_node };
-        return out.addNodeWithExtra(.@"if", keyword, cond, data, .node_and_extra);
+        const extra: Ast.Node.If = .{ .then_expr = then_node, .else_expr = else_node };
+        return out.addNodeWithExtra(.@"if", keyword, cond, extra, .node_and_extra);
     }
-    const cont: Ast.Node.OptionalIndex = if (is_while)
-        if (stmt.continue_expression) |clause| cont_blk: {
-            try out.syntax(.colon);
-            try out.syntax(.l_paren);
-            const node = try emit(clause.*, out.allocator, out.context);
-            try out.syntax(.r_paren);
-            break :cont_blk node.toOptional();
-        } else .none
-    else
-        .none;
+    const cont: OptNode = if (is_while and stmt.continue_expression != null) cont_blk: {
+        try out.syntax(.colon);
+        try out.syntax(.l_paren);
+        const node = try emit(stmt.continue_expression.?.*, out.allocator, out.context);
+        try out.syntax(.r_paren);
+        break :cont_blk node.toOptional();
+    } else .none;
     const body = if (is_while) stmt.body else stmt.then_body;
-    const body_node, const else_node = try emitBranches(out, body, else_body, else_capture);
+    const body_node, const else_node = try emitBranches(out, body, else_body, else_cap);
     if (else_node) |fallback| {
-        if (is_while) return out.addNodeWithExtra(.@"while", keyword, cond, Ast.Node.While{
-            .cont_expr = cont,
-            .then_expr = body_node,
-            .else_expr = fallback,
-        }, .node_and_extra);
-        return out.addNodeWithExtra(.@"if", keyword, cond, Ast.Node.If{
-            .then_expr = body_node,
-            .else_expr = fallback,
-        }, .node_and_extra);
+        if (is_while) {
+            const extra: Ast.Node.While = .{
+                .cont_expr = cont,
+                .then_expr = body_node,
+                .else_expr = fallback,
+            };
+            return out.addNodeWithExtra(.@"while", keyword, cond, extra, .node_and_extra);
+        }
+        const extra: Ast.Node.If = .{ .then_expr = body_node, .else_expr = fallback };
+        return out.addNodeWithExtra(.@"if", keyword, cond, extra, .node_and_extra);
     }
     if (is_while and cont != .none) {
-        return out.addNodeWithExtra(.while_cont, keyword, cond, Ast.Node.WhileCont{
-            .cont_expr = cont.unwrap().?,
-            .then_expr = body_node,
-        }, .node_and_extra);
+        const extra: Ast.Node.WhileCont = .{ .cont_expr = cont.unwrap().?, .then_expr = body_node };
+        return out.addNodeWithExtra(.while_cont, keyword, cond, extra, .node_and_extra);
     }
-    return out.addNode(if (is_while) .while_simple else .if_simple, keyword, .{
-        .node_and_node = .{ cond, body_node },
-    });
+    const tag: NodeTag = if (is_while) .while_simple else .if_simple;
+    return out.addNode(tag, keyword, .{ .node_and_node = .{ cond, body_node } });
 }
 
 fn emitRangeItem(
     item: anytype,
-    emitter: AstContext.Emitter,
+    out: Emitter,
     comptime dot_tag: Token.Tag,
-    comptime range_tag: Ast.Node.Tag,
+    comptime range_tag: NodeTag,
     comptime open_end: bool,
-) anyerror!Ast.Node.Index {
+) anyerror!NodeIndex {
     return switch (item) {
-        .expression => |expr| expr.emit(emitter.allocator, emitter.context),
+        .expression => |expr| expr.emit(out.allocator, out.context),
         .range => |range| {
-            const start_node = try range.start.emit(emitter.allocator, emitter.context);
-            const ellipsis_token = try emitter.token(dot_tag, null);
+            const start = try range.start.emit(out.allocator, out.context);
+            const dots = try out.token(dot_tag, null);
             if (open_end) {
-                const end_node: Ast.Node.OptionalIndex = if (range.end) |end|
-                    (try expression_module.emitRangeBound(
-                        end,
-                        emitter.allocator,
-                        emitter.context,
-                    )).toOptional()
+                const end: OptNode = if (range.end) |bound|
+                    (try expr_mod.emitRangeBound(bound, out.allocator, out.context)).toOptional()
                 else
                     .none;
-                return emitter.addNode(range_tag, ellipsis_token, .{
-                    .node_and_opt_node = .{ start_node, end_node },
-                });
+                return out.addNode(range_tag, dots, .{ .node_and_opt_node = .{ start, end } });
             }
-            const end_node = try range.end.emit(emitter.allocator, emitter.context);
-            return emitter.addNode(range_tag, ellipsis_token, .{
-                .node_and_node = .{ start_node, end_node },
-            });
+            const end = try range.end.emit(out.allocator, out.context);
+            return out.addNode(range_tag, dots, .{ .node_and_node = .{ start, end } });
         },
     };
 }
 
-fn emitLoopPrefix(
-    emitter: AstContext.Emitter,
-    label: ?[]const u8,
-    is_inline: bool,
-) anyerror!void {
-    _ = try emitter.optLabel(label);
-    if (is_inline) try emitter.syntax(.keyword_inline);
+fn emitLoopPrefix(out: Emitter, label: ?[]const u8, is_inline: bool) anyerror!void {
+    _ = try out.optLabel(label);
+    if (is_inline) try out.syntax(.keyword_inline);
 }
 
 fn emitBranches(
-    emitter: AstContext.Emitter,
+    out: Emitter,
     body: Body,
     else_body: ?Body,
-    else_capture: ?[]const u8,
+    else_cap: ?[]const u8,
 ) anyerror!struct { Ast.Node.Index, ?Ast.Node.Index } {
-    const body_node = try emitBody(
-        body,
-        emitter,
-        if (else_body != null) .unterminated else .single_branch,
-    );
+    const mode: Block.StatementMode = if (else_body != null) .unterminated else .single_branch;
+    const body_node = try emitBody(body, out, mode);
     if (else_body) |fallback| {
-        try emitElseHeader(emitter, else_capture);
-        return .{ body_node, try emitBody(fallback, emitter, .block_statement) };
+        try emitElseHeader(out, else_cap);
+        return .{ body_node, try emitBody(fallback, out, .block_statement) };
     }
     return .{ body_node, null };
 }
 
 fn emitConditionHeader(
-    emitter: AstContext.Emitter,
+    out: Emitter,
     keyword: Token.Tag,
     condition: Expression,
     payload_capture: ?Capture,
 ) anyerror!struct { Ast.TokenIndex, Ast.Node.Index } {
-    const keyword_token = try emitter.token(keyword, null);
-    try emitter.syntax(.l_paren);
-    const condition_node = try condition.emit(emitter.allocator, emitter.context);
-    try emitter.syntax(.r_paren);
-    try emitter.optCapture(payload_capture);
-    return .{ keyword_token, condition_node };
+    const tok = try out.token(keyword, null);
+    try out.syntax(.l_paren);
+    const cond = try condition.emit(out.allocator, out.context);
+    try out.syntax(.r_paren);
+    try out.optCapture(payload_capture);
+    return .{ tok, cond };
 }
 
-fn emitElseHeader(emitter: AstContext.Emitter, else_capture: ?[]const u8) anyerror!void {
-    try emitter.syntax(.keyword_else);
-    try emitter.optCapture(else_capture);
+fn emitElseHeader(out: Emitter, else_cap: ?[]const u8) anyerror!void {
+    try out.syntax(.keyword_else);
+    try out.optCapture(else_cap);
 }

@@ -80,11 +80,9 @@ pub fn init(
     std.debug.assert(inline_capacity <= 2);
     if (context.state != .building) return error.InvalidLifecycle;
     const uses_extra = count > inline_capacity;
-    const end = try AstContext.checkedEnd(
-        context.extra_data.items.len,
-        if (uses_extra) count else 0,
-        AstContext.max_extra_words,
-    );
+    const extra_count = if (uses_extra) count else 0;
+    const max_words = AstContext.max_extra_words;
+    const end = try AstContext.checkedEnd(context.extra_data.items.len, extra_count, max_words);
     const start: u32 = @intCast(context.extra_data.items.len);
     if (uses_extra) try context.extra_data.appendNTimes(allocator, empty_slot, count);
     return .{
@@ -104,11 +102,10 @@ pub fn init(
 pub fn appendAssumeCapacity(self: *Self, context: *AstContext, node: Ast.Node.Index) void {
     std.debug.assert(self.len < self.count);
     const optional_node = node.toOptional();
-    if (self.uses_extra) {
-        context.extra_data.items[@backingInt(self.range.start) + self.len] = @backingInt(node);
-    } else {
+    if (self.uses_extra)
+        context.extra_data.items[@backingInt(self.range.start) + self.len] = @backingInt(node)
+    else
         self.inline_nodes[self.len] = optional_node;
-    }
     self.len += 1;
 }
 
@@ -159,12 +156,12 @@ pub fn finishDirect(
     extra_tag: Ast.Node.Tag,
 ) ResultError!Ast.Node.Index {
     std.debug.assert(self.len == self.count);
-    if (!self.uses_extra) {
-        return out.addNode(inline_tag, main_token, .{
+    return if (!self.uses_extra)
+        out.addNode(inline_tag, main_token, .{
             .opt_node_and_opt_node = .{ self.inline_nodes[0], self.inline_nodes[1] },
-        });
-    }
-    return out.addNode(extra_tag, main_token, .{ .extra_range = self.range });
+        })
+    else
+        out.addNode(extra_tag, main_token, .{ .extra_range = self.range });
 }
 
 /// Finalize a lead-node + child-list construct choosing inline vs `SubRange` extra data.

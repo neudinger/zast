@@ -264,6 +264,7 @@ const Expression = @import("Expression.zig").Expression;
 const Block = @import("Block.zig");
 const Declaration = @import("Declaration.zig");
 /// Standard AST node layouts used for function prototypes and declarations.
+const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const Self = @This();
 
@@ -327,23 +328,20 @@ pub const Parameter = struct {
         allocator: std.mem.Allocator,
         context: *AstContext,
     ) anyerror!Ast.Node.OptionalIndex {
-        const emit_ctx = context.emitter(allocator);
+        const out = context.emitter(allocator);
         switch (parameter.qualifier) {
             .none => {},
-            .@"comptime" => try emit_ctx.syntax(.keyword_comptime),
-            .@"noalias" => try emit_ctx.syntax(.keyword_noalias),
+            .@"comptime" => try out.syntax(.keyword_comptime),
+            .@"noalias" => try out.syntax(.keyword_noalias),
         }
         if (parameter.name) |name| {
-            _ = try emit_ctx.token(.identifier, name);
-            try emit_ctx.syntax(.colon);
+            _ = try out.token(.identifier, name);
+            try out.syntax(.colon);
         }
         return switch (parameter.type_spec) {
-            .explicit => |type_expr| (try type_expr.emitTypeExpression(
-                allocator,
-                context,
-            )).toOptional(),
+            .explicit => |expr| (try expr.emitTypeExpression(allocator, context)).toOptional(),
             .@"anytype" => anytype_blk: {
-                try emit_ctx.syntax(.keyword_anytype);
+                try out.syntax(.keyword_anytype);
                 break :anytype_blk .none;
             },
         };
@@ -436,11 +434,7 @@ pub fn validateParameters(self: *const Self) errors.FunctionError!void {
 /// ```zig
 /// fn (u32) u32
 /// ```
-pub fn emitType(
-    self: *const Self,
-    allocator: std.mem.Allocator,
-    context: *AstContext,
-) !Ast.Node.Index {
+pub fn emitType(self: *const Self, allocator: Allocator, context: *AstContext) !Ast.Node.Index {
     return self.emitPrototype(allocator, context, null, .private);
 }
 
@@ -498,18 +492,15 @@ pub fn emitNode(
     name: []const u8,
     visibility: Declaration.Visibility,
 ) !Ast.Node.Index {
-    const emit_ctx = context.emitter(allocator);
-    const prototype_node = try self.emitPrototype(allocator, context, name, visibility);
+    const out = context.emitter(allocator);
+    const proto_node = try self.emitPrototype(allocator, context, name, visibility);
     if (self.modifier == .@"extern") {
-        try emit_ctx.syntax(.semicolon);
-        return prototype_node;
+        try out.syntax(.semicolon);
+        return proto_node;
     }
     const body_node = try self.body.emit(allocator, context);
-    return emit_ctx.addNode(
-        .fn_decl,
-        context.nodes.items(.main_token)[@backingInt(prototype_node)],
-        .{ .node_and_node = .{ prototype_node, body_node } },
-    );
+    const main_tok = context.nodes.items(.main_token)[@backingInt(proto_node)];
+    return out.addNode(.fn_decl, main_tok, .{ .node_and_node = .{ proto_node, body_node } });
 }
 
 /// Emit a named function definition or `extern` prototype and register it at root.
@@ -606,24 +597,19 @@ fn emitPrototype(
     try emit_ctx.syntax(.r_paren);
 
     const none_word = @backingInt(Ast.Node.OptionalIndex.none);
+    const second_word = if (children.uses_extra)
+        @backingInt(children.range.end)
+    else
+        @backingInt(children.inline_nodes[0]);
     var extra_words = [6]u32{
-        @backingInt(children.range.start),
-        if (children.uses_extra)
-            @backingInt(children.range.end)
-        else
-            @backingInt(children.inline_nodes[0]),
-        none_word,
-        none_word,
-        none_word,
-        none_word,
+        @backingInt(children.range.start), second_word, none_word, none_word, none_word, none_word,
     };
     inline for (.{
         .{ self.alignment, std.zig.Token.Tag.keyword_align, 2 },
         .{ self.calling_convention, std.zig.Token.Tag.keyword_callconv, 5 },
     }) |clause| {
-        extra_words[clause[2]] = @backingInt(
-            try Expression.emitClause(clause[0], allocator, context, clause[1]),
-        );
+        const node = try Expression.emitClause(clause[0], allocator, context, clause[1]);
+        extra_words[clause[2]] = @backingInt(node);
     }
     if (self.inferred_error_set) try emit_ctx.syntax(.bang);
     const return_node = try self.return_type.emitTypeExpression(allocator, context);
@@ -634,10 +620,8 @@ fn emitPrototype(
             .opt_node_and_opt_node = .{ children.inline_nodes[0], return_node.toOptional() },
         });
     }
-    const extra_index = try context.addExtra(
-        allocator,
-        extra_words[@intFromBool(!children.uses_extra)..if (has_clauses) 6 else 2],
-    );
+    const extra_slice = extra_words[@intFromBool(!children.uses_extra)..if (has_clauses) 6 else 2];
+    const extra_index = try context.addExtra(allocator, extra_slice);
     const proto_tag: Ast.Node.Tag = if (has_clauses)
         (if (children.uses_extra) .fn_proto else .fn_proto_one)
     else

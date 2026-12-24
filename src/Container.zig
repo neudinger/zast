@@ -158,11 +158,11 @@ pub const Member = union(enum) {
     pub fn emit(member: Member, allocator: Allocator, context: *AstContext) !Ast.Node.Index {
         return switch (member) {
             .field => |field| field.emit(allocator, context),
-            inline .function, .declaration => |binding| binding.declaration.emitNode(
+            inline .function, .declaration => |bind| bind.declaration.emitNode(
                 allocator,
                 context,
-                binding.name,
-                binding.visibility,
+                bind.name,
+                bind.visibility,
             ),
         };
     }
@@ -187,12 +187,8 @@ pub fn emitType(self: *const Self, allocator: Allocator, context: *AstContext) !
 
     const main_token = switch (self.kind) {
         .@"struct" => |info| struct_blk: {
-            switch (info.layout) {
-                .automatic => {},
-                inline .@"extern", .@"packed" => |layout| try emit_ctx.syntax(
-                    @field(std.zig.Token.Tag, "keyword_" ++ @tagName(layout)),
-                ),
-            }
+            if (info.layout == .@"extern") try emit_ctx.syntax(.keyword_extern);
+            if (info.layout == .@"packed") try emit_ctx.syntax(.keyword_packed);
             const struct_token = try emit_ctx.token(.keyword_struct, null);
             argument_node = (try Expression.emitOptionalType(
                 info.backing_type,
@@ -219,11 +215,11 @@ pub fn emitType(self: *const Self, allocator: Allocator, context: *AstContext) !
                 },
                 .enum_type => |type_expr| {
                     try emit_ctx.syntax(.l_paren);
-                    const argument = if (type_expr == .type_description)
+                    const arg = if (type_expr == .type_description)
                         Expression{ .grouped = &type_expr }
                     else
                         type_expr;
-                    argument_node = try argument.emit(allocator, context);
+                    argument_node = try arg.emit(allocator, context);
                     try emit_ctx.syntax(.r_paren);
                 },
             }
@@ -261,16 +257,13 @@ pub fn emitType(self: *const Self, allocator: Allocator, context: *AstContext) !
     }
     try emit_ctx.syntax(.r_brace);
 
-    const family = ([2][5]Ast.Node.Tag{
-        .{
-            .container_decl,              .container_decl_trailing, .container_decl_arg,
-            .container_decl_arg_trailing, .container_decl_two,
-        },
-        .{
-            .tagged_union,                   .tagged_union_trailing, .tagged_union_enum_tag,
-            .tagged_union_enum_tag_trailing, .tagged_union_two,
-        },
-    })[@intFromBool(is_tagged_union)];
+    const family: [5]Ast.Node.Tag = if (is_tagged_union) .{
+        .tagged_union,                   .tagged_union_trailing, .tagged_union_enum_tag,
+        .tagged_union_enum_tag_trailing, .tagged_union_two,
+    } else .{
+        .container_decl,              .container_decl_trailing, .container_decl_arg,
+        .container_decl_arg_trailing, .container_decl_two,
+    };
 
     if (argument_node == null and member_count == 0) {
         return emit_ctx.addNode(family[4], main_token, .{

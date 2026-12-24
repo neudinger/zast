@@ -126,8 +126,8 @@ pub const Diagnostic = struct {
 
     /// Format this diagnostic as `[code] path: detail` via `{f}`.
     pub fn format(self: Diagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        const display_path = if (self.path.len == 0) "<root>" else self.path;
-        try writer.print("[{s}] {s}: {s}", .{ @tagName(self.code), display_path, self.detail });
+        const path = if (self.path.len == 0) "<root>" else self.path;
+        try writer.print("[{s}] {s}: {s}", .{ @tagName(self.code), path, self.detail });
     }
 
     /// Allocate and return the complete formatted diagnostic (`[code] path: detail`).
@@ -136,70 +136,73 @@ pub const Diagnostic = struct {
     }
 };
 
+fn knownErrorInfo(err: errors.Error) struct { Code, []const u8 } {
+    const desc: Code = .invalid_descriptor;
+    const life: Code = .invalid_lifecycle;
+    const ident: Code = .invalid_identifier;
+    return switch (err) {
+        error.IndexOverflow => .{ .index_overflow, "AST index or count exceeds u32 bounds" },
+        error.MissingRootNode => .{ life, "context has no root node (nodes.len == 0)" },
+        error.InvalidRootNode => .{ life, "node zero is not .root" },
+        error.InvalidLifecycle => .{ life, "context is not building or already has .eof" },
+        error.MissingTokenSpelling => .{ desc, "token tag requires an explicit spelling" },
+        error.InvalidAstInvariant => .{ .invalid_ast_invariant, "AST violates an invariant" },
+        error.InvalidComptimeDeclaration => .{ desc, "comptime var requires private local var" },
+        error.MissingBackingType => .{ desc, "enum requires an explicit backing_type" },
+        error.MissingFieldType => .{ desc, "field requires a type_expression" },
+        error.MissingParameterName => .{ desc, "named function parameter requires a name" },
+        error.InvalidFunctionModifier => .{ desc, "invalid function modifier or clause" },
+        error.UnexpectedFunctionBody => .{ desc, "extern function cannot specify a body" },
+        error.ParameterCountMismatch => .{ desc, "emitted parameter count diverged" },
+        error.NonContiguousFields => .{ desc, "struct fields must be one contiguous group" },
+        error.UnexpectedBackingType => .{ desc, "only packed structs allow backing_type" },
+        error.EmptyForInputs => .{ desc, "for loop requires at least one input" },
+        error.CaptureCountMismatch => .{ desc, "for loop capture count must match inputs" },
+        error.InvalidBranchStatement => .{ desc, "invalid statement kind in branch" },
+        error.InvalidSwitchProng => .{ desc, "switch prong items must be null or non-empty" },
+        error.EmptyIdentifier => .{ ident, "identifier spelling must not be empty" },
+        error.InvalidIdentifier => .{ ident, "invalid Zig identifier or builtin spelling" },
+        error.InvalidLiteral => .{ .invalid_literal, "invalid Zig literal spelling" },
+        error.CycleDetected => .{ .cycle_detected, "cycle detected in descriptor graph" },
+        error.DepthLimitExceeded => .{
+            .depth_limit_exceeded,
+            "descriptor nesting exceeds max_depth",
+        },
+        error.NodeBudgetExceeded => .{
+            .node_budget_exceeded,
+            "estimated emitted AST nodes exceed max_emitted_nodes",
+        },
+        error.OpaqueDescriptorUnchecked => .{
+            .opaque_descriptor_unchecked,
+            "opaque Expression.fromType descriptor cannot be validated under reject policy",
+        },
+        error.UnsupportedPointerQualifier => .{
+            .unsupported_descriptor,
+            "C pointer rejects allowzero",
+        },
+        error.UnexpectedEnumFieldType => .{ desc, "enum fields cannot have type_expression" },
+    };
+}
+
+fn errorInfo(err: anyerror) struct { Code, []const u8 } {
+    inline for (@typeInfo(errors.Error).error_set.error_names.?) |err_name| {
+        if (err == @field(errors.Error, err_name)) {
+            return knownErrorInfo(@field(errors.Error, err_name));
+        }
+    }
+    return .{ .invalid_descriptor, @errorName(err) };
+}
+
 /// Map any `zast` or custom error to its corresponding `Diagnostics.Code`.
 ///
 /// Unknown custom errors map to `.invalid_descriptor`. Note that capture
 /// validation failures return `IdentifierError` alongside a `Diagnostic` whose
 /// `code` is `.invalid_capture`.
 pub fn codeFromError(err: anyerror) Code {
-    inline for (@typeInfo(errors.Error).error_set.error_names.?) |err_name| {
-        if (err == @field(errors.Error, err_name)) {
-            return switch (@field(errors.Error, err_name)) {
-                error.EmptyIdentifier, error.InvalidIdentifier => .invalid_identifier,
-                error.InvalidLiteral => .invalid_literal,
-                error.CycleDetected => .cycle_detected,
-                error.DepthLimitExceeded => .depth_limit_exceeded,
-                error.NodeBudgetExceeded => .node_budget_exceeded,
-                error.IndexOverflow => .index_overflow,
-                error.InvalidLifecycle,
-                error.MissingRootNode,
-                error.InvalidRootNode,
-                => .invalid_lifecycle,
-                error.OpaqueDescriptorUnchecked => .opaque_descriptor_unchecked,
-                error.InvalidAstInvariant => .invalid_ast_invariant,
-                error.UnsupportedPointerQualifier => .unsupported_descriptor,
-                error.UnexpectedEnumFieldType, error.MissingTokenSpelling => .invalid_descriptor,
-                else => |desc_err| switch (@as(errors.DescriptorError, desc_err)) {
-                    else => .invalid_descriptor,
-                },
-            };
-        }
-    }
-    return .invalid_descriptor;
+    return errorInfo(err)[0];
 }
 
 /// Map any `zast` error to a human-readable diagnostic detail string.
 pub fn errorDetail(err: anyerror) []const u8 {
-    return switch (err) {
-        error.IndexOverflow => "AST index or count exceeds u32 bounds",
-        error.MissingRootNode => "context has no root node (nodes.len == 0)",
-        error.InvalidRootNode => "node zero is not .root",
-        error.InvalidLifecycle => "context is not in .building state or already has .eof",
-        error.MissingTokenSpelling => "token tag requires an explicit spelling",
-        error.InvalidAstInvariant => "built AST buffers violate a structural invariant",
-        error.InvalidComptimeDeclaration => "comptime var is only allowed on private local vars",
-        error.MissingBackingType => "enum requires an explicit backing_type",
-        error.MissingFieldType => "field requires a type_expression",
-        error.MissingParameterName => "named function parameter requires a non-null name",
-        error.InvalidFunctionModifier => "invalid function modifier or prototype clause",
-        error.UnexpectedFunctionBody => "extern function declaration cannot specify a body",
-        error.ParameterCountMismatch => "emitted parameter count diverged from reserved count",
-        error.NonContiguousFields => "struct fields must form one contiguous group",
-        error.UnexpectedBackingType => "only packed structs may specify a backing_type",
-        error.EmptyForInputs => "for loop requires at least one input",
-        error.CaptureCountMismatch => "for loop capture count must match input count",
-        error.InvalidBranchStatement => "invalid statement kind in control-flow branch",
-        error.InvalidSwitchProng => "switch prong items slice must be null or non-empty",
-        error.EmptyIdentifier => "identifier spelling must not be empty",
-        error.InvalidIdentifier => "invalid Zig identifier or builtin spelling",
-        error.InvalidLiteral => "invalid Zig literal spelling",
-        error.CycleDetected => "cycle detected in descriptor graph",
-        error.DepthLimitExceeded => "descriptor nesting exceeds max_depth",
-        error.NodeBudgetExceeded => "estimated emitted AST nodes exceed max_emitted_nodes",
-        error.OpaqueDescriptorUnchecked => "opaque Expression.fromType descriptor " ++
-            "cannot be validated under reject policy",
-        error.UnsupportedPointerQualifier => "C pointers ([*c]T) reject allowzero",
-        error.UnexpectedEnumFieldType => "enum fields cannot specify a type_expression",
-        else => @errorName(err),
-    };
+    return errorInfo(err)[1];
 }

@@ -84,7 +84,6 @@ pub const BindingKind = @FieldType(Declaration, "kind");
 const LitError = AllocError || LiteralError;
 const FreshError = IdentError || errors.IndexError;
 const NodeKey = descriptor_check.NodeKey;
-const VisitedMap = std.AutoHashMapUnmanaged(NodeKey, void);
 const CloneMemo = std.AutoHashMapUnmanaged(NodeKey, usize);
 
 const true_expr: Expression = Literal.boolean(true);
@@ -117,7 +116,7 @@ arena: std.heap.ArenaAllocator,
 /// Arena-backed deterministic fresh-name scope cleared automatically by `reset` and `deinit`.
 scope: Identifier.NameScope = .empty,
 /// Immutable arena-owned descriptors and slices already validated and owned by `arena`.
-owned_ptrs: VisitedMap = .empty,
+owned_ptrs: std.AutoHashMapUnmanaged(NodeKey, void) = .empty,
 
 /// Create a new owning builder backed by `backing_allocator`.
 pub fn init(backing_allocator: Allocator) Self {
@@ -273,16 +272,9 @@ pub fn expr(
     comptime tag: std.meta.Tag(Expression),
     payload: anytype,
 ) BuildError!*const Expression {
-    switch (tag) {
-        .integer_literal => try Literal.validateIntegerLiteral(payload),
-        .string_literal => try Literal.validateStringLiteral(payload),
-        .char_literal => try Literal.validateCharLiteral(payload),
-        .identifier, .enum_literal => try Identifier.validate(payload),
-        .error_set_type => try self.validateStringList(payload),
-        else => {},
-    }
-    const imported = try self.importAs(@FieldType(Expression, @tagName(tag)), payload);
-    return self.box(@unionInit(Expression, @tagName(tag), imported));
+    var memo: CloneMemo = .empty;
+    defer memo.deinit(self.arena.child_allocator);
+    return self.box(try self.importExprTag(tag, payload, &memo));
 }
 
 /// Construct any `Block.Statement` variant by `tag`, validating and cloning `payload` into arena.
@@ -508,229 +500,29 @@ fn isStaticExpr(ptr: anytype) bool {
         ptr == &Literal.undefined_value or ptr == &void_expr;
 }
 
+fn isSinglePtr(comptime Candidate: type) bool {
+    return @typeInfo(Candidate) == .pointer and @typeInfo(Candidate).pointer.size == .one;
+}
+
 fn isStringLike(comptime Candidate: type) bool {
     if (Candidate == []const u8 or Candidate == []u8) return true;
-    const info = @typeInfo(Candidate);
-    if (info == .pointer and info.pointer.size == .one) {
-        const child_info = @typeInfo(info.pointer.child);
-        return child_info == .array and child_info.array.child == u8;
-    }
-    return false;
+    return isSinglePtr(Candidate) and @typeInfo(@typeInfo(Candidate).pointer.child) == .array and
+        @typeInfo(@typeInfo(Candidate).pointer.child).array.child == u8;
 }
 
 fn isTupleValue(comptime Candidate: type) bool {
-    const Base = if (@typeInfo(Candidate) == .pointer and @typeInfo(Candidate).pointer.size == .one)
-        @typeInfo(Candidate).pointer.child
-    else
-        Candidate;
+    const Base = if (isSinglePtr(Candidate)) @typeInfo(Candidate).pointer.child else Candidate;
     return @typeInfo(Base) == .@"struct" and @typeInfo(Base).@"struct".is_tuple;
 }
 
 fn isArrayPtr(comptime Candidate: type) bool {
-    const info = @typeInfo(Candidate);
-    return info == .pointer and info.pointer.size == .one and
-        @typeInfo(info.pointer.child) == .array;
-}
-
-fn validateStringList(self: *const Self, value: anytype) IdentError!void {
-    const ValueType = @TypeOf(value);
-    if (comptime isTupleValue(ValueType)) {
-        const tup = if (@typeInfo(ValueType) == .pointer) value.* else value;
-        inline for (@typeInfo(@TypeOf(tup)).@"struct".field_names) |fname| {
-            try Identifier.validate(@field(tup, fname));
-        }
-        return;
-    }
-    const items: []const []const u8 = value;
-    if (items.len == 0 or self.owned_ptrs.contains(NodeKey.of(items))) return;
-    for (items) |name| try Identifier.validate(name);
+    return isSinglePtr(Candidate) and @typeInfo(@typeInfo(Candidate).pointer.child) == .array;
 }
 
 fn importAs(self: *Self, comptime Target: type, value: anytype) BuildError!Target {
-    var seen: VisitedMap = .empty;
-    defer seen.deinit(self.arena.child_allocator);
-    try self.validateAs(Target, value, &seen);
     var memo: CloneMemo = .empty;
     defer memo.deinit(self.arena.child_allocator);
-    return self.cloneAs(Target, value, &memo);
-}
-
-fn validateField(
-    self: *const Self,
-    comptime ParentType: type,
-    comptime field_name: []const u8,
-    comptime FieldType: type,
-    field_value: anytype,
-    seen: *VisitedMap,
-) BuildError!void {
-    const ValueType = @TypeOf(field_value);
-    if (FieldType == []const u8) {
-        if (comptime !isStringLike(ValueType)) {
-            @compileError("expected string for field '" ++ field_name ++ "' on " ++
-                @typeName(ParentType));
-        }
-        const role = comptime descriptor_check.stringFieldRole(ParentType, field_name);
-        return descriptor_check.validateNameRole(role, field_value);
-    }
-    if (FieldType == ?[]const u8) {
-        if (ValueType == @TypeOf(null)) return;
-        const role = comptime descriptor_check.stringFieldRole(ParentType, field_name);
-        if (comptime @typeInfo(ValueType) == .optional) {
-            if (field_value) |spelling| return descriptor_check.validateNameRole(role, spelling);
-            return;
-        }
-        if (comptime !isStringLike(ValueType)) {
-            @compileError("expected ?string for field '" ++ field_name ++ "' on " ++
-                @typeName(ParentType));
-        }
-        return descriptor_check.validateNameRole(role, field_value);
-    }
-    return self.validateAs(FieldType, field_value, seen);
-}
-
-fn validateAs(
-    self: *const Self,
-    comptime Target: type,
-    value: anytype,
-    seen: *VisitedMap,
-) BuildError!void {
-    const ValueType = @TypeOf(value);
-    if (Target == @FieldType(Expression, "type_description")) return;
-    if (comptime @typeInfo(Target) == .pointer and @typeInfo(Target).pointer.size == .one) {
-        const Child = @typeInfo(Target).pointer.child;
-        if (comptime @typeInfo(ValueType) == .pointer and
-            @typeInfo(ValueType).pointer.size == .one and
-            @typeInfo(ValueType).pointer.child == Child)
-        {
-            if (isStaticExpr(value)) return;
-            const key = NodeKey.of(value);
-            if (self.owned_ptrs.contains(key) or seen.contains(key)) return;
-            try self.validateAs(Child, value.*, seen);
-            try seen.put(self.arena.child_allocator, key, {});
-            return;
-        }
-        return self.validateAs(Child, value, seen);
-    }
-    if (comptime @typeInfo(ValueType) == .pointer and @typeInfo(ValueType).pointer.size == .one and
-        @typeInfo(Target) != .pointer and !isStringLike(ValueType))
-    {
-        if (isStaticExpr(value)) return;
-        const key = NodeKey.of(value);
-        if (self.owned_ptrs.contains(key) or seen.contains(key)) return;
-        try self.validateAs(Target, value.*, seen);
-        try seen.put(self.arena.child_allocator, key, {});
-        return;
-    }
-    if (Target == Expression) return self.validateExpr(value, seen);
-    if (Target == FunctionDeclaration.Modifier) return validateModifier(value);
-    switch (@typeInfo(Target)) {
-        .void, .bool, .int, .float, .@"enum" => {},
-        .optional => |info| if (ValueType == @TypeOf(null))
-            return
-        else if (comptime @typeInfo(ValueType) == .optional) {
-            if (value) |inner| try self.validateAs(info.child, inner, seen);
-        } else try self.validateAs(info.child, value, seen),
-        .pointer => |info| switch (info.size) {
-            .slice => {
-                if (info.child == u8) {
-                    if (comptime !isStringLike(ValueType)) {
-                        @compileError("Builder expected string, found " ++ @typeName(ValueType));
-                    }
-                    return;
-                }
-                if (comptime isTupleValue(ValueType)) {
-                    const tup = if (@typeInfo(ValueType) == .pointer) value.* else value;
-                    inline for (@typeInfo(@TypeOf(tup)).@"struct".field_names) |fname| {
-                        try self.validateAs(info.child, @field(tup, fname), seen);
-                    }
-                    return;
-                }
-                const items = if (comptime isArrayPtr(ValueType)) value[0..] else value;
-                if (items.len == 0) return;
-                if (comptime @typeInfo(@TypeOf(items)).pointer.child == info.child) {
-                    const key = NodeKey.of(items);
-                    if (self.owned_ptrs.contains(key) or seen.contains(key)) return;
-                    for (items) |item| try self.validateAs(info.child, item, seen);
-                    try seen.put(self.arena.child_allocator, key, {});
-                } else {
-                    for (items) |item| try self.validateAs(info.child, item, seen);
-                }
-            },
-            else => @compileError("Builder.validateAs unsupported pointer: " ++ @typeName(Target)),
-        },
-        .@"struct" => |info| {
-            comptime checkStructFields(Target, ValueType);
-            inline for (info.field_names, info.field_types) |name, FieldType| {
-                if (@hasField(ValueType, name)) {
-                    try self.validateField(Target, name, FieldType, @field(value, name), seen);
-                }
-            }
-        },
-        .@"union" => {
-            if (comptime @typeInfo(ValueType) == .enum_literal) return;
-            if (comptime @typeInfo(ValueType) == .@"struct") {
-                const tag_name = comptime singleUnionField(Target, ValueType);
-                return self.validateAs(@FieldType(Target, tag_name), @field(value, tag_name), seen);
-            }
-            switch (value) {
-                inline else => |payload, tag| try self.validateAs(
-                    @FieldType(Target, @tagName(tag)),
-                    payload,
-                    seen,
-                ),
-            }
-        },
-        else => @compileError("Builder.validateAs unsupported type: " ++ @typeName(Target)),
-    }
-}
-
-fn validateModifier(value: anytype) LiteralError!void {
-    const ValueType = @TypeOf(value);
-    if (comptime @typeInfo(ValueType) == .enum_literal) return;
-    if (comptime @typeInfo(ValueType) == .@"struct") {
-        const tag_name = comptime singleUnionField(FunctionDeclaration.Modifier, ValueType);
-        if (comptime std.mem.eql(u8, tag_name, "extern")) {
-            const lib = @field(value, "extern");
-            const LibType = @TypeOf(lib);
-            const maybe_str: ?[]const u8 = if (LibType == @TypeOf(null))
-                null
-            else if (comptime @typeInfo(LibType) == .optional)
-                if (lib) |inner| inner else null
-            else
-                lib;
-            return descriptor_check.externLibrary(.{ .@"extern" = maybe_str }, true);
-        }
-        return;
-    }
-    return descriptor_check.externLibrary(value, true);
-}
-
-fn validateExpr(self: *const Self, value: anytype, seen: *VisitedMap) BuildError!void {
-    const ValueType = @TypeOf(value);
-    if (comptime @typeInfo(ValueType) == .@"struct") {
-        const tag_name = comptime singleUnionField(Expression, ValueType);
-        const tag = comptime @field(std.meta.Tag(Expression), tag_name);
-        return self.validateExprVariant(tag, @field(value, tag_name), seen);
-    }
-    return switch (value) {
-        inline else => |payload, tag| self.validateExprVariant(tag, payload, seen),
-    };
-}
-
-fn validateExprVariant(
-    self: *const Self,
-    comptime tag: std.meta.Tag(Expression),
-    payload: anytype,
-    seen: *VisitedMap,
-) BuildError!void {
-    return switch (tag) {
-        .integer_literal => Literal.validateIntegerLiteral(payload),
-        .string_literal => Literal.validateStringLiteral(payload),
-        .char_literal => Literal.validateCharLiteral(payload),
-        .identifier, .enum_literal => Identifier.validate(payload),
-        .error_set_type => self.validateStringList(payload),
-        else => self.validateAs(@FieldType(Expression, @tagName(tag)), payload, seen),
-    };
+    return self.importVal(Target, value, &memo);
 }
 
 fn checkStructFields(comptime Target: type, comptime ValueType: type) void {
@@ -758,7 +550,54 @@ fn singleUnionField(comptime Target: type, comptime ValueType: type) []const u8 
     return tag_name;
 }
 
-fn cloneAs(
+fn importExprTag(
+    self: *Self,
+    comptime tag: std.meta.Tag(Expression),
+    payload: anytype,
+    memo: *CloneMemo,
+) BuildError!Expression {
+    const FieldType = @FieldType(Expression, @tagName(tag));
+    switch (tag) {
+        .integer_literal => try Literal.validateIntegerLiteral(payload),
+        .string_literal => try Literal.validateStringLiteral(payload),
+        .char_literal => try Literal.validateCharLiteral(payload),
+        .identifier, .enum_literal => try Identifier.validate(payload),
+        .error_set_type => {
+            const names = try self.importVal(FieldType, payload, memo);
+            for (names) |name| try Identifier.validate(name);
+            return .{ .error_set_type = names };
+        },
+        else => {},
+    }
+    return @unionInit(Expression, @tagName(tag), try self.importVal(FieldType, payload, memo));
+}
+
+fn importStringField(
+    self: *Self,
+    comptime ParentType: type,
+    comptime field_name: []const u8,
+    comptime FieldType: type,
+    field_value: anytype,
+) BuildError!FieldType {
+    const ValueType = @TypeOf(field_value);
+    const role = comptime descriptor_check.stringFieldRole(ParentType, field_name);
+    if (FieldType == ?[]const u8) {
+        if (ValueType == @TypeOf(null)) return null;
+        if (comptime @typeInfo(ValueType) == .optional) {
+            const spelling = field_value orelse return null;
+            try descriptor_check.validateNameRole(role, spelling);
+            return try self.dupeOwned(spelling);
+        }
+    }
+    if (comptime !isStringLike(ValueType)) {
+        @compileError("expected string for field '" ++ field_name ++ "' on " ++
+            @typeName(ParentType));
+    }
+    try descriptor_check.validateNameRole(role, field_value);
+    return try self.dupeOwned(field_value);
+}
+
+fn importVal(
     self: *Self,
     comptime Target: type,
     value: anytype,
@@ -766,125 +605,142 @@ fn cloneAs(
 ) BuildError!Target {
     const ValueType = @TypeOf(value);
     if (Target == @FieldType(Expression, "type_description")) return value;
-    if (comptime @typeInfo(Target) == .pointer and @typeInfo(Target).pointer.size == .one) {
+    if (comptime isSinglePtr(Target)) {
         const info = @typeInfo(Target).pointer;
         if (comptime !info.attrs.@"const") {
-            @compileError("Builder.cloneAs expects const pointer, found " ++ @typeName(Target));
+            @compileError("Builder expects const pointer, found " ++ @typeName(Target));
         }
-        if (comptime @typeInfo(ValueType) == .pointer and
-            @typeInfo(ValueType).pointer.size == .one and
-            @typeInfo(ValueType).pointer.child == info.child)
-        {
+        if (comptime isSinglePtr(ValueType) and @typeInfo(ValueType).pointer.child == info.child) {
             if (isStaticExpr(value)) return value;
             const key = NodeKey.of(value);
             if (self.owned_ptrs.contains(key)) return value;
-            if (memo.get(key)) |cached_addr| return @ptrFromInt(cached_addr);
-            const boxed = try self.box(try self.cloneAs(info.child, value.*, memo));
+            if (memo.get(key)) |cached| return @ptrFromInt(cached);
+            const boxed = try self.box(try self.importVal(info.child, value.*, memo));
             try memo.put(self.arena.child_allocator, key, @intFromPtr(boxed));
             return boxed;
         }
-        return self.box(try self.cloneAs(info.child, value, memo));
+        return self.box(try self.importVal(info.child, value, memo));
     }
-    if (comptime @typeInfo(ValueType) == .pointer and @typeInfo(ValueType).pointer.size == .one and
-        @typeInfo(Target) != .pointer and !isStringLike(ValueType))
+    if (comptime isSinglePtr(ValueType) and @typeInfo(Target) != .pointer and
+        !isStringLike(ValueType))
     {
         if (comptime @typeInfo(ValueType).pointer.child == Target) {
             if (isStaticExpr(value) or self.owned_ptrs.contains(NodeKey.of(value))) return value.*;
         }
-        return self.cloneAs(Target, value.*, memo);
+        return self.importVal(Target, value.*, memo);
+    }
+    if (Target == Expression) {
+        if (comptime @typeInfo(ValueType) == .@"struct") {
+            const tag_name = comptime singleUnionField(Expression, ValueType);
+            const tag = comptime @field(std.meta.Tag(Expression), tag_name);
+            return self.importExprTag(tag, @field(value, tag_name), memo);
+        }
+        return switch (value) {
+            inline else => |payload, tag| self.importExprTag(tag, payload, memo),
+        };
     }
     return switch (@typeInfo(Target)) {
         .void, .bool, .int, .float, .@"enum" => value,
         .optional => |info| if (ValueType == @TypeOf(null))
             null
         else if (comptime @typeInfo(ValueType) == .optional)
-            (if (value) |inner| try self.cloneAs(info.child, inner, memo) else null)
+            (if (value) |inner| try self.importVal(info.child, inner, memo) else null)
         else
-            try self.cloneAs(info.child, value, memo),
+            try self.importVal(info.child, value, memo),
         .pointer => |info| switch (info.size) {
             .slice => slice_blk: {
                 if (comptime info.sentinel_ptr != null) {
-                    @compileError("Builder.cloneAs unsupported sentinel slice: " ++
-                        @typeName(Target));
+                    @compileError("Builder unsupported sentinel slice: " ++ @typeName(Target));
                 }
-                if (info.child == u8) break :slice_blk try self.dupeOwned(value);
+                if (info.child == u8) {
+                    if (comptime !isStringLike(ValueType)) {
+                        @compileError("Builder expected string, found " ++ @typeName(ValueType));
+                    }
+                    break :slice_blk try self.dupeOwned(value);
+                }
                 if (comptime isTupleValue(ValueType)) {
-                    const tup = if (@typeInfo(ValueType) == .pointer) value.* else value;
-                    const tup_info = @typeInfo(@TypeOf(tup)).@"struct";
-                    if (tup_info.field_types.len == 0) break :slice_blk &.{};
-                    const items = try self.allocator().alloc(info.child, tup_info.field_types.len);
-                    inline for (tup_info.field_names, 0..) |fname, idx| {
-                        items[idx] = try self.cloneAs(info.child, @field(tup, fname), memo);
+                    const tup = if (comptime isSinglePtr(ValueType)) value.* else value;
+                    const fields = @typeInfo(@TypeOf(tup)).@"struct".field_names;
+                    if (fields.len == 0) break :slice_blk &.{};
+                    const items = try self.allocator().alloc(info.child, fields.len);
+                    inline for (fields, 0..) |fname, idx| {
+                        items[idx] = try self.importVal(info.child, @field(tup, fname), memo);
                     }
                     try self.markOwnedSlice(items);
                     break :slice_blk items;
                 }
                 const src = if (comptime isArrayPtr(ValueType)) value[0..] else value;
-                if (src.len == 0) break :slice_blk &.{};
-                if (comptime @typeInfo(@TypeOf(src)).pointer.child == info.child) {
-                    const key = NodeKey.of(src);
-                    if (self.owned_ptrs.contains(key)) break :slice_blk src;
-                    if (memo.get(key)) |cached_addr| {
-                        const ptr: [*]const info.child = @ptrFromInt(cached_addr);
-                        break :slice_blk ptr[0..src.len];
-                    }
-                    const items = try self.allocator().alloc(info.child, src.len);
-                    for (src, items) |item, *slot| {
-                        slot.* = try self.cloneAs(info.child, item, memo);
-                    }
-                    try self.markOwnedSlice(items);
-                    try memo.put(self.arena.child_allocator, key, @intFromPtr(items.ptr));
-                    break :slice_blk items;
-                }
-                const items = try self.allocator().alloc(info.child, src.len);
-                for (src, items) |item, *slot| {
-                    slot.* = try self.cloneAs(info.child, item, memo);
-                }
-                try self.markOwnedSlice(items);
-                break :slice_blk items;
+                break :slice_blk try self.importSlice(info.child, src, memo);
             },
-            else => @compileError("Builder.cloneAs unsupported pointer: " ++ @typeName(Target)),
+            else => @compileError("Builder unsupported pointer: " ++ @typeName(Target)),
         },
         .@"struct" => |info| struct_blk: {
+            comptime checkStructFields(Target, ValueType);
             var copied: Target = undefined;
             inline for (
                 info.field_names,
                 info.field_types,
                 info.field_attrs,
-            ) |field_name, FieldType, attrs| {
-                @field(copied, field_name) = if (@hasField(ValueType, field_name))
-                    try self.cloneAs(FieldType, @field(value, field_name), memo)
+            ) |name, FieldType, attrs| {
+                @field(copied, name) = if (@hasField(ValueType, name))
+                    (if (FieldType == []const u8 or FieldType == ?[]const u8)
+                        try self.importStringField(Target, name, FieldType, @field(value, name))
+                    else
+                        try self.importVal(FieldType, @field(value, name), memo))
                 else if (comptime attrs.defaultValue(FieldType)) |default_val|
                     default_val
                 else
-                    @compileError("missing required field '" ++ field_name ++ "' for " ++
+                    @compileError("missing required field '" ++ name ++ "' for " ++
                         @typeName(Target));
             }
             break :struct_blk copied;
         },
         .@"union" => |info| union_blk: {
             if (info.tag_type == null) {
-                @compileError("Builder.cloneAs requires tagged union, found " ++ @typeName(Target));
+                @compileError("Builder requires tagged union, found " ++ @typeName(Target));
             }
-            if (comptime @typeInfo(ValueType) == .enum_literal) {
-                break :union_blk @unionInit(Target, @tagName(value), {});
-            }
-            if (comptime @typeInfo(ValueType) == .@"struct") {
+            const res: Target = if (comptime @typeInfo(ValueType) == .enum_literal)
+                @unionInit(Target, @tagName(value), {})
+            else if (comptime @typeInfo(ValueType) == .@"struct") tag_blk: {
                 const tag_name = comptime singleUnionField(Target, ValueType);
-                break :union_blk @unionInit(
-                    Target,
-                    tag_name,
-                    try self.cloneAs(@FieldType(Target, tag_name), @field(value, tag_name), memo),
+                const payload = try self.importVal(
+                    @FieldType(Target, tag_name),
+                    @field(value, tag_name),
+                    memo,
                 );
-            }
-            break :union_blk switch (value) {
+                break :tag_blk @unionInit(Target, tag_name, payload);
+            } else switch (value) {
                 inline else => |payload, tag| @unionInit(
                     Target,
                     @tagName(tag),
-                    try self.cloneAs(@FieldType(Target, @tagName(tag)), payload, memo),
+                    try self.importVal(@FieldType(Target, @tagName(tag)), payload, memo),
                 ),
             };
+            if (Target == FunctionDeclaration.Modifier) {
+                try descriptor_check.externLibrary(res, true);
+            }
+            break :union_blk res;
         },
-        else => @compileError("Builder.cloneAs unsupported type: " ++ @typeName(Target)),
+        else => @compileError("Builder unsupported type: " ++ @typeName(Target)),
     };
+}
+
+fn importSlice(
+    self: *Self,
+    comptime Child: type,
+    src: anytype,
+    memo: *CloneMemo,
+) BuildError![]const Child {
+    if (src.len == 0) return &.{};
+    const same_child = comptime @typeInfo(@TypeOf(src)).pointer.child == Child;
+    const key = if (same_child) NodeKey.of(src) else undefined;
+    if (same_child) {
+        if (self.owned_ptrs.contains(key)) return src;
+        if (memo.get(key)) |cached| return @as([*]const Child, @ptrFromInt(cached))[0..src.len];
+    }
+    const items = try self.allocator().alloc(Child, src.len);
+    for (src, items) |item, *slot| slot.* = try self.importVal(Child, item, memo);
+    try self.markOwnedSlice(items);
+    if (same_child) try memo.put(self.arena.child_allocator, key, @intFromPtr(items.ptr));
+    return items;
 }

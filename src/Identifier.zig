@@ -46,6 +46,7 @@ const std = @import("std");
 const errors = @import("errors.zig");
 const token_check = @import("token_check.zig");
 const Allocator = std.mem.Allocator;
+const IdError = Allocator.Error || Error;
 
 /// Identifier escaping and validation error set (`errors.IdentifierError`).
 pub const Error = errors.IdentifierError;
@@ -174,16 +175,14 @@ pub const NameScope = struct {
 
     /// Release all reserved identifiers, spellings, prefix keys, and hash-map buffers.
     pub fn deinit(self: *NameScope, allocator: Allocator) void {
-        var reserved_iter = self.reserved.iterator();
-        while (reserved_iter.next()) |entry| {
-            const raw_key = entry.key_ptr.*;
-            const stored = entry.value_ptr.*;
-            if (stored.ptr != raw_key.ptr) allocator.free(stored);
-            allocator.free(raw_key);
+        var iter = self.reserved.iterator();
+        while (iter.next()) |entry| {
+            if (entry.value_ptr.*.ptr != entry.key_ptr.*.ptr) allocator.free(entry.value_ptr.*);
+            allocator.free(entry.key_ptr.*);
         }
         self.reserved.deinit(allocator);
-        var counter_iter = self.counters.keyIterator();
-        while (counter_iter.next()) |key| allocator.free(key.*);
+        var keys = self.counters.keyIterator();
+        while (keys.next()) |key| allocator.free(key.*);
         self.counters.deinit(allocator);
         self.* = .empty;
     }
@@ -228,11 +227,10 @@ pub const NameScope = struct {
         self: *NameScope,
         allocator: Allocator,
         raw_name: []const u8,
-    ) (Allocator.Error || Error)![]const u8 {
+    ) IdError![]const u8 {
         try validateRaw(raw_name);
         if (self.reserved.get(raw_name)) |existing| return existing;
-        const owned_raw = try allocator.dupe(u8, raw_name);
-        return self.insertDecodedOwned(allocator, owned_raw);
+        return self.insertDecodedOwned(allocator, try allocator.dupe(u8, raw_name));
     }
 
     /// Validate an already-formatted `spelling` via `Identifier.validate` and reserve its
@@ -250,7 +248,7 @@ pub const NameScope = struct {
         self: *NameScope,
         allocator: Allocator,
         spelling: []const u8,
-    ) (Allocator.Error || Error)![]const u8 {
+    ) IdError![]const u8 {
         const decoded = try decode(allocator, spelling);
         if (self.reserved.get(decoded)) |existing| {
             allocator.free(decoded);
@@ -301,12 +299,11 @@ pub const NameScope = struct {
             errdefer allocator.free(raw_candidate);
             const escaped = try escapeOwnedOrReuse(allocator, raw_candidate);
             errdefer if (escaped.ptr != raw_candidate.ptr) allocator.free(escaped);
-
             if (existing_counter) |ptr| {
                 ptr.* = next_counter;
             } else {
-                const owned_prefix = try allocator.dupe(u8, raw_prefix);
-                self.counters.putAssumeCapacityNoClobber(owned_prefix, next_counter);
+                const owned = try allocator.dupe(u8, raw_prefix);
+                self.counters.putAssumeCapacityNoClobber(owned, next_counter);
             }
             self.reserved.putAssumeCapacityNoClobber(raw_candidate, escaped);
             return escaped;
@@ -317,22 +314,17 @@ pub const NameScope = struct {
         self: *NameScope,
         allocator: Allocator,
         owned_raw: []u8,
-    ) (Allocator.Error || Error)![]const u8 {
+    ) IdError![]const u8 {
         errdefer allocator.free(owned_raw);
         const stored = try escapeOwnedOrReuse(allocator, owned_raw);
         errdefer if (stored.ptr != owned_raw.ptr) allocator.free(stored);
-
         try self.reserved.putNoClobber(allocator, owned_raw, stored);
         return stored;
     }
 };
 
-fn escapeOwnedOrReuse(allocator: Allocator, owned_raw: []u8) (Allocator.Error || Error)![]u8 {
-    if (std.zig.isValidId(owned_raw) and
-        !std.zig.isPrimitive(owned_raw) and
-        !std.zig.isUnderscore(owned_raw))
-    {
-        return owned_raw;
-    }
+fn escapeOwnedOrReuse(allocator: Allocator, owned_raw: []u8) IdError![]u8 {
+    if (std.zig.isValidId(owned_raw) and !std.zig.isPrimitive(owned_raw) and
+        !std.zig.isUnderscore(owned_raw)) return owned_raw;
     return escape(allocator, owned_raw);
 }

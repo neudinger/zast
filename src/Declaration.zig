@@ -60,6 +60,7 @@ const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
 const Expression = @import("Expression.zig").Expression;
 /// Standard AST node and token definitions used by this emitter.
+const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 /// This file is the component struct; descriptions own no allocations.
 const Self = @This();
@@ -104,15 +105,15 @@ value: Expression,
 /// and child type errors propagate; partial output is retained.
 pub fn emit(
     declaration: Self,
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     context: *AstContext,
     name: []const u8,
     visibility: Visibility,
 ) !void {
     const fast = descriptor_check.fast_sink;
     try descriptor_check.comptimeDeclaration(declaration, false, visibility, fast);
-    const declaration_node = try declaration.emitNode(allocator, context, name, visibility);
-    try context.addDeclaration(allocator, declaration_node);
+    const node = try declaration.emitNode(allocator, context, name, visibility);
+    try context.addDeclaration(allocator, node);
 }
 
 /// Emit the declaration and return its node without registering it at root.
@@ -138,35 +139,34 @@ pub fn emit(
 /// ```
 pub fn emitNode(
     declaration: Self,
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     context: *AstContext,
     name: []const u8,
     visibility: Visibility,
 ) !Ast.Node.Index {
     const fast = descriptor_check.fast_sink;
     try descriptor_check.comptimeDeclaration(declaration, true, visibility, fast);
-    return emitBinding(
-        context.emitter(allocator),
-        name,
-        visibility,
-        declaration.kind == .variable,
-        declaration.is_comptime,
-        declaration.type_expression,
-        declaration.value,
-    );
+    const out = context.emitter(allocator);
+    return emitBinding(out, name, visibility, declaration, declaration.value);
 }
 
 /// Package-internal helper used by `Container` to emit `[pub] const name = type;`
 /// and register it at root.
 pub fn emitRootType(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     context: *AstContext,
     type_description: anytype,
     name: []const u8,
     visibility: Visibility,
 ) !void {
-    const out = context.emitter(allocator);
-    const node = try emitBinding(out, name, visibility, false, false, null, type_description);
+    const default_header: Self = .{ .value = .{ .identifier = "" } };
+    const node = try emitBinding(
+        context.emitter(allocator),
+        name,
+        visibility,
+        default_header,
+        type_description,
+    );
     try context.addDeclaration(allocator, node);
 }
 
@@ -174,18 +174,19 @@ fn emitBinding(
     out: AstContext.Emitter,
     name: []const u8,
     visibility: Visibility,
-    is_var: bool,
-    is_comptime: bool,
-    type_expression: ?Expression,
+    header: Self,
     value_emitter: anytype,
 ) !Ast.Node.Index {
     if (visibility == .public) try out.syntax(.keyword_pub);
-    if (is_comptime) try out.syntax(.keyword_comptime);
-    const keyword: std.zig.Token.Tag = if (is_var) .keyword_var else .keyword_const;
+    if (header.is_comptime) try out.syntax(.keyword_comptime);
+    const keyword: std.zig.Token.Tag = if (header.kind == .variable)
+        .keyword_var
+    else
+        .keyword_const;
     const decl_token = try out.token(keyword, null);
     _ = try out.token(.identifier, name);
     const type_node = try Expression.emitOptionalType(
-        type_expression,
+        header.type_expression,
         out.allocator,
         out.context,
         &.{.colon},

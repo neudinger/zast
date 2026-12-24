@@ -33,6 +33,7 @@ const errors = @import("errors.zig");
 const Expression = @import("Expression.zig").Expression;
 const token_check = @import("token_check.zig");
 const Allocator = std.mem.Allocator;
+const LitError = Allocator.Error || Error;
 
 /// Literal formatting and validation error set (`errors.LiteralError`).
 pub const Error = errors.LiteralError;
@@ -55,7 +56,7 @@ pub fn uintHex(allocator: Allocator, value: anytype) Allocator.Error!Expression 
 
 fn formatUnsigned(
     allocator: Allocator,
-    comptime format_str: []const u8,
+    comptime fmt: []const u8,
     value: anytype,
 ) Allocator.Error!Expression {
     const ValueType = @TypeOf(value);
@@ -67,7 +68,7 @@ fn formatUnsigned(
     if (!valid) @compileError(
         "Literal.uint/uintHex expects a nonnegative integer, found " ++ @typeName(ValueType),
     );
-    return .{ .integer_literal = try std.fmt.allocPrint(allocator, format_str, .{value}) };
+    return .{ .integer_literal = try std.fmt.allocPrint(allocator, fmt, .{value}) };
 }
 
 /// Format any signed, unsigned, or `comptime_int` integer as an `Expression`.
@@ -84,13 +85,9 @@ pub fn int(allocator: Allocator, value: anytype) Allocator.Error!Expression {
         else => @compileError("Literal.int expects an integer or comptime_int, found " ++
             @typeName(ValueType)),
     };
-    if (!is_signed or value >= 0) {
-        return uint(allocator, if (is_signed) @abs(value) else value);
-    }
-    const magnitude = try uint(
-        allocator,
-        if (@typeInfo(ValueType) == .comptime_int) -value else @abs(value),
-    );
+    if (!is_signed or value >= 0) return uint(allocator, if (is_signed) @abs(value) else value);
+    const mag_val = if (@typeInfo(ValueType) == .comptime_int) -value else @abs(value);
+    const magnitude = try uint(allocator, mag_val);
     errdefer allocator.free(magnitude.integer_literal);
     const operand = try allocator.create(Expression);
     operand.* = magnitude;
@@ -107,10 +104,7 @@ pub fn int(allocator: Allocator, value: anytype) Allocator.Error!Expression {
 /// ### Errors
 ///
 /// Returns `error.InvalidLiteral` for invalid decimal spellings or `error.OutOfMemory`.
-pub fn bigUintDecimal(
-    allocator: Allocator,
-    digits: []const u8,
-) (Allocator.Error || Error)!Expression {
+pub fn bigUintDecimal(allocator: Allocator, digits: []const u8) LitError!Expression {
     if (digits.len >= 2 and digits[0] == '0') return error.InvalidLiteral;
     try validateIntegerLiteral(digits);
     return .{ .integer_literal = try allocator.dupe(u8, digits) };
@@ -127,10 +121,7 @@ pub fn bigUintDecimal(
 /// ### Errors
 ///
 /// Returns `error.InvalidLiteral` for invalid hexadecimal spellings or `error.OutOfMemory`.
-pub fn bigUintHex(
-    allocator: Allocator,
-    hex_digits: []const u8,
-) (Allocator.Error || Error)!Expression {
+pub fn bigUintHex(allocator: Allocator, hex_digits: []const u8) LitError!Expression {
     const body = if (std.mem.startsWith(u8, hex_digits, "0x")) hex_digits[2..] else hex_digits;
     if (body.len == 0 or !std.ascii.isHex(body[0]) or !std.ascii.isHex(body[body.len - 1])) {
         return error.InvalidLiteral;
@@ -146,11 +137,8 @@ pub fn bigUintHex(
 /// Handles arbitrary byte sequences including quotes, backslashes, newlines, NUL bytes,
 /// ASCII controls, UTF-8 text, non-UTF-8 bytes (`\xNN`), and Unicode line endings.
 pub fn string(allocator: Allocator, raw_bytes: []const u8) Allocator.Error!Expression {
-    return .{ .string_literal = try std.fmt.allocPrint(
-        allocator,
-        "\"{f}\"",
-        .{std.zig.fmtString(raw_bytes)},
-    ) };
+    const fmt = std.zig.fmtString(raw_bytes);
+    return .{ .string_literal = try std.fmt.allocPrint(allocator, "\"{f}\"", .{fmt}) };
 }
 
 /// Quote and escape `codepoint` as a Zig `.char_literal` expression using `std.zig.fmtChar`.
@@ -161,11 +149,8 @@ pub fn string(allocator: Allocator, raw_bytes: []const u8) Allocator.Error!Expre
 /// range accepted by Zig `0.17.0`), or `error.OutOfMemory`.
 pub fn char(allocator: Allocator, codepoint: u21) (Allocator.Error || Error)!Expression {
     if (codepoint > 0x10ffff) return error.InvalidLiteral;
-    return .{ .char_literal = try std.fmt.allocPrint(
-        allocator,
-        "'{f}'",
-        .{std.zig.fmtChar(codepoint)},
-    ) };
+    const fmt = std.zig.fmtChar(codepoint);
+    return .{ .char_literal = try std.fmt.allocPrint(allocator, "'{f}'", .{fmt}) };
 }
 
 /// Return a zero-allocation `true` or `false` expression.
@@ -231,12 +216,8 @@ pub fn validateStringLiteral(spelling: []const u8) Error!void {
 ///
 /// Returns `error.InvalidLiteral` when `spelling` is not a legal Zig character literal.
 pub fn validateCharLiteral(spelling: []const u8) Error!void {
-    if (spelling.len < 3 or spelling[0] != '\'' or spelling[spelling.len - 1] != '\'') {
-        return error.InvalidLiteral;
-    }
-    if (spelling[1] == '\'' or spelling[1] <= 0x1f or spelling[1] == 0x7f) {
-        return error.InvalidLiteral;
-    }
-    if (!std.unicode.utf8ValidateSlice(spelling)) return error.InvalidLiteral;
-    if (std.zig.parseCharLiteral(spelling) != .success) return error.InvalidLiteral;
+    if (spelling.len < 3 or spelling[0] != '\'' or spelling[spelling.len - 1] != '\'' or
+        spelling[1] == '\'' or spelling[1] <= 0x1f or spelling[1] == 0x7f or
+        !std.unicode.utf8ValidateSlice(spelling) or
+        std.zig.parseCharLiteral(spelling) != .success) return error.InvalidLiteral;
 }
