@@ -59,19 +59,14 @@ fn formatUnsigned(
     value: anytype,
 ) Allocator.Error!Expression {
     const ValueType = @TypeOf(value);
-    switch (@typeInfo(ValueType)) {
-        .comptime_int => if (value < 0) {
-            @compileError("Literal.uint/uintHex requires a nonnegative comptime_int");
-        },
-        .int => |info| if (info.signedness != .unsigned) {
-            @compileError("Literal.uint/uintHex expects an unsigned integer, found " ++
-                @typeName(ValueType));
-        },
-        else => @compileError(
-            "Literal.uint/uintHex expects an unsigned integer or comptime_int, found " ++
-                @typeName(ValueType),
-        ),
-    }
+    const valid = switch (@typeInfo(ValueType)) {
+        .comptime_int => value >= 0,
+        .int => |info| info.signedness == .unsigned,
+        else => false,
+    };
+    if (!valid) @compileError(
+        "Literal.uint/uintHex expects a nonnegative integer, found " ++ @typeName(ValueType),
+    );
     return .{ .integer_literal = try std.fmt.allocPrint(allocator, format_str, .{value}) };
 }
 
@@ -83,25 +78,23 @@ fn formatUnsigned(
 /// Both the digit string and, when negative, the child `Expression` live in `allocator`.
 pub fn int(allocator: Allocator, value: anytype) Allocator.Error!Expression {
     const ValueType = @TypeOf(value);
-    return switch (@typeInfo(ValueType)) {
-        .comptime_int => if (value >= 0) uint(allocator, value) else makeNegated(allocator, -value),
-        .int => |info| if (info.signedness == .unsigned)
-            uint(allocator, value)
-        else if (value >= 0)
-            uint(allocator, @abs(value))
-        else
-            makeNegated(allocator, @abs(value)),
+    const is_signed = switch (@typeInfo(ValueType)) {
+        .comptime_int => value < 0,
+        .int => |info| info.signedness == .signed,
         else => @compileError("Literal.int expects an integer or comptime_int, found " ++
             @typeName(ValueType)),
     };
-}
-
-fn makeNegated(allocator: Allocator, magnitude_value: anytype) Allocator.Error!Expression {
-    const digits = try std.fmt.allocPrint(allocator, "{d}", .{magnitude_value});
-    errdefer allocator.free(digits);
-    const magnitude = try allocator.create(Expression);
-    magnitude.* = .{ .integer_literal = digits };
-    return .{ .unary = .{ .operator = .negation, .operand = magnitude } };
+    if (!is_signed or value >= 0) {
+        return uint(allocator, if (is_signed) @abs(value) else value);
+    }
+    const magnitude = try uint(
+        allocator,
+        if (@typeInfo(ValueType) == .comptime_int) -value else @abs(value),
+    );
+    errdefer allocator.free(magnitude.integer_literal);
+    const operand = try allocator.create(Expression);
+    operand.* = magnitude;
+    return .{ .unary = .{ .operator = .negation, .operand = operand } };
 }
 
 /// Validate and copy an arbitrary-width nonnegative base-10 integer spelling (`digits`)
@@ -139,17 +132,12 @@ pub fn bigUintHex(
     hex_digits: []const u8,
 ) (Allocator.Error || Error)!Expression {
     const body = if (std.mem.startsWith(u8, hex_digits, "0x")) hex_digits[2..] else hex_digits;
-    if (body.len == 0 or !std.ascii.isHex(body[0])) return error.InvalidLiteral;
-    var saw_underscore = false;
-    for (body) |byte| {
-        if (byte == '_') {
-            if (saw_underscore) return error.InvalidLiteral;
-            saw_underscore = true;
-        } else if (std.ascii.isHex(byte)) {
-            saw_underscore = false;
-        } else return error.InvalidLiteral;
+    if (body.len == 0 or !std.ascii.isHex(body[0]) or !std.ascii.isHex(body[body.len - 1])) {
+        return error.InvalidLiteral;
     }
-    if (saw_underscore) return error.InvalidLiteral;
+    for (body[1..], body[0 .. body.len - 1]) |byte, prev| {
+        if (!std.ascii.isHex(byte) and (byte != '_' or prev == '_')) return error.InvalidLiteral;
+    }
     return .{ .integer_literal = try std.fmt.allocPrint(allocator, "0x{s}", .{body}) };
 }
 
@@ -197,9 +185,8 @@ pub fn undefinedValue() Expression {
 
 /// Verify that `spelling` is a single valid Zig integer or float literal consuming all bytes.
 ///
-/// Uses Zig `0.17.0`'s `std.zig.parseNumberLiteral` (plus `std.fmt.parseFloat` for floats).
-/// Rejects signs, whitespace, leading zeros, invalid base prefixes, bad underscores, and
-/// trailing tokens. Allocates nothing.
+/// Uses Zig `0.17.0`'s `std.zig.parseNumberLiteral`. Rejects signs, whitespace, leading zeros,
+/// invalid base prefixes, bad underscores, and trailing tokens. Allocates nothing.
 ///
 /// ### Errors
 ///
@@ -223,17 +210,14 @@ fn validateNumber(spelling: []const u8, allow_float: bool) Error!void {
     if (spelling.len == 0 or !std.ascii.isDigit(spelling[0])) return error.InvalidLiteral;
     switch (std.zig.parseNumberLiteral(spelling)) {
         .int, .big_int => {},
-        .float => {
-            if (!allow_float) return error.InvalidLiteral;
-            _ = std.fmt.parseFloat(f128, spelling) catch return error.InvalidLiteral;
-        },
+        .float => if (!allow_float) return error.InvalidLiteral,
         .failure => return error.InvalidLiteral,
     }
 }
 
 /// Verify that `spelling` is a single valid double-quoted Zig string literal consuming all bytes.
 ///
-/// Checks Zig `0.17.0` tokenizer rules and every escape sequence via `string_literal.parseWrite`.
+/// Checks Zig `0.17.0` tokenizer rules and every escape sequence via `token_check`.
 /// Allocates nothing.
 ///
 /// ### Errors
@@ -251,7 +235,12 @@ pub fn validateStringLiteral(spelling: []const u8) Error!void {
 ///
 /// Returns `error.InvalidLiteral` when `spelling` is not a legal Zig character literal.
 pub fn validateCharLiteral(spelling: []const u8) Error!void {
-    if (!token_check.hasSingleQuotedSpan(spelling, '\'', 3)) return error.InvalidLiteral;
+    if (spelling.len < 3 or spelling[0] != '\'' or spelling[spelling.len - 1] != '\'') {
+        return error.InvalidLiteral;
+    }
+    if (spelling[1] == '\'' or spelling[1] <= 0x1f or spelling[1] == 0x7f) {
+        return error.InvalidLiteral;
+    }
     if (!std.unicode.utf8ValidateSlice(spelling)) return error.InvalidLiteral;
     if (std.zig.parseCharLiteral(spelling) != .success) return error.InvalidLiteral;
 }

@@ -77,13 +77,17 @@ pub fn escapeCapture(allocator: Allocator, raw_name: []const u8) (Allocator.Erro
     return escapeWithFlags(allocator, raw_name, .{ .allow_underscore = true });
 }
 
+fn validateRaw(raw_name: []const u8) Error!void {
+    if (raw_name.len == 0) return error.EmptyIdentifier;
+    if (std.mem.findScalar(u8, raw_name, 0) != null) return error.InvalidIdentifier;
+}
+
 fn escapeWithFlags(
     allocator: Allocator,
     raw_name: []const u8,
     flags: std.zig.FormatId.Flags,
 ) (Allocator.Error || Error)![]u8 {
-    if (raw_name.len == 0) return error.EmptyIdentifier;
-    if (std.mem.indexOfScalar(u8, raw_name, 0) != null) return error.InvalidIdentifier;
+    try validateRaw(raw_name);
     return std.fmt.allocPrint(allocator, "{f}", .{std.zig.fmtIdFlags(raw_name, flags)});
 }
 
@@ -121,11 +125,10 @@ pub fn validate(spelling: []const u8) Error!void {
 pub fn validateBuiltin(spelling: []const u8) Error!void {
     if (spelling.len == 0) return error.EmptyIdentifier;
     if (spelling.len < 2 or spelling[0] != '@') return error.InvalidIdentifier;
-    for (spelling[1..], 0..) |byte, offset| switch (byte) {
-        'a'...'z', 'A'...'Z', '_' => {},
-        '0'...'9' => if (offset == 0) return error.InvalidIdentifier,
-        else => return error.InvalidIdentifier,
-    };
+    const tail = spelling[1..];
+    if (!std.zig.isValidId(tail) and std.zig.Token.getKeyword(tail) == null) {
+        return error.InvalidIdentifier;
+    }
 }
 
 /// Validate `spelling` and return its decoded raw identifier bytes owned by `allocator`.
@@ -194,25 +197,24 @@ pub const NameScope = struct {
     pub fn contains(self: *const NameScope, spelling: []const u8) bool {
         if (spelling.len == 0) return false;
         if (spelling.len >= 4 and spelling[0] == '@' and spelling[1] == '"') {
-            const quoted = spelling[1..];
-            if (token_check.validateQuotedString(quoted, true)) {
-                var stack_buf: [256]u8 = undefined;
-                if (quoted.len - 2 <= stack_buf.len) {
-                    var fixed_writer: std.Io.Writer = .fixed(&stack_buf);
-                    const parsed = std.zig.string_literal.parseWrite(&fixed_writer, quoted) catch {
-                        return false;
-                    };
-                    return parsed == .success and self.reserved.contains(fixed_writer.buffered());
-                }
-                var iter = self.reserved.keyIterator();
-                while (iter.next()) |key| {
-                    if (token_check.quotedStringEquals(quoted, key.*)) return true;
-                }
-                return false;
+            var hasher = std.hash.Wyhash.init(0);
+            if (token_check.checkQuotedString(spelling[1..], true, &hasher, null)) {
+                const adapter: QuotedIdAdapter = .{ .digest = hasher.final() };
+                return self.reserved.containsAdapted(spelling[1..], adapter);
             }
         }
         return self.reserved.contains(spelling);
     }
+
+    const QuotedIdAdapter = struct {
+        digest: u64,
+        pub fn hash(self: QuotedIdAdapter, _: []const u8) u64 {
+            return self.digest;
+        }
+        pub fn eql(_: QuotedIdAdapter, quoted: []const u8, stored: []const u8) bool {
+            return token_check.checkQuotedString(quoted, true, null, stored);
+        }
+    };
 
     /// Escape `raw_name` via `Identifier.escape` and reserve its decoded identity in this scope.
     ///
@@ -227,8 +229,7 @@ pub const NameScope = struct {
         allocator: Allocator,
         raw_name: []const u8,
     ) (Allocator.Error || Error)![]const u8 {
-        if (raw_name.len == 0) return error.EmptyIdentifier;
-        if (std.mem.indexOfScalar(u8, raw_name, 0) != null) return error.InvalidIdentifier;
+        try validateRaw(raw_name);
         if (self.reserved.get(raw_name)) |existing| return existing;
         const owned_raw = try allocator.dupe(u8, raw_name);
         return self.insertDecodedOwned(allocator, owned_raw);
@@ -274,8 +275,7 @@ pub const NameScope = struct {
         allocator: Allocator,
         raw_prefix: []const u8,
     ) (Allocator.Error || Error || errors.IndexError)![]const u8 {
-        if (raw_prefix.len == 0) return error.EmptyIdentifier;
-        if (std.mem.indexOfScalar(u8, raw_prefix, 0) != null) return error.InvalidIdentifier;
+        try validateRaw(raw_prefix);
 
         // Pre-reserve map capacity so counter and reserved updates commit cleanly on OOM.
         try self.reserved.ensureUnusedCapacity(allocator, 1);
@@ -289,25 +289,27 @@ pub const NameScope = struct {
                 "{s}_{d}",
                 .{ raw_prefix, counter },
             );
-            if (!self.reserved.contains(raw_candidate)) {
-                errdefer allocator.free(raw_candidate);
-                const next_counter = std.math.add(usize, counter, 1) catch {
-                    return error.IndexOverflow;
-                };
-                const escaped = try escapeOwnedOrReuse(allocator, raw_candidate);
-                errdefer if (escaped.ptr != raw_candidate.ptr) allocator.free(escaped);
-
-                if (existing_counter) |ptr| {
-                    ptr.* = next_counter;
-                } else {
-                    const owned_prefix = try allocator.dupe(u8, raw_prefix);
-                    self.counters.putAssumeCapacityNoClobber(owned_prefix, next_counter);
-                }
-                self.reserved.putAssumeCapacityNoClobber(raw_candidate, escaped);
-                return escaped;
+            const next_counter = std.math.add(usize, counter, 1) catch {
+                allocator.free(raw_candidate);
+                return error.IndexOverflow;
+            };
+            if (self.reserved.contains(raw_candidate)) {
+                allocator.free(raw_candidate);
+                counter = next_counter;
+                continue;
             }
-            allocator.free(raw_candidate);
-            counter = std.math.add(usize, counter, 1) catch return error.IndexOverflow;
+            errdefer allocator.free(raw_candidate);
+            const escaped = try escapeOwnedOrReuse(allocator, raw_candidate);
+            errdefer if (escaped.ptr != raw_candidate.ptr) allocator.free(escaped);
+
+            if (existing_counter) |ptr| {
+                ptr.* = next_counter;
+            } else {
+                const owned_prefix = try allocator.dupe(u8, raw_prefix);
+                self.counters.putAssumeCapacityNoClobber(owned_prefix, next_counter);
+            }
+            self.reserved.putAssumeCapacityNoClobber(raw_candidate, escaped);
+            return escaped;
         }
     }
 

@@ -130,8 +130,71 @@ pub fn appendRange(
 ) ResultError!Ast.ExtraIndex {
     std.debug.assert(self.len == self.count);
     std.debug.assert(self.uses_extra or self.count == 0);
-    return context.addExtra(
-        allocator,
-        &.{ @backingInt(self.range.start), @backingInt(self.range.end) },
-    );
+    return context.addExtraStruct(allocator, self.range);
+}
+
+fn EmitFnError(comptime emit_fn: anytype) type {
+    return @typeInfo(@typeInfo(@TypeOf(emit_fn)).@"fn".return_type.?).error_union.error_set;
+}
+
+/// Emit `items` separated by `.comma` tokens via `emit_fn(item, emitter)` and record each node.
+///
+/// `items.len` must fit the remaining capacity reserved in `init`.
+pub fn appendCommaSeparated(
+    self: *Self,
+    emitter: AstContext.Emitter,
+    items: anytype,
+    comptime emit_fn: anytype,
+) (ResultError || EmitFnError(emit_fn))!void {
+    for (items, 0..) |item, index| {
+        if (index != 0) try emitter.syntax(.comma);
+        self.appendAssumeCapacity(emitter.context, try emit_fn(item, emitter));
+    }
+}
+
+/// Finalize a direct child-list node choosing `.opt_node_and_opt_node` vs `.extra_range`.
+///
+/// Asserts every reserved slot was filled via `appendAssumeCapacity`.
+pub fn finishDirect(
+    self: Self,
+    emitter: AstContext.Emitter,
+    main_token: Ast.TokenIndex,
+    inline_tag: Ast.Node.Tag,
+    extra_tag: Ast.Node.Tag,
+) ResultError!Ast.Node.Index {
+    std.debug.assert(self.len == self.count);
+    if (!self.uses_extra) {
+        return emitter.addNode(inline_tag, main_token, .{
+            .opt_node_and_opt_node = self.inline_nodes,
+        });
+    }
+    return emitter.addNode(extra_tag, main_token, .{ .extra_range = self.range });
+}
+
+/// Finalize a lead-node + child-list construct choosing inline vs `SubRange` extra data.
+///
+/// When `single_is_required` is `true` and `count == 1`, encodes `.node_and_node` (as
+/// required by typed `.array_init_one*`); otherwise encodes `.node_and_opt_node`. Larger
+/// lists append a `SubRange` and emit `.node_and_extra`. Asserts `self.len == self.count`.
+pub fn finishWithNode(
+    self: Self,
+    emitter: AstContext.Emitter,
+    main_token: Ast.TokenIndex,
+    lead_node: Ast.Node.Index,
+    inline_tag: Ast.Node.Tag,
+    extra_tag: Ast.Node.Tag,
+    comptime single_is_required: bool,
+) ResultError!Ast.Node.Index {
+    std.debug.assert(self.len == self.count);
+    if (!self.uses_extra) {
+        const data: Ast.Node.Data = if (single_is_required and self.count != 0)
+            .{ .node_and_node = .{ lead_node, self.inline_nodes[0].unwrap().? } }
+        else
+            .{ .node_and_opt_node = .{ lead_node, self.inline_nodes[0] } };
+        return emitter.addNode(inline_tag, main_token, data);
+    }
+    const range_index = try self.appendRange(emitter.allocator, emitter.context);
+    return emitter.addNode(extra_tag, main_token, .{
+        .node_and_extra = .{ lead_node, range_index },
+    });
 }

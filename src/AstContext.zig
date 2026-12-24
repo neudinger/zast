@@ -627,6 +627,141 @@ pub fn identifierExpression(
     return context.addNode(allocator, .identifier, identifier_token, undefined);
 }
 
+/// Transient stack-local cursor bundling an `Allocator` with a `*AstContext`.
+///
+/// Never stored on `AstContext` or descriptors; construct via `AstContext.emitter`
+/// inside an emit function to keep explicit-allocator ownership without repeating
+/// `(allocator, context)` across every token, node, and `extra_data` write.
+pub const Emitter = struct {
+    /// Allocator forwarded to every mutating `AstContext` call.
+    allocator: Allocator,
+    /// Target `AstContext` receiving tokens, nodes, and `extra_data`.
+    context: *Self,
+
+    /// Node-data slot order used by `addNodeWithExtra`.
+    pub const ExtraOrder = enum { node_and_extra, extra_and_node };
+
+    /// Append a token via `AstContext.token`.
+    pub fn token(self: Emitter, tag: Token.Tag, spelling: ?[]const u8) ResultError!Ast.TokenIndex {
+        return self.context.token(self.allocator, tag, spelling);
+    }
+
+    /// Append a fixed-lexeme syntax token and discard its index.
+    pub fn syntax(self: Emitter, tag: Token.Tag) ResultError!void {
+        _ = try self.token(tag, null);
+    }
+
+    /// Append a slice of fixed-lexeme syntax tokens in order.
+    pub fn syntaxList(self: Emitter, tags: []const Token.Tag) ResultError!void {
+        for (tags) |tag| try self.syntax(tag);
+    }
+
+    /// Append a syntax node via `AstContext.addNode`.
+    pub fn addNode(
+        self: Emitter,
+        tag: Ast.Node.Tag,
+        main: Ast.TokenIndex,
+        data: Ast.Node.Data,
+    ) ResultError!Ast.Node.Index {
+        return self.context.addNode(self.allocator, tag, main, data);
+    }
+
+    /// Append a typed `std.zig.Ast.Node.*` record via `AstContext.addExtraStruct`.
+    pub fn addExtraStruct(self: Emitter, record: anytype) ResultError!Ast.ExtraIndex {
+        return self.context.addExtraStruct(self.allocator, record);
+    }
+
+    /// Append `record` to `extra_data`, then attach it alongside `node` in `order`.
+    pub fn addNodeWithExtra(
+        self: Emitter,
+        tag: Ast.Node.Tag,
+        main: Ast.TokenIndex,
+        node: Ast.Node.Index,
+        record: anytype,
+        comptime order: ExtraOrder,
+    ) ResultError!Ast.Node.Index {
+        const extra = try self.addExtraStruct(record);
+        return self.addNode(tag, main, switch (order) {
+            .node_and_extra => .{ .node_and_extra = .{ node, extra } },
+            .extra_and_node => .{ .extra_and_node = .{ extra, node } },
+        });
+    }
+
+    /// Emit `label:` when `label` is non-null, returning the label's token index.
+    pub fn optLabel(self: Emitter, label: ?[]const u8) ResultError!?Ast.TokenIndex {
+        const name = label orelse return null;
+        const label_token = try self.token(.identifier, name);
+        try self.syntax(.colon);
+        return label_token;
+    }
+
+    /// Emit a pipe-delimited capture list `|a, *b|`.
+    ///
+    /// Elements may be plain `[]const u8` capture names or structs with `.name`
+    /// and `.by_ref` fields.
+    pub fn captures(self: Emitter, items: anytype) ResultError!void {
+        try self.syntax(.pipe);
+        for (items, 0..) |item, index| {
+            if (index != 0) try self.syntax(.comma);
+            if (@TypeOf(item) == []const u8) {
+                _ = try self.token(.identifier, item);
+            } else {
+                if (item.by_ref) try self.syntax(.asterisk);
+                _ = try self.token(.identifier, item.name);
+            }
+        }
+        try self.syntax(.pipe);
+    }
+
+    /// Emit a single optional capture (`|name|` or `|*name|`) when non-null.
+    pub fn optCapture(self: Emitter, maybe_item: anytype) ResultError!void {
+        if (maybe_item) |item| {
+            const single: [1]@TypeOf(item) = .{item};
+            try self.captures(@as([]const @TypeOf(item), &single));
+        }
+    }
+};
+
+/// Create a stack-local `Emitter` cursor bound to this context and `allocator`.
+pub fn emitter(context: *Self, allocator: Allocator) Emitter {
+    return .{ .allocator = allocator, .context = context };
+}
+
+/// Append a typed `std.zig.Ast.Node.*` extra-data struct in declaration field order.
+///
+/// Encodes each `Ast.Node.Index`, `Ast.Node.OptionalIndex`, `Ast.OptionalTokenIndex`,
+/// `Ast.ExtraIndex`, or `Ast.TokenIndex` field into `extra_data` after checking
+/// lifecycle state and `max_extra_words` capacity, mirroring `std.zig.Parse.addExtra`.
+///
+/// ### Errors
+///
+/// Returns `error.InvalidLifecycle` if `state != .building`, `error.IndexOverflow`
+/// if `extra_data` would exceed `max_extra_words`, or `error.OutOfMemory`.
+pub fn addExtraStruct(
+    context: *Self,
+    allocator: Allocator,
+    record: anytype,
+) ResultError!Ast.ExtraIndex {
+    if (context.state != .building) return error.InvalidLifecycle;
+    const info = @typeInfo(@TypeOf(record)).@"struct";
+    _ = try checkedEnd(context.extra_data.items.len, info.field_names.len, max_extra_words);
+    try context.extra_data.ensureUnusedCapacity(allocator, info.field_names.len);
+    const start: Ast.ExtraIndex = @fromBackingInt(@intCast(context.extra_data.items.len));
+    inline for (info.field_names, info.field_types) |field_name, FieldType| {
+        const value = @field(record, field_name);
+        context.extra_data.appendAssumeCapacity(switch (FieldType) {
+            Ast.Node.Index,
+            Ast.Node.OptionalIndex,
+            Ast.OptionalTokenIndex,
+            Ast.ExtraIndex,
+            => @backingInt(value),
+            Ast.TokenIndex => value,
+            else => @compileError("unsupported AST extra_data field type"),
+        });
+    }
+    return start;
+}
+
 /// Append encoded `extra_data` words in order and return their starting index.
 ///
 /// Copies `words`; the node tag still determines the record layout. `words` must
