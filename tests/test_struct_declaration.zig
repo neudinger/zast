@@ -7,7 +7,7 @@
 //!   composed field types, and defaults.
 //! - Contiguous field groups, surrounding declarations, and embedded type nodes.
 //! - Invalid fields, methods, and backing types rejected before any AST storage is changed.
-//! - `Builder.packedStructDecl` and allocation-failure cleanup across struct and method emission.
+//! - `Builder.create` for packed structs and allocation-failure cleanup across struct and method emission.
 //!
 //! Expected Zig is independently parsed and formatted for comparison with
 //! generated output. These assertions do not compile the generated structs.
@@ -416,7 +416,7 @@ test "packed structs with explicit backing types match parser and container_decl
     );
 }
 
-test "Builder.packedStructDecl builds packed structs with explicit backing types" {
+test "Builder.create builds packed structs with explicit backing types" {
     const allocator = std.testing.allocator;
     var builder = zast.Builder.init(allocator);
     defer builder.deinit();
@@ -428,7 +428,10 @@ test "Builder.packedStructDecl builds packed structs with explicit backing types
 
     // Empty packed struct(u32) selects .container_decl_arg; external backing is deep-copied.
     var stack_backing: zast.Expression = .{ .identifier = "u32" };
-    const empty_packed = try builder.packedStructDecl(&.{}, &stack_backing);
+    const empty_packed = try builder.create(zast.Container, .{
+        .kind = .{ .@"struct" = .{ .layout = .@"packed", .backing_type = &stack_backing } },
+        .members = &.{},
+    });
     stack_backing = .{ .identifier = "u64" };
     var empty_owned = try helpers.emitOwnedDeclaration(
         allocator,
@@ -445,11 +448,14 @@ test "Builder.packedStructDecl builds packed structs with explicit backing types
     );
 
     // Fields-only packed struct(u32) selects .container_decl_arg_trailing.
-    const header = try builder.packedStructDecl(&.{
-        try builder.memberField("version", byte_type, null),
-        try builder.memberField("flags", byte_type, null),
-        try builder.memberField("length", half_type, null),
-    }, word_type);
+    const header = try builder.create(zast.Container, .{
+        .kind = .{ .@"struct" = .{ .layout = .@"packed", .backing_type = word_type } },
+        .members = &.{
+            .{ .field = .{ .name = "version", .type_expression = byte_type } },
+            .{ .field = .{ .name = "flags", .type_expression = byte_type } },
+            .{ .field = .{ .name = "length", .type_expression = half_type } },
+        },
+    });
     var header_owned = try helpers.emitOwnedDeclaration(allocator, header, "PacketHeader", .public);
     defer header_owned.deinit(allocator);
     try expectStructTag(&header_owned.tree, .container_decl_arg_trailing);
@@ -470,12 +476,15 @@ test "Builder.packedStructDecl builds packed structs with explicit backing types
         try builder.param("self", self_type, .{}),
     }, word_type, &.{
         try builder.stmtReturn(try builder.field(try builder.ident("self"), "low")),
+    }, .{});
+    const wide_with_method = try builder.create(zast.Container, .{
+        .kind = .{ .@"struct" = .{ .layout = .@"packed", .backing_type = wide_type } },
+        .members = &.{
+            .{ .field = .{ .name = "low", .type_expression = word_type } },
+            .{ .field = .{ .name = "high", .type_expression = word_type } },
+            .{ .function = .{ .name = "getLow", .declaration = get_low, .visibility = .public } },
+        },
     });
-    const wide_with_method = try builder.packedStructDecl(&.{
-        try builder.memberField("low", word_type, null),
-        try builder.memberField("high", word_type, null),
-        try builder.memberFn("getLow", get_low, .public),
-    }, wide_type);
     var method_owned = try helpers.emitOwnedDeclaration(
         allocator,
         wide_with_method,
@@ -544,16 +553,19 @@ fn packedAllocationScenario(backing_allocator: std.mem.Allocator) !void {
     const byte_type = try builder.identRaw("u8");
     const half_type = try builder.identRaw("u16");
     const word_type = try builder.identRaw("u32");
-    const header = try builder.packedStructDecl(&.{
-        try builder.memberField("version", byte_type, null),
-        try builder.memberField("flags", byte_type, null),
-        try builder.memberField("length", half_type, null),
-    }, word_type);
+    const header = try builder.create(zast.Container, .{
+        .kind = .{ .@"struct" = .{ .layout = .@"packed", .backing_type = word_type } },
+        .members = &.{
+            .{ .field = .{ .name = "version", .type_expression = byte_type } },
+            .{ .field = .{ .name = "flags", .type_expression = byte_type } },
+            .{ .field = .{ .name = "length", .type_expression = half_type } },
+        },
+    });
     const rendered = try helpers.renderNamedDescription(allocator, header, "PacketHeader", .public);
     defer allocator.free(rendered);
 }
 
-test "packedStructDecl emission cleans up allocation failures" {
+test "packed struct emission cleans up allocation failures" {
     try std.testing.checkAllAllocationFailures(
         std.testing.allocator,
         packedAllocationScenario,

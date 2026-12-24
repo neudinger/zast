@@ -4,7 +4,7 @@
 //! ## Coverage
 //!
 //! - Batch 9A: all 17 `CompoundAssignOperator` variants, conditional target
-//!   grouping, compound continue clauses in `while`, and `Builder.stmtCompoundAssign`.
+//!   grouping, compound continue clauses in `while`, and compound assignment statements.
 //! - Batch 9B: local `comptime var`, `comptime { ... }`, `comptime stmt;`,
 //!   `comptime expr` precedence across binary/type/target slots, and rejection of
 //!   `comptime const` or non-local `comptime var` (`InvalidComptimeDeclaration`).
@@ -862,36 +862,61 @@ fn step9AllocationScenario(backing_allocator: std.mem.Allocator) !void {
     const zero = try builder.uint(0);
     const slot = try builder.ident("slot");
 
-    const fallback = try builder.orelseExpr(seed, one);
-    const ret_zero = try builder.returnExpr(zero);
-    const guarded = try builder.catchExpr(acc, "err", ret_zero);
-    const inner_blk = try builder.labeledBlock("step_blk", &.{
-        try builder.stmtLabeledBreak("step_blk", guarded),
+    const fallback = try builder.binary(.@"orelse", seed, one);
+    const ret_zero = try builder.expr(.@"return", zero);
+    const guarded = try builder.expr(.@"catch", .{
+        .left = acc,
+        .capture = "err",
+        .right = ret_zero,
     });
-    const blk_val = try builder.blockExpr(inner_blk);
-    const switch_expr = try builder.switchExpr(opcode, &.{
-        try builder.switchProng(
-            &.{try builder.switchItemRange(zero, one)},
-            try builder.bodyExpr(blk_val),
-            .{},
-        ),
-        try builder.switchElse(try builder.bodyExpr(fallback), .{}),
-    }, .{ .label = "dispatch" });
+    const blk_val = try builder.expr(.block, .{
+        .label = "step_blk",
+        .statements = &.{
+            try builder.stmt(.@"break", .{ .label = "step_blk", .value = guarded }),
+        },
+    });
+    const switch_expr = try builder.expr(.@"switch", .{
+        .label = "dispatch",
+        .condition = opcode,
+        .prongs = &.{
+            .{
+                .items = &.{.{ .range = .{ .start = zero, .end = one } }},
+                .body = try builder.bodyExpr(blk_val),
+            },
+            .{
+                .items = null,
+                .body = try builder.bodyExpr(fallback),
+            },
+        },
+    });
 
     const func = try builder.func(
         &.{
             try builder.param("opcode", try builder.identRaw("u8"), .{}),
-            try builder.param("maybe_seed", try builder.optType(try builder.identRaw("u32")), .{}),
+            try builder.param(
+                "maybe_seed",
+                try builder.expr(.optional_type, try builder.identRaw("u32")),
+                .{},
+            ),
         },
         try builder.identRaw("u32"),
         &.{
-            try builder.stmtComptime(try builder.bodyBlock(&.{})),
-            try builder.stmtComptimeVar("slot", try builder.identRaw("usize"), zero),
-            try builder.stmtCompoundAssign(.add, slot, one),
-            try builder.stmtDefer(try builder.bodyBlock(&.{})),
-            try builder.stmtErrdefer(try builder.bodyBlock(&.{})),
+            try builder.stmt(.@"comptime", try builder.bodyBlock(&.{})),
+            try builder.stmt(.declaration, .{
+                .name = "slot",
+                .declaration = .{
+                    .kind = .variable,
+                    .is_comptime = true,
+                    .type_expression = try builder.identRaw("usize"),
+                    .value = zero,
+                },
+            }),
+            try builder.stmt(.assignment, .{ .operator = .add, .target = slot, .value = one }),
+            try builder.stmt(.@"defer", try builder.bodyBlock(&.{})),
+            try builder.stmt(.@"errdefer", try builder.bodyBlock(&.{})),
             try builder.stmtReturn(switch_expr),
         },
+        .{},
     );
 
     var context = try AstContext.init(allocator);

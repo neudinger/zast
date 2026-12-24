@@ -176,15 +176,22 @@ fn emitStraightLineEvaluator(
         prev_expr = step_ref;
     }
 
-    const state_type = try builder.ptrType(
-        try builder.arrayType(try builder.uint(8), field_type, null),
-        .{ .is_const = true },
-    );
-    const out_type = try builder.ptrType(
-        try builder.arrayType(try builder.uint(pair_count), field_type, null),
-        .{},
-    );
-    const func_desc = try builder.funcWithOptions(&.{
+    const state_type = try builder.expr(.pointer_type, .{
+        .kind = .single,
+        .child_type = try builder.expr(.array_type, .{
+            .length = try builder.uint(8),
+            .child_type = field_type,
+        }),
+        .is_const = true,
+    });
+    const out_type = try builder.expr(.pointer_type, .{
+        .kind = .single,
+        .child_type = try builder.expr(.array_type, .{
+            .length = try builder.uint(pair_count),
+            .child_type = field_type,
+        }),
+    });
+    const func_desc = try builder.func(&.{
         try builder.param("Field", try builder.identRaw("type"), .{ .qualifier = .@"comptime" }),
         try builder.param("state", state_type, .{ .qualifier = .@"noalias" }),
         try builder.param("constraints", out_type, .{ .qualifier = .@"noalias" }),
@@ -197,18 +204,21 @@ fn emitWideConstructs(allocator: Allocator, context: *AstContext, width: usize) 
     var builder = Builder.init(allocator);
     defer builder.deinit();
 
-    const fields = try allocator.alloc(Builder.StructInitField, width);
+    const fields = try allocator.alloc(Expression.InitializerField, width);
     defer allocator.free(fields);
     const args = try allocator.alloc(*const Expression, width);
     defer allocator.free(args);
 
     for (0..width) |item_idx| {
         const value_expr = try builder.uint(item_idx);
-        fields[item_idx] = .{ .name = try builder.freshName("slot"), .value = value_expr };
+        fields[item_idx] = .{ .name = try builder.freshName("slot"), .value = value_expr.* };
         args[item_idx] = value_expr;
     }
 
-    const init_decl = try builder.decl(.constant, null, try builder.structInit(fields, .{}));
+    const init_decl = try builder.create(zast.Declaration, .{
+        .kind = .constant,
+        .value = try builder.expr(.struct_init, .{ .fields = fields }),
+    });
     try context.emitChecked(allocator, init_decl, "wide_struct", .public);
 
     const wide_func = try builder.func(&.{
@@ -218,7 +228,7 @@ fn emitWideConstructs(allocator: Allocator, context: *AstContext, width: usize) 
             try builder.identRaw("_"),
             try builder.call(try builder.ident("sink"), args),
         ),
-    });
+    }, .{});
     try context.emitChecked(allocator, wide_func, "wideCall", .public);
 }
 
@@ -248,6 +258,7 @@ fn emitDeepExpression(
         &.{try builder.param("seed", word_type, .{})},
         word_type,
         &.{try builder.stmtReturn(current)},
+        .{},
     );
     try context.emitCheckedWithOptions(
         allocator,
@@ -283,27 +294,30 @@ fn emitGateBMixedModule(allocator: Allocator, context: *AstContext) !void {
     defer builder.deinit();
 
     const wide64_type = try builder.identRaw("u64");
-    const packet_tag = try builder.packedStructDecl(&.{
-        try builder.memberField("version", try builder.identRaw("u8"), null),
-        try builder.memberField("flags", try builder.identRaw("u16"), null),
-        try builder.memberField("nonce", try builder.identRaw("u40"), null),
-    }, wide64_type);
+    const packet_tag = try builder.create(zast.Container, .{
+        .kind = .{ .@"struct" = .{ .layout = .@"packed", .backing_type = wide64_type } },
+        .members = &.{
+            .{ .field = .{ .name = "version", .type_expression = try builder.identRaw("u8") } },
+            .{ .field = .{ .name = "flags", .type_expression = try builder.identRaw("u16") } },
+            .{ .field = .{ .name = "nonce", .type_expression = try builder.identRaw("u40") } },
+        },
+    });
     try context.emitChecked(allocator, packet_tag, "PacketTag", .public);
 
-    const goldilocks = try builder.decl(
-        .constant,
-        wide64_type,
-        try builder.uintHex(0xffffffff00000001),
-    );
+    const goldilocks = try builder.create(zast.Declaration, .{
+        .kind = .constant,
+        .type_expression = wide64_type,
+        .value = try builder.uintHex(0xffffffff00000001),
+    });
     try context.emitChecked(allocator, goldilocks, "PRIME_GOLDILOCKS", .public);
 
-    const modulus_256 = try builder.decl(
-        .constant,
-        try builder.identRaw("u256"),
-        try builder.bigUintHex(
+    const modulus_256 = try builder.create(zast.Declaration, .{
+        .kind = .constant,
+        .type_expression = try builder.identRaw("u256"),
+        .value = try builder.bigUintHex(
             "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001",
         ),
-    );
+    });
     try context.emitChecked(allocator, modulus_256, "MODULUS_256", .public);
 
     // Reserve both plain and quoted forms so freshName("acc") deterministically yields "acc_2".
@@ -313,8 +327,15 @@ fn emitGateBMixedModule(allocator: Allocator, context: *AstContext) !void {
     std.debug.assert(std.mem.eql(u8, acc_name, "acc_2"));
 
     const field_type = try builder.ident("Field");
-    const row_array = try builder.arrayType(try builder.uint(4), field_type, null);
-    const const_rows = try builder.sliceType(row_array, .{ .is_const = true });
+    const row_array = try builder.expr(.array_type, .{
+        .length = try builder.uint(4),
+        .child_type = field_type,
+    });
+    const const_rows = try builder.expr(.pointer_type, .{
+        .kind = .{ .slice = null },
+        .child_type = row_array,
+        .is_const = true,
+    });
     const step_deref = try builder.deref(try builder.ident("step_count"));
     const zero_lit = try builder.uint(0);
     const one_lit = try builder.uint(1);
@@ -331,10 +352,11 @@ fn emitGateBMixedModule(allocator: Allocator, context: *AstContext) !void {
     const mode_term_ident = try builder.ident("mode_term");
     const cur_last = try builder.index(cur_row, three_lit);
 
-    const lane_loop = try builder.stmtFor(
-        &.{try builder.forInputRange(zero_lit, three_lit)},
-        &.{.{ .name = "col_idx" }},
-        try builder.bodyBlock(&.{
+    const lane_loop = try builder.stmt(.@"for", .{
+        .is_inline = true,
+        .inputs = &.{.{ .range = .{ .start = zero_lit, .end = three_lit } }},
+        .captures = &.{.{ .name = "col_idx" }},
+        .body = try builder.bodyBlock(&.{
             try builder.stmtDecl(
                 .constant,
                 "diff",
@@ -349,68 +371,70 @@ fn emitGateBMixedModule(allocator: Allocator, context: *AstContext) !void {
                 try builder.call(field_mul, &.{ try builder.ident("diff"), scale_ident }),
             ),
         }),
-        .{ .is_inline = true },
-    );
-
-    const term_block = try builder.labeledBlock("term_blk", &.{
-        try builder.stmtDecl(
-            .constant,
-            "base",
-            null,
-            try builder.call(field_add, &.{ cur_last, scale_ident }),
-        ),
-        try builder.stmtLabeledBreak(
-            "term_blk",
-            try builder.call(field_mul, &.{ try builder.ident("base"), scale_ident }),
-        ),
     });
-    const mode_switch = try builder.switchExpr(
-        try builder.binary(.mod, try builder.ident("row_idx"), try builder.uint(4)),
-        &.{
-            try builder.switchProng(
-                &.{try builder.switchItemExpr(zero_lit)},
-                try builder.bodyExpr(try builder.call(try builder.field(field_type, "fromInt"), &.{
-                    try builder.builtinCall("@as", &.{
-                        try builder.identRaw("u32"),
-                        try builder.field(try builder.ident("tag"), "version"),
-                    }),
-                })),
-                .{},
+
+    const term_block_expr = try builder.expr(.block, .{
+        .label = "term_blk",
+        .statements = &.{
+            try builder.stmtDecl(
+                .constant,
+                "base",
+                null,
+                try builder.call(field_add, &.{ cur_last, scale_ident }),
             ),
-            try builder.switchProng(
-                &.{try builder.switchItemRange(one_lit, try builder.uint(2))},
-                try builder.bodyExpr(try builder.blockExpr(term_block)),
-                .{},
-            ),
-            try builder.switchElse(
-                try builder.bodyExpr(try builder.catchExpr(
-                    try builder.call(try builder.field(field_type, "checkedStep"), &.{
+            try builder.stmt(.@"break", .{
+                .label = "term_blk",
+                .value = try builder.call(field_mul, &.{ try builder.ident("base"), scale_ident }),
+            }),
+        },
+    });
+    const mode_switch = try builder.expr(.@"switch", .{
+        .condition = try builder.binary(.mod, try builder.ident("row_idx"), try builder.uint(4)),
+        .prongs = &.{
+            .{
+                .items = &.{.{ .expression = zero_lit }},
+                .body = try builder.bodyExpr(try builder.call(
+                    try builder.field(field_type, "fromInt"),
+                    &.{
+                        try builder.builtinCall("@as", &.{
+                            try builder.identRaw("u32"),
+                            try builder.field(try builder.ident("tag"), "version"),
+                        }),
+                    },
+                )),
+            },
+            .{
+                .items = &.{.{ .range = .{ .start = one_lit, .end = try builder.uint(2) } }},
+                .body = try builder.bodyExpr(term_block_expr),
+            },
+            .{
+                .items = null,
+                .body = try builder.bodyExpr(try builder.expr(.@"catch", .{
+                    .left = try builder.call(try builder.field(field_type, "checkedStep"), &.{
                         cur_last,
                         try builder.index(next_row, three_lit),
                     }),
-                    "err",
-                    try builder.returnExpr(try builder.ident("err")),
-                )),
-                .{},
-            ),
+                    .capture = "err",
+                    .right = try builder.expr(.@"return", try builder.ident("err")),
+                })),
+            },
         },
-        .{},
-    );
+    });
 
-    const row_loop = try builder.stmtFor(
-        &.{
-            try builder.forInputExpr(try builder.ident("trace_cur")),
-            try builder.forInputExpr(try builder.ident("trace_next")),
-            try builder.forInputExpr(try builder.ident("out")),
-            try builder.forInputRange(zero_lit, null),
+    const row_loop = try builder.stmt(.@"for", .{
+        .inputs = &.{
+            .{ .expression = try builder.ident("trace_cur") },
+            .{ .expression = try builder.ident("trace_next") },
+            .{ .expression = try builder.ident("out") },
+            .{ .range = .{ .start = zero_lit, .end = null } },
         },
-        &.{
+        .captures = &.{
             .{ .name = "cur" },
             .{ .name = "nxt" },
             .{ .name = "row_out", .by_pointer = true },
             .{ .name = "row_idx" },
         },
-        try builder.bodyBlock(&.{
+        .body = try builder.bodyBlock(&.{
             lane_loop,
             try builder.stmtDecl(.constant, "mode_term", null, mode_switch),
             try builder.stmtAssign(
@@ -422,50 +446,63 @@ fn emitGateBMixedModule(allocator: Allocator, context: *AstContext) !void {
                 try builder.call(field_add, &.{ acc_ident, mode_term_ident }),
             ),
         }),
-        .{},
-    );
+    });
 
-    const kernel_func = try builder.funcWithOptions(&.{
+    const kernel_func = try builder.func(&.{
         try builder.param("Field", try builder.identRaw("type"), .{ .qualifier = .@"comptime" }),
         try builder.param("trace_cur", const_rows, .{ .qualifier = .@"noalias" }),
         try builder.param("trace_next", const_rows, .{ .qualifier = .@"noalias" }),
         try builder.param(
             "out",
-            try builder.sliceType(row_array, .{}),
+            try builder.expr(.pointer_type, .{
+                .kind = .{ .slice = null },
+                .child_type = row_array,
+            }),
             .{ .qualifier = .@"noalias" },
         ),
         try builder.param("tag", try builder.ident("PacketTag"), .{}),
-        try builder.param("maybe_scale", try builder.optType(field_type), .{}),
+        try builder.param("maybe_scale", try builder.expr(.optional_type, field_type), .{}),
         try builder.param(
             "step_count",
-            try builder.ptrType(try builder.identRaw("usize"), .{}),
+            try builder.expr(.pointer_type, .{
+                .kind = .single,
+                .child_type = try builder.identRaw("usize"),
+            }),
             .{},
         ),
     }, field_type, &.{
-        try builder.stmtComptime(try builder.bodyBlock(&.{
-            try builder.stmtIf(
-                try builder.binary(
+        try builder.stmt(.@"comptime", try builder.bodyBlock(&.{
+            try builder.stmt(.@"if", .{
+                .condition = try builder.binary(
                     .equal_equal,
                     try builder.builtinCall("@sizeOf", &.{field_type}),
                     zero_lit,
                 ),
-                try builder.bodyExpr(try builder.builtinCall("@compileError", &.{
+                .then_body = try builder.bodyExpr(try builder.builtinCall("@compileError", &.{
                     try builder.string("invalid field"),
                 })),
-                .{},
-            ),
+            }),
         })),
-        try builder.stmtDefer(try builder.bodyStmt(
-            try builder.stmtCompoundAssign(.add_wrap, step_deref, one_lit),
+        try builder.stmt(.@"defer", try builder.bodyStmt(
+            try builder.stmt(.assignment, .{
+                .operator = .add_wrap,
+                .target = step_deref,
+                .value = one_lit,
+            }),
         )),
-        try builder.stmtErrdefer(try builder.bodyStmt(
-            try builder.stmtCompoundAssign(.add_wrap, step_deref, try builder.uint(100)),
+        try builder.stmt(.@"errdefer", try builder.bodyStmt(
+            try builder.stmt(.assignment, .{
+                .operator = .add_wrap,
+                .target = step_deref,
+                .value = try builder.uint(100),
+            }),
         )),
         try builder.stmtDecl(
             .constant,
             "scale",
             null,
-            try builder.orelseExpr(
+            try builder.binary(
+                .@"orelse",
                 try builder.ident("maybe_scale"),
                 try builder.field(field_type, "one"),
             ),
@@ -716,25 +753,28 @@ const PropertyGenerator = struct {
                 try self.genExpr(depth - 1, allow_control),
             ),
             4 => self.builder.unary(self.pick(unary_ops), try self.subExpr(depth)),
-            5 => self.builder.orelseExpr(
+            5 => self.builder.binary(
+                .@"orelse",
                 try self.subExpr(depth),
                 try self.genExpr(depth - 1, allow_control),
             ),
-            6 => self.builder.catchExpr(
-                try self.subExpr(depth),
-                if (self.random.boolean()) "err" else null,
-                try self.genExpr(depth - 1, allow_control),
-            ),
+            6 => self.builder.expr(.@"catch", .{
+                .left = try self.subExpr(depth),
+                .capture = if (self.random.boolean()) "err" else null,
+                .right = try self.genExpr(depth - 1, allow_control),
+            }),
             7 => suffix_blk: {
                 const base = try self.subExpr(depth);
                 break :suffix_blk switch (self.random.uintLessThan(u8, 5)) {
                     0 => self.builder.field(base, "member"),
                     1 => self.builder.index(base, try self.subExpr(depth)),
-                    2 => self.builder.slice(base, try self.subExpr(depth), .{
+                    2 => self.builder.expr(.slice, .{
+                        .base = base,
+                        .start = try self.subExpr(depth),
                         .end = if (self.random.boolean()) try self.subExpr(depth) else null,
                     }),
                     3 => self.builder.deref(base),
-                    else => self.builder.unwrap(base),
+                    else => self.builder.expr(.unwrap_optional, base),
                 };
             },
             8 => call_blk: {
@@ -746,39 +786,45 @@ const PropertyGenerator = struct {
                 }
                 break :call_blk self.builder.call(callee, arg_buf[0..arg_count]);
             },
-            9 => self.builder.structInit(&.{
-                .{ .name = "first", .value = try self.subExpr(depth) },
-                .{ .name = "second", .value = try self.subExpr(depth) },
-            }, .{ .trailing_comma = self.random.boolean() }),
-            10 => self.builder.arrayInit(
-                &.{ try self.subExpr(depth), try self.subExpr(depth) },
-                .{ .trailing_comma = self.random.boolean() },
-            ),
-            11 => self.builder.ifExpr(
-                try self.subExpr(depth),
-                try self.subExpr(depth),
-                try self.subExpr(depth),
-                .{},
-            ),
-            12 => self.builder.switchExpr(try self.subExpr(depth), &.{
-                try self.builder.switchProng(
-                    &.{try self.builder.switchItemExpr(try self.builder.uint(0))},
-                    try self.builder.bodyExpr(try self.subExpr(depth)),
-                    .{},
-                ),
-                try self.builder.switchProng(
-                    &.{try self.builder.switchItemRange(
-                        try self.builder.uint(1),
-                        try self.builder.uint(4),
-                    )},
-                    try self.builder.bodyExpr(try self.subExpr(depth)),
-                    .{},
-                ),
-                try self.builder.switchElse(
-                    try self.builder.bodyExpr(try self.subExpr(depth)),
-                    .{},
-                ),
-            }, .{ .trailing_comma = self.random.boolean() }),
+            9 => self.builder.expr(.struct_init, .{
+                .fields = &.{
+                    .{ .name = "first", .value = try self.subExpr(depth) },
+                    .{ .name = "second", .value = try self.subExpr(depth) },
+                },
+                .trailing_comma = self.random.boolean(),
+            }),
+            10 => self.builder.expr(.array_init, .{
+                .elements = &.{ try self.subExpr(depth), try self.subExpr(depth) },
+                .trailing_comma = self.random.boolean(),
+            }),
+            11 => self.builder.expr(.@"if", .{
+                .condition = try self.subExpr(depth),
+                .then_expression = try self.subExpr(depth),
+                .else_expression = try self.subExpr(depth),
+            }),
+            12 => self.builder.expr(.@"switch", .{
+                .condition = try self.subExpr(depth),
+                .prongs = &.{
+                    .{
+                        .items = &.{.{ .expression = try self.builder.uint(0) }},
+                        .body = try self.builder.bodyExpr(try self.subExpr(depth)),
+                    },
+                    .{
+                        .items = &.{.{
+                            .range = .{
+                                .start = try self.builder.uint(1),
+                                .end = try self.builder.uint(4),
+                            },
+                        }},
+                        .body = try self.builder.bodyExpr(try self.subExpr(depth)),
+                    },
+                    .{
+                        .items = null,
+                        .body = try self.builder.bodyExpr(try self.subExpr(depth)),
+                    },
+                },
+                .trailing_comma = self.random.boolean(),
+            }),
             else => labeled_expr_blk: {
                 var label_buf: [32]u8 = undefined;
                 const label = std.fmt.bufPrint(
@@ -787,10 +833,15 @@ const PropertyGenerator = struct {
                     .{self.label_counter},
                 ) catch unreachable;
                 self.label_counter += 1;
-                const labeled = try self.builder.labeledBlock(label, &.{
-                    try self.builder.stmtLabeledBreak(label, try self.subExpr(depth)),
+                break :labeled_expr_blk self.builder.expr(.block, .{
+                    .label = label,
+                    .statements = &.{
+                        try self.builder.stmt(.@"break", .{
+                            .label = label,
+                            .value = try self.subExpr(depth),
+                        }),
+                    },
                 });
-                break :labeled_expr_blk self.builder.blockExpr(labeled);
             },
         };
     }
@@ -809,57 +860,57 @@ const PropertyGenerator = struct {
                 self.pick(self.vars),
                 try self.genExpr(next_depth, true),
             ),
-            2 => self.builder.stmtCompoundAssign(
-                self.pick(compound_ops),
-                self.pick(self.vars),
-                try self.genExpr(next_depth, true),
-            ),
-            3 => self.builder.stmtExpr(try self.genExpr(next_depth, true)),
-            4 => self.builder.stmtIf(
-                try self.genExpr(next_depth, false),
-                try self.oneStmtBody(next_depth),
-                .{
-                    .else_branch = if (self.random.boolean())
-                        .{ .body = try self.oneStmtBody(next_depth) }
-                    else
-                        null,
+            2 => self.builder.stmt(.assignment, .{
+                .operator = self.pick(compound_ops),
+                .target = self.pick(self.vars),
+                .value = try self.genExpr(next_depth, true),
+            }),
+            3 => self.builder.stmt(.expression, try self.genExpr(next_depth, true)),
+            4 => self.builder.stmt(.@"if", .{
+                .condition = try self.genExpr(next_depth, false),
+                .then_body = try self.oneStmtBody(next_depth),
+                .else_branch = if (self.random.boolean())
+                    .{ .body = try self.oneStmtBody(next_depth) }
+                else
+                    null,
+            }),
+            5 => self.builder.stmt(.@"for", .{
+                .inputs = &.{
+                    .{ .expression = self.pick(self.vars) },
+                    .{ .range = .{ .start = try self.builder.uint(0), .end = null } },
                 },
-            ),
-            5 => self.builder.stmtFor(
-                &.{
-                    try self.builder.forInputExpr(self.pick(self.vars)),
-                    try self.builder.forInputRange(try self.builder.uint(0), null),
-                },
-                &.{
+                .captures = &.{
                     .{ .name = try self.builder.freshName("item") },
                     .{ .name = try self.builder.freshName("idx") },
                 },
-                try self.oneStmtBody(next_depth),
-                .{},
-            ),
-            6 => self.builder.stmtWhile(
-                try self.genExpr(next_depth, false),
-                try self.oneStmtBody(next_depth),
-                .{
-                    .continue_expression = if (self.random.boolean()) .{
-                        .assignment = .{
-                            .operator = .add_wrap,
-                            .target = self.pick(self.vars).*,
-                            .value = (try self.builder.uint(1)).*,
-                        },
-                    } else null,
+                .body = try self.oneStmtBody(next_depth),
+            }),
+            6 => self.builder.stmt(.@"while", .{
+                .condition = try self.genExpr(next_depth, false),
+                .continue_expression = if (self.random.boolean()) .{
+                    .assignment = .{
+                        .operator = .add_wrap,
+                        .target = self.pick(self.vars).*,
+                        .value = (try self.builder.uint(1)).*,
+                    },
+                } else null,
+                .body = try self.oneStmtBody(next_depth),
+            }),
+            7 => self.builder.stmt(.@"switch", .{
+                .condition = try self.genExpr(next_depth, false),
+                .prongs = &.{
+                    .{
+                        .items = &.{.{ .expression = try self.builder.uint(0) }},
+                        .body = try self.oneStmtBody(next_depth),
+                    },
+                    .{
+                        .items = null,
+                        .body = try self.oneStmtBody(next_depth),
+                    },
                 },
-            ),
-            7 => self.builder.stmtSwitch(try self.genExpr(next_depth, false), &.{
-                try self.builder.switchProng(
-                    &.{try self.builder.switchItemExpr(try self.builder.uint(0))},
-                    try self.oneStmtBody(next_depth),
-                    .{},
-                ),
-                try self.builder.switchElse(try self.oneStmtBody(next_depth), .{}),
-            }, .{}),
-            8 => self.builder.stmtDefer(try self.oneStmtBody(next_depth)),
-            else => self.builder.stmtComptime(try self.oneStmtBody(next_depth)),
+            }),
+            8 => self.builder.stmt(.@"defer", try self.oneStmtBody(next_depth)),
+            else => self.builder.stmt(.@"comptime", try self.oneStmtBody(next_depth)),
         };
     }
 };
@@ -1107,7 +1158,7 @@ test "seeded bounded property generator preserves parser and format AST parity" 
             try builder.param("alpha", null, .{}),
             try builder.param("beta", null, .{}),
             try builder.param("gamma", null, .{}),
-        }, null, stmts);
+        }, null, stmts, .{});
 
         var diagnostic: ?zast.Diagnostics.Diagnostic = null;
         defer if (diagnostic) |*item| item.deinit(allocator);

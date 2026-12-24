@@ -8,7 +8,7 @@
 //! - AST links, statement ranges, token spellings, and raw-source reparsing.
 //! - Function modifiers (`inline`, `noinline`, `export`, `extern`, `extern "c"`),
 //!   `noalias` parameters, inferred error sets (`!T`), `align`, and `callconv`.
-//! - Parameter/modifier validation, `Builder.funcWithOptions`, and OOM sweeps.
+//! - Parameter/modifier validation, `Builder.func`, and OOM sweeps.
 //!
 //! Parsed expectations establish syntax and formatting, not generated-code
 //! compilation. Some fixtures intentionally leave referenced functions unresolved.
@@ -1138,11 +1138,11 @@ test "modifier and parameter errors fail pre-write with Validation and Diagnosti
     var builder = zast.Builder.init(allocator);
     defer builder.deinit();
     const builder_ret = try builder.stmtReturn(null);
-    for ([_]?[]const u8{ null, "c" }) |raw_lib| {
+    for ([_]?[]const u8{ null, "\"c\"" }) |quoted_lib| {
         try testing.expectError(
             error.UnexpectedFunctionBody,
-            builder.funcWithOptions(&.{}, null, &.{builder_ret}, .{
-                .modifier = .{ .@"extern" = raw_lib },
+            builder.func(&.{}, null, &.{builder_ret}, .{
+                .modifier = .{ .@"extern" = quoted_lib },
             }),
         );
     }
@@ -1193,14 +1193,14 @@ test "modifier and parameter errors fail pre-write with Validation and Diagnosti
         try helpers.expectCheckedRejected(&bad_extern, "native", error.InvalidLiteral);
         try testing.expectError(
             error.InvalidLiteral,
-            builder.memberFn("native", &bad_extern, .public),
+            builder.make(zast.Container.Member, .{
+                .function = .{ .name = "native", .declaration = &bad_extern, .visibility = .public },
+            }),
         );
-    }
-    for ([_][]const u8{ "", "a\x00", "\x00" }) |bad_raw_lib| {
         try testing.expectError(
             error.InvalidLiteral,
-            builder.funcWithOptions(&.{}, null, &.{}, .{
-                .modifier = .{ .@"extern" = bad_raw_lib },
+            builder.func(&.{}, null, &.{}, .{
+                .modifier = .{ .@"extern" = bad_lib },
             }),
         );
     }
@@ -1248,11 +1248,6 @@ test "modifier, !T, align, and callconv matrix matches Zig AstGen" {
     for ([_]bool{ true, false }) |is_named| {
         for (modifiers) |entry| {
             const is_extern = entry.modifier == .@"extern";
-            const raw_modifier: zast.FunctionDeclaration.Modifier =
-                if (is_extern and entry.modifier.@"extern" != null)
-                    .{ .@"extern" = "c" }
-                else
-                    entry.modifier;
             for ([_]bool{ false, true }) |inferred_err| {
                 for ([_]bool{ false, true }) |has_align| {
                     for ([_]bool{ false, true }) |has_callconv| {
@@ -1303,7 +1298,7 @@ test "modifier, !T, align, and callconv matrix matches Zig AstGen" {
                             .body = if (is_named and !is_extern) return_value else .{},
                         };
                         const builder_opts: zast.Builder.FuncOptions = .{
-                            .modifier = raw_modifier,
+                            .modifier = entry.modifier,
                             .inferred_error_set = inferred_err,
                             .alignment = if (has_align) builder_align else null,
                             .calling_convention = if (has_callconv) builder_cc else null,
@@ -1337,7 +1332,7 @@ test "modifier, !T, align, and callconv matrix matches Zig AstGen" {
                             );
                             try expectAstGenClean(allocator, owned.tree);
                             if (is_named) {
-                                _ = try builder.funcWithOptions(
+                                _ = try builder.func(
                                     &.{builder_param},
                                     builder_word,
                                     builder_body,
@@ -1369,7 +1364,7 @@ test "modifier, !T, align, and callconv matrix matches Zig AstGen" {
                                 );
                                 try testing.expectError(
                                     error.InvalidFunctionModifier,
-                                    builder.funcWithOptions(
+                                    builder.func(
                                         &.{builder_param},
                                         builder_word,
                                         builder_body,
@@ -1411,7 +1406,7 @@ test "modifier, !T, align, and callconv matrix matches Zig AstGen" {
     try testing.expectEqual(@as(usize, 58), rejected);
 }
 
-test "Builder.funcWithOptions formats extern libraries, noalias, !T, align, and callconv" {
+test "Builder.func formats extern libraries, noalias, !T, align, and callconv" {
     const allocator = std.testing.allocator;
     var builder = zast.Builder.init(allocator);
     defer builder.deinit();
@@ -1419,15 +1414,25 @@ test "Builder.funcWithOptions formats extern libraries, noalias, !T, align, and 
     const type_id = try builder.identRaw("type");
     const elem_type = try builder.ident("T");
     const word_type = try builder.identRaw("u32");
-    const arr_type = try builder.arrayType(try builder.uint(4), elem_type, null);
-    const src_type = try builder.ptrType(arr_type, .{ .is_const = true });
-    const dst_type = try builder.ptrType(arr_type, .{});
+    const arr_type = try builder.expr(.array_type, .{
+        .length = try builder.uint(4),
+        .child_type = elem_type,
+    });
+    const src_type = try builder.expr(.pointer_type, .{
+        .kind = .single,
+        .child_type = arr_type,
+        .is_const = true,
+    });
+    const dst_type = try builder.expr(.pointer_type, .{
+        .kind = .single,
+        .child_type = arr_type,
+    });
 
     const src_first = try builder.index(
         try builder.deref(try builder.ident("src")),
         try builder.uint(0),
     );
-    const inline_fn = try builder.funcWithOptions(&.{
+    const inline_fn = try builder.func(&.{
         try builder.param("T", type_id, .{ .qualifier = .@"comptime" }),
         try builder.param("src", src_type, .{ .qualifier = .@"noalias" }),
         try builder.param("dst", dst_type, .{ .qualifier = .@"noalias" }),
@@ -1448,17 +1453,18 @@ test "Builder.funcWithOptions formats extern libraries, noalias, !T, align, and 
             "noalias dst: *[4]T) align(16) !T {\n    return src.*[0];\n}",
     );
 
-    // Raw library name "c" is formatted as "\"c\"" and copied independently of caller stack memory.
+    // Quoted library name from builder.string(raw) is copied independently of caller stack memory.
     var raw_lib = [_]u8{'c'};
-    const extern_fn = try builder.funcWithOptions(&.{
+    const quoted_lib = (try builder.string(&raw_lib)).string_literal;
+    raw_lib[0] = 'z';
+    const extern_fn = try builder.func(&.{
         try builder.param("count", word_type, .{}),
         try builder.param("mask", word_type, .{}),
     }, word_type, &.{}, .{
-        .modifier = .{ .@"extern" = &raw_lib },
+        .modifier = .{ .@"extern" = quoted_lib },
         .alignment = try builder.uint(16),
         .calling_convention = try builder.enumLit("c"),
     });
-    raw_lib[0] = 'z';
 
     var owned_extern = try helpers.emitOwnedDeclaration(allocator, extern_fn, "cMix", .public);
     defer owned_extern.deinit(allocator);
@@ -1469,10 +1475,31 @@ test "Builder.funcWithOptions formats extern libraries, noalias, !T, align, and 
         "pub extern \"c\" fn cMix(count: u32, mask: u32) align(16) callconv(.c) u32;",
     );
 
-    // Arena-owned extern FunctionDeclaration also round-trips cleanly through Builder.memberFn.
-    const extern_holder = try builder.structDecl(&.{
-        try builder.memberFn("cMix", extern_fn, .public),
-    }, .automatic);
+    // Arbitrary raw library names with special characters work cleanly via builder.string(...).
+    const quoted_special = (try builder.string("my\"lib")).string_literal;
+    const special_extern = try builder.func(&.{}, null, &.{}, .{
+        .modifier = .{ .@"extern" = quoted_special },
+    });
+    var owned_special = try helpers.emitOwnedDeclaration(
+        allocator,
+        special_extern,
+        "specialMix",
+        .public,
+    );
+    defer owned_special.deinit(allocator);
+    try helpers.expectConstructedAst(
+        allocator,
+        &owned_special.tree,
+        "pub extern \"my\\\"lib\" fn specialMix() void;",
+    );
+
+    // Arena-owned extern FunctionDeclaration also round-trips cleanly through Builder.create.
+    const extern_holder = try builder.create(zast.Container, .{
+        .kind = .{ .@"struct" = .{} },
+        .members = &.{
+            .{ .function = .{ .name = "cMix", .declaration = extern_fn, .visibility = .public } },
+        },
+    });
     var owned_holder = try helpers.emitOwnedDeclaration(
         allocator,
         extern_holder,
@@ -1489,7 +1516,7 @@ test "Builder.funcWithOptions formats extern libraries, noalias, !T, align, and 
         ,
     );
 
-    const bare_extern = try builder.funcWithOptions(&.{}, null, &.{}, .{
+    const bare_extern = try builder.func(&.{}, null, &.{}, .{
         .modifier = .{ .@"extern" = null },
         .calling_convention = try builder.enumLit("inline"),
     });
@@ -1514,8 +1541,12 @@ fn modifierAllocationScenario(backing_allocator: std.mem.Allocator) !void {
     defer builder.deinit();
 
     const word_type = try builder.identRaw("u32");
-    const ptr_type = try builder.ptrType(word_type, .{ .is_const = true });
-    const inline_fn = try builder.funcWithOptions(&.{
+    const ptr_type = try builder.expr(.pointer_type, .{
+        .kind = .single,
+        .child_type = word_type,
+        .is_const = true,
+    });
+    const inline_fn = try builder.func(&.{
         try builder.param("src", ptr_type, .{ .qualifier = .@"noalias" }),
         try builder.param("scale", word_type, .{}),
     }, word_type, &.{
@@ -1529,10 +1560,10 @@ fn modifierAllocationScenario(backing_allocator: std.mem.Allocator) !void {
         .inferred_error_set = true,
         .alignment = try builder.uint(16),
     });
-    const extern_fn = try builder.funcWithOptions(&.{
+    const extern_fn = try builder.func(&.{
         try builder.param("value", word_type, .{}),
     }, word_type, &.{}, .{
-        .modifier = .{ .@"extern" = "c" },
+        .modifier = .{ .@"extern" = "\"c\"" },
         .alignment = try builder.uint(16),
         .calling_convention = try builder.enumLit("c"),
     });
@@ -1553,7 +1584,7 @@ fn modifierAllocationScenario(backing_allocator: std.mem.Allocator) !void {
     defer allocator.free(rendered_extern);
 }
 
-test "Builder.funcWithOptions and modified function emission clean up allocation failures" {
+test "Builder.func and modified function emission clean up allocation failures" {
     try std.testing.checkAllAllocationFailures(
         std.testing.allocator,
         modifierAllocationScenario,

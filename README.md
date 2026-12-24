@@ -308,7 +308,7 @@ implementation.
 Call `Identifier` (`escape`, `escapeCapture`, `decode`, `validate`,
 `validateBuiltin`), `NameScope` (`reserve`, `reserveRaw`, `contains`, `fresh`),
 and `Literal` (`uint`, `uintHex`, `int`, `bigUintDecimal`, `bigUintHex`,
-`string`, `char`, `boolean`, `nullValue`, `undefinedValue`, and `validate*`)
+`string`, `char`, `boolean`, `null_value`, `undefined_value`, and `validate*`)
 directly with an arena and borrowed descriptors without `Builder`.
 
 ## 23. Owning builder
@@ -317,10 +317,11 @@ directly with an arena and borrowed descriptors without `Builder`.
 [Runnable example](examples/builder.zig) · [Related tests](tests/test_builder.zig)
 
 Use `Builder` when constructing AST descriptions dynamically in loops. It owns
-copied descriptors in an arena, escapes keywords and punctuation via `Identifier`,
-formats wide hex, signed `minInt`, string, and char values via `Literal`, and
-generates deterministic collision-free names via `NameScope` (`reserveName`,
-`freshName`, `stmtDeclRaw`, `identRaw`).
+copied descriptors in an arena via `create`, `make`, `expr`, `stmt`, and leaf
+helpers, escapes keywords and punctuation via `escape`/`escapeCapture`, formats
+wide hex, signed `minInt`, string, and char values via `Literal`, and generates
+deterministic collision-free names via `NameScope` (`reserveName`, `freshName`,
+`stmtDeclRaw`, `identRaw`).
 
 ## 24. Preflight validation and diagnostics
 
@@ -365,8 +366,8 @@ loops, labeled block statements, `labeled_continue`, `labeled_break`, and
 Emit explicit `packed struct(u32)` backing integers alongside `inline`,
 `noinline`, `export`, bare `extern`, and `extern "c"` functions, `noalias`
 parameters, inferred error sets (`!T`), `align(16)`, and `callconv(.c)` on both
-declarations and function pointer types via `Builder.funcWithOptions` and
-`Builder.packedStructDecl`.
+declarations and function pointer types via `Builder.func` and
+`Builder.create(zast.Container, ...)`.
 
 ## Complete runner
 

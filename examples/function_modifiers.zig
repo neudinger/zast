@@ -47,37 +47,54 @@ pub fn main(init: std.process.Init) !void {
     const header_type = try builder.ident("PacketHeader");
     const c_callconv = try builder.enumLit("c");
 
-    const packet_header = try builder.packedStructDecl(&.{
-        try builder.memberField("version", byte_type, null),
-        try builder.memberField("flags", byte_type, null),
-        try builder.memberField("length", half_type, null),
-    }, word_type);
+    const packet_header = try builder.create(zast.Container, .{
+        .kind = .{ .@"struct" = .{ .layout = .@"packed", .backing_type = word_type } },
+        .members = &.{
+            .{ .field = .{ .name = "version", .type_expression = byte_type } },
+            .{ .field = .{ .name = "flags", .type_expression = byte_type } },
+            .{ .field = .{ .name = "length", .type_expression = half_type } },
+        },
+    });
 
-    const callback_sig = try builder.funcWithOptions(&.{
+    const callback_sig = try builder.func(&.{
         try builder.param(null, word_type, .{}),
     }, word_type, &.{}, .{
         .calling_convention = c_callconv,
     });
-    const callback_ptr = try builder.ptrType(
-        try builder.fromType(callback_sig),
-        .{ .is_const = true },
-    );
-    const callback_alias = try builder.decl(.constant, null, callback_ptr);
+    const callback_ptr = try builder.expr(.pointer_type, .{
+        .kind = .single,
+        .child_type = try builder.fromType(callback_sig),
+        .is_const = true,
+    });
+    const callback_alias = try builder.create(zast.Declaration, .{
+        .kind = .constant,
+        .value = callback_ptr,
+    });
 
-    const crc32_step = try builder.funcWithOptions(&.{
+    const crc32_step = try builder.func(&.{
         try builder.param("state", word_type, .{}),
         try builder.param("byte", byte_type, .{}),
     }, word_type, &.{}, .{
-        .modifier = .{ .@"extern" = "c" },
+        .modifier = .{ .@"extern" = (try builder.string("c")).string_literal },
         .calling_convention = c_callconv,
     });
-    const platform_fence = try builder.funcWithOptions(&.{}, null, &.{}, .{
+    const platform_fence = try builder.func(&.{}, null, &.{}, .{
         .modifier = .{ .@"extern" = null },
     });
 
-    const lane_array = try builder.arrayType(try builder.uint(4), elem_type, null);
-    const src_type = try builder.ptrType(lane_array, .{ .is_const = true });
-    const dst_type = try builder.ptrType(lane_array, .{});
+    const lane_array = try builder.expr(.array_type, .{
+        .length = try builder.uint(4),
+        .child_type = elem_type,
+    });
+    const src_type = try builder.expr(.pointer_type, .{
+        .kind = .single,
+        .child_type = lane_array,
+        .is_const = true,
+    });
+    const dst_type = try builder.expr(.pointer_type, .{
+        .kind = .single,
+        .child_type = lane_array,
+    });
     const src = try builder.ident("src");
     const dst = try builder.ident("dst");
     const total = try builder.ident("total");
@@ -87,16 +104,24 @@ pub fn main(init: std.process.Init) !void {
     const zero = try builder.uint(0);
     const four = try builder.uint(4);
 
-    const lane_loop = try builder.stmtFor(
-        &.{try builder.forInputRange(zero, four)},
-        &.{.{ .name = "lane" }},
-        try builder.bodyBlock(&.{
-            try builder.stmtCompoundAssign(.add_wrap, dst_lane, src_lane),
-            try builder.stmtCompoundAssign(.add_wrap, total, dst_lane),
+    const lane_loop = try builder.stmt(.@"for", .{
+        .is_inline = true,
+        .inputs = &.{.{ .range = .{ .start = zero, .end = four } }},
+        .captures = &.{.{ .name = "lane" }},
+        .body = try builder.bodyBlock(&.{
+            try builder.stmt(.assignment, .{
+                .operator = .add_wrap,
+                .target = dst_lane,
+                .value = src_lane,
+            }),
+            try builder.stmt(.assignment, .{
+                .operator = .add_wrap,
+                .target = total,
+                .value = dst_lane,
+            }),
         }),
-        .{ .is_inline = true },
-    );
-    const add_lanes = try builder.funcWithOptions(&.{
+    });
+    const add_lanes = try builder.func(&.{
         try builder.param("T", type_keyword, .{ .qualifier = .@"comptime" }),
         try builder.param("src", src_type, .{ .qualifier = .@"noalias" }),
         try builder.param("dst", dst_type, .{ .qualifier = .@"noalias" }),
@@ -111,7 +136,7 @@ pub fn main(init: std.process.Init) !void {
 
     const header_param = try builder.ident("header");
     const header_length_field = try builder.field(header_param, "length");
-    const compute_checksum = try builder.funcWithOptions(&.{
+    const compute_checksum = try builder.func(&.{
         try builder.param("header", header_type, .{}),
     }, word_type, &.{
         try builder.stmtReturn(try builder.call(
@@ -123,7 +148,7 @@ pub fn main(init: std.process.Init) !void {
         .alignment = try builder.uint(16),
     });
 
-    const header_length = try builder.funcWithOptions(&.{
+    const header_length = try builder.func(&.{
         try builder.param("header", header_type, .{}),
     }, half_type, &.{
         try builder.stmtReturn(header_length_field),

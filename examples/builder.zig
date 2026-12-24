@@ -33,41 +33,72 @@ pub fn main(init: std.process.Init) !void {
 
     const byte_type = try builder.identRaw("u8");
     const word_type = try builder.identRaw("u64");
-    const text_type = try builder.sliceType(byte_type, .{ .is_const = true });
+    const text_type = try builder.expr(.pointer_type, .{
+        .kind = .{ .slice = null },
+        .child_type = byte_type,
+        .is_const = true,
+    });
 
-    const literals = try builder.structDecl(&.{
-        try builder.memberField("const", try builder.identRaw("bool"), zast.Builder.boolean(true)),
-        try builder.memberField("lane-id", byte_type, try builder.uint(0)),
-        try builder.memberDecl(
-            .constant,
-            "prime",
-            word_type,
-            try builder.uintHex(@as(u64, 0xffffffff00000001)),
-            .public,
-        ),
-        try builder.memberDecl(
-            .constant,
-            "wide",
-            try builder.identRaw("u256"),
-            try builder.bigUintHex("100000000000000000000000000000001"),
-            .public,
-        ),
-        try builder.memberDecl(
-            .constant,
-            "min_signed",
-            try builder.identRaw("i64"),
-            try builder.int(std.math.minInt(i64)),
-            .public,
-        ),
-        try builder.memberDecl(
-            .constant,
-            "label",
-            text_type,
-            try builder.string("line1\nline2"),
-            .public,
-        ),
-        try builder.memberDecl(.constant, "separator", byte_type, try builder.char('\n'), .public),
-    }, .automatic);
+    const literals = try builder.create(zast.Container, .{
+        .kind = .{ .@"struct" = .{} },
+        .members = &.{
+            .{ .field = .{
+                .name = try builder.escape("const"),
+                .type_expression = try builder.identRaw("bool"),
+                .value = zast.Builder.boolean(true),
+            } },
+            .{ .field = .{
+                .name = try builder.escape("lane-id"),
+                .type_expression = byte_type,
+                .value = try builder.uint(0),
+            } },
+            .{ .declaration = .{
+                .name = "prime",
+                .declaration = .{
+                    .kind = .constant,
+                    .type_expression = word_type,
+                    .value = try builder.uintHex(@as(u64, 0xffffffff00000001)),
+                },
+                .visibility = .public,
+            } },
+            .{ .declaration = .{
+                .name = "wide",
+                .declaration = .{
+                    .kind = .constant,
+                    .type_expression = try builder.identRaw("u256"),
+                    .value = try builder.bigUintHex("100000000000000000000000000000001"),
+                },
+                .visibility = .public,
+            } },
+            .{ .declaration = .{
+                .name = "min_signed",
+                .declaration = .{
+                    .kind = .constant,
+                    .type_expression = try builder.identRaw("i64"),
+                    .value = try builder.int(std.math.minInt(i64)),
+                },
+                .visibility = .public,
+            } },
+            .{ .declaration = .{
+                .name = "label",
+                .declaration = .{
+                    .kind = .constant,
+                    .type_expression = text_type,
+                    .value = try builder.string("line1\nline2"),
+                },
+                .visibility = .public,
+            } },
+            .{ .declaration = .{
+                .name = "separator",
+                .declaration = .{
+                    .kind = .constant,
+                    .type_expression = byte_type,
+                    .value = try builder.char('\n'),
+                },
+                .visibility = .public,
+            } },
+        },
+    });
 
     // Reserve existing bindings so `freshName` deterministically skips `stage_0`.
     _ = try builder.reserveName("values");
@@ -100,11 +131,18 @@ pub fn main(init: std.process.Init) !void {
     );
     try statements.append(allocator, try builder.stmtReturn(try builder.identRaw(final_name)));
 
-    const input_array = try builder.arrayType(try builder.uint(3), word_type, null);
-    const input_type = try builder.ptrType(input_array, .{ .is_const = true });
+    const input_array = try builder.expr(.array_type, .{
+        .length = try builder.uint(3),
+        .child_type = word_type,
+    });
+    const input_type = try builder.expr(.pointer_type, .{
+        .kind = .single,
+        .child_type = input_array,
+        .is_const = true,
+    });
     const mix_lanes = try builder.func(&.{
         try builder.param("values", input_type, .{}),
-    }, word_type, statements.items);
+    }, word_type, statements.items, .{});
 
     try printDeclaration(init, literals, "Literals", .public);
     try printDeclaration(init, mix_lanes, "mixLanes", .public);

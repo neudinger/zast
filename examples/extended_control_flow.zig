@@ -47,11 +47,17 @@ pub fn main(init: std.process.Init) !void {
 
     const word_type = try builder.identRaw("u32");
     const size_type = try builder.identRaw("usize");
-    const err_word = try builder.errorUnionType(try builder.identRaw("anyerror"), word_type);
-    const out_type = try builder.ptrType(
-        try builder.arrayType(try builder.uint(4), word_type, null),
-        .{},
-    );
+    const err_word = try builder.expr(.error_union_type, .{
+        .error_set = try builder.identRaw("anyerror"),
+        .payload_type = word_type,
+    });
+    const out_type = try builder.expr(.pointer_type, .{
+        .kind = .single,
+        .child_type = try builder.expr(.array_type, .{
+            .length = try builder.uint(4),
+            .child_type = word_type,
+        }),
+    });
 
     const step = try builder.ident("step");
     const out_deref = try builder.deref(try builder.ident("out"));
@@ -64,28 +70,35 @@ pub fn main(init: std.process.Init) !void {
     const four = try builder.uint(4);
 
     const size_of_word = try builder.builtinCall("@sizeOf", &.{word_type});
-    const compile_err = try builder.stmtExpr(
+    const compile_err = try builder.stmt(
+        .expression,
         try builder.builtinCall("@compileError", &.{try builder.string("expected 32-bit word")}),
     );
-    const comptime_guard = try builder.stmtComptime(try builder.bodyBlock(&.{
-        try builder.stmtIf(
-            try builder.binary(.bang_equal, size_of_word, four),
-            try builder.bodyStmt(compile_err),
-            .{},
-        ),
+    const comptime_guard = try builder.stmt(.@"comptime", try builder.bodyBlock(&.{
+        try builder.stmt(.@"if", .{
+            .condition = try builder.binary(.bang_equal, size_of_word, four),
+            .then_body = try builder.bodyStmt(compile_err),
+        }),
     }));
 
-    const step_block = try builder.labeledBlock("step_blk", &.{
-        try builder.stmtDecl(
-            .constant,
-            "raw",
-            null,
-            try builder.catchExpr(step, "err", try builder.returnExpr(try builder.ident("err"))),
-        ),
-        try builder.stmtLabeledBreak(
-            "step_blk",
-            try builder.binary(.add_wrap, try builder.ident("raw"), one),
-        ),
+    const step_block = try builder.expr(.block, .{
+        .label = "step_blk",
+        .statements = &.{
+            try builder.stmtDecl(
+                .constant,
+                "raw",
+                null,
+                try builder.expr(.@"catch", .{
+                    .left = step,
+                    .capture = "err",
+                    .right = try builder.expr(.@"return", try builder.ident("err")),
+                }),
+            ),
+            try builder.stmt(.@"break", .{
+                .label = "step_blk",
+                .value = try builder.binary(.add_wrap, try builder.ident("raw"), one),
+            }),
+        },
     });
 
     const lane_term = try builder.binary(
@@ -93,38 +106,42 @@ pub fn main(init: std.process.Init) !void {
         delta,
         try builder.builtinCall("@as", &.{ word_type, try builder.ident("lane") }),
     );
-    const unrolled = try builder.stmtFor(
-        &.{try builder.forInputRange(zero, four)},
-        &.{.{ .name = "lane" }},
-        try builder.bodyBlock(&.{
-            try builder.stmtCompoundAssign(
-                .add_wrap,
-                try builder.index(out_deref, slot),
-                lane_term,
-            ),
-            try builder.stmtCompoundAssign(.add, slot, one),
+    const unrolled = try builder.stmt(.@"for", .{
+        .is_inline = true,
+        .inputs = &.{.{ .range = .{ .start = zero, .end = four } }},
+        .captures = &.{.{ .name = "lane" }},
+        .body = try builder.bodyBlock(&.{
+            try builder.stmt(.assignment, .{
+                .operator = .add_wrap,
+                .target = try builder.index(out_deref, slot),
+                .value = lane_term,
+            }),
+            try builder.stmt(.assignment, .{
+                .operator = .add,
+                .target = slot,
+                .value = one,
+            }),
         }),
-        .{ .is_inline = true },
-    );
+    });
 
-    const mask_loop = try builder.stmtWhile(
-        try builder.binary(.less_than, lane_index, four),
-        try builder.bodyBlock(&.{
-            try builder.stmtCompoundAssign(
-                .bit_or,
-                try builder.index(out_deref, lane_index),
-                try builder.ident("backup"),
-            ),
-        }),
-        .{ .continue_expression = .{ .assignment = .{
+    const mask_loop = try builder.stmt(.@"while", .{
+        .condition = try builder.binary(.less_than, lane_index, four),
+        .continue_expression = .{ .assignment = .{
             .operator = .add,
-            .target = lane_index.*,
-            .value = one.*,
-        } } },
-    );
+            .target = lane_index,
+            .value = one,
+        } },
+        .body = try builder.bodyBlock(&.{
+            try builder.stmt(.assignment, .{
+                .operator = .bit_or,
+                .target = try builder.index(out_deref, lane_index),
+                .value = try builder.ident("backup"),
+            }),
+        }),
+    });
 
     const eval_opcode = try builder.func(&.{
-        try builder.param("seed", try builder.optType(word_type), .{}),
+        try builder.param("seed", try builder.expr(.optional_type, word_type), .{}),
         try builder.param("step", err_word, .{}),
         try builder.param("out", out_type, .{}),
     }, err_word, &.{
@@ -133,24 +150,37 @@ pub fn main(init: std.process.Init) !void {
             .constant,
             "word_bytes",
             word_type,
-            try builder.comptimeExpr(size_of_word),
+            try builder.expr(.@"comptime", size_of_word),
         ),
         try builder.stmtDecl(
             .constant,
             "base",
             null,
-            try builder.orelseExpr(try builder.ident("seed"), try builder.ident("word_bytes")),
+            try builder.binary(.@"orelse", try builder.ident("seed"), try builder.ident("word_bytes")),
         ),
-        try builder.stmtDecl(.constant, "backup", null, try builder.catchExpr(step, null, one)),
-        try builder.stmtDefer(try builder.bodyStmt(
+        try builder.stmtDecl(
+            .constant,
+            "backup",
+            null,
+            try builder.expr(.@"catch", .{ .left = step, .right = one }),
+        ),
+        try builder.stmt(.@"defer", try builder.bodyStmt(
             try builder.stmtAssign(try builder.index(out_deref, try builder.uint(3)), base),
         )),
-        try builder.stmtErrdefer(try builder.bodyBlock(&.{
+        try builder.stmt(.@"errdefer", try builder.bodyBlock(&.{
             try builder.stmtAssign(try builder.index(out_deref, zero), zero),
             try builder.stmtAssign(try builder.index(out_deref, one), zero),
         })),
-        try builder.stmtDecl(.constant, "delta", null, try builder.blockExpr(step_block)),
-        try builder.stmtComptimeVar("slot", size_type, zero),
+        try builder.stmtDecl(.constant, "delta", null, step_block),
+        try builder.stmt(.declaration, .{
+            .name = "slot",
+            .declaration = .{
+                .kind = .variable,
+                .is_comptime = true,
+                .type_expression = size_type,
+                .value = zero,
+            },
+        }),
         unrolled,
         try builder.stmtDecl(.variable, "lane_index", size_type, zero),
         mask_loop,
@@ -159,7 +189,7 @@ pub fn main(init: std.process.Init) !void {
             try builder.binary(.add_wrap, base, delta),
             try builder.index(out_deref, try builder.uint(2)),
         )),
-    });
+    }, .{});
 
     try printDeclaration(init, eval_opcode, "evalOpcode", .public);
 }

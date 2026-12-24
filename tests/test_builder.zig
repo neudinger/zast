@@ -460,12 +460,16 @@ fn buildDynamicFunctionInLoop(
     const final_expr = try builder.call(add_fn, &.{ running, shared_base });
     try stmts.append(scratch, try builder.stmtReturn(final_expr));
 
-    const slice_in = try builder.sliceType(field_ty, .{ .is_const = true });
+    const slice_in = try builder.expr(.pointer_type, .{
+        .kind = .{ .slice = null },
+        .child_type = field_ty,
+        .is_const = true,
+    });
     var temp_params = [_]zast.FunctionDeclaration.Parameter{
         try builder.param("Field", type_ty, .{ .qualifier = .@"comptime" }),
         try builder.param("input", slice_in, .{}),
     };
-    const result = try builder.func(&temp_params, field_ty, stmts.items);
+    const result = try builder.func(&temp_params, field_ty, stmts.items, .{});
     temp_params[0].name = "CLOBBERED";
     return result;
 }
@@ -502,10 +506,13 @@ test "Builder constructs types, operators, access, control flow, and declaration
     const four = try builder.uint(4);
 
     // Enum, union, and struct declarations with escaped names and nested types.
-    const status_enum = try builder.enumDecl("u8", &.{
-        try builder.fieldDesc("const", null, zero),
-        try builder.fieldDesc("ready", null, one),
-    }, true);
+    const status_enum = try builder.create(zast.Container, .{
+        .kind = .{ .@"enum" = .{ .backing_type = u8_ty, .non_exhaustive = true } },
+        .members = &.{
+            .{ .field = .{ .name = try builder.escape("const"), .value = zero } },
+            .{ .field = .{ .name = "ready", .value = one } },
+        },
+    });
     try emitDeclAndExpect(allocator, status_enum, "Status",
         \\pub const Status = enum(u8) {
         \\    @"const" = 0,
@@ -514,9 +521,12 @@ test "Builder constructs types, operators, access, control flow, and declaration
         \\};
     );
 
-    const payload_union = try builder.unionDecl(.inferred, &.{
-        try builder.fieldDesc("empty", null, null),
-        try builder.fieldDesc("code", u8_ty, null),
+    const payload_union = try builder.create(zast.Container, .{
+        .kind = .{ .@"union" = .inferred },
+        .members = &.{
+            .{ .field = .{ .name = "empty" } },
+            .{ .field = .{ .name = "code", .type_expression = u8_ty } },
+        },
     });
     try emitDeclAndExpect(allocator, payload_union, "Payload",
         \\pub const Payload = union(enum) {
@@ -526,11 +536,24 @@ test "Builder constructs types, operators, access, control flow, and declaration
     );
 
     // Function exercising operators, access, initializers, control flow, anytype, and literals.
-    const err_set = try builder.errorSetType(&.{ "Invalid", "const" });
-    const ret_ty = try builder.errorUnionType(err_set, usize_ty);
-    const items_ty = try builder.sliceType(u8_ty, .{ .sentinel = zero, .is_const = true });
-    const opt_ptr_ty = try builder.optType(try builder.ptrType(u8_ty, .{}));
-    const arr_ty = try builder.arrayType(four, u8_ty, null);
+    const err_set = try builder.expr(.error_set_type, &.{
+        "Invalid",
+        try builder.escape("const"),
+    });
+    const ret_ty = try builder.expr(.error_union_type, .{
+        .error_set = err_set,
+        .payload_type = usize_ty,
+    });
+    const items_ty = try builder.expr(.pointer_type, .{
+        .kind = .{ .slice = zero },
+        .child_type = u8_ty,
+        .is_const = true,
+    });
+    const opt_ptr_ty = try builder.expr(.optional_type, try builder.expr(.pointer_type, .{
+        .kind = .single,
+        .child_type = u8_ty,
+    }));
+    const arr_ty = try builder.expr(.array_type, .{ .length = four, .child_type = u8_ty });
 
     const items = try builder.ident("items");
     const maybe_out = try builder.ident("maybe_out");
@@ -539,60 +562,72 @@ test "Builder constructs types, operators, access, control flow, and declaration
     const idx = try builder.ident("index");
     const slot = try builder.ident("slot");
 
-    const head_slice = try builder.slice(items, zero, .{ .end = one, .sentinel = zero });
-    const deref_out = try builder.deref(try builder.unwrap(maybe_out));
-    const init_struct = try builder.structInit(&.{
-        .{ .name = "const", .value = Builder.boolean(true) },
-        .{ .name = "label", .value = try builder.string("a\"b\n") },
-        .{ .name = "tag", .value = try builder.enumLit("ready") },
-        .{ .name = "mark", .value = try builder.char('\n') },
-        .{ .name = "neg", .value = try builder.int(std.math.minInt(i64)) },
-        .{ .name = "empty", .value = Builder.nullExpr() },
-    }, .{ .trailing_comma = true });
-    const init_arr = try builder.arrayInit(&.{ zero, one }, .{ .type_expression = arr_ty });
+    const head_slice = try builder.expr(.slice, .{
+        .base = items,
+        .start = zero,
+        .end = one,
+        .sentinel = zero,
+    });
+    const deref_out = try builder.deref(try builder.expr(.unwrap_optional, maybe_out));
+    const init_struct = try builder.expr(.struct_init, .{
+        .fields = &.{
+            .{ .name = try builder.escape("const"), .value = Builder.boolean(true) },
+            .{ .name = "label", .value = try builder.string("a\"b\n") },
+            .{ .name = "tag", .value = try builder.enumLit("ready") },
+            .{ .name = "mark", .value = try builder.char('\n') },
+            .{ .name = "neg", .value = try builder.int(std.math.minInt(i64)) },
+            .{ .name = "empty", .value = Builder.nullExpr() },
+        },
+        .trailing_comma = true,
+    });
+    const init_arr = try builder.expr(.array_init, .{
+        .type_expression = arr_ty,
+        .elements = &.{ zero, one },
+    });
     const hex_ff = try builder.uintHex(@as(u64, 0xff));
     const builtin_len = try builder.builtinCall("@intCast", &.{hex_ff});
-    const grouped_sum = try builder.grouped(try builder.binary(.add, total, one));
+    const grouped_sum = try builder.expr(.grouped, try builder.binary(.add, total, one));
     const negated = try builder.unary(.bit_not, grouped_sum);
-    const cond_val = try builder.ifExpr(
-        try builder.binary(.equal_equal, idx, zero),
-        zero,
-        try builder.tryExpr(try builder.call(try builder.field(reader, "get"), &.{idx})),
-        .{},
-    );
+    const cond_val = try builder.expr(.@"if", .{
+        .condition = try builder.binary(.equal_equal, idx, zero),
+        .then_expression = zero,
+        .else_expression = try builder.unary(
+            .@"try",
+            try builder.call(try builder.field(reader, "get"), &.{idx}),
+        ),
+    });
 
-    const loop_for = try builder.stmtFor(
-        &.{ try builder.forInputExpr(items), try builder.forInputRange(zero, null) },
-        &.{ .{ .name = "slot", .by_pointer = false }, .{ .name = "index" } },
-        try builder.bodyBlock(&.{
-            try builder.stmtIf(
-                try builder.binary(.equal_equal, slot, zero),
-                try builder.bodyStmt(Builder.stmtContinue()),
-                .{},
-            ),
+    const loop_for = try builder.stmt(.@"for", .{
+        .inputs = &.{
+            .{ .expression = items },
+            .{ .range = .{ .start = zero, .end = null } },
+        },
+        .captures = &.{ .{ .name = "slot", .by_pointer = false }, .{ .name = "index" } },
+        .body = try builder.bodyBlock(&.{
+            try builder.stmt(.@"if", .{
+                .condition = try builder.binary(.equal_equal, slot, zero),
+                .then_body = try builder.bodyStmt(try builder.stmt(.@"continue", .{})),
+            }),
             try builder.stmtAssign(total, cond_val),
         }),
-        .{},
-    );
-    const loop_inline = try builder.stmtFor(
-        &.{try builder.forInputRange(zero, four)},
-        &.{.{ .name = "_" }},
-        try builder.bodyBlock(&.{try builder.stmtAssign(
+    });
+    const loop_inline = try builder.stmt(.@"for", .{
+        .is_inline = true,
+        .inputs = &.{.{ .range = .{ .start = zero, .end = four } }},
+        .captures = &.{.{ .name = "_" }},
+        .body = try builder.bodyBlock(&.{try builder.stmtAssign(
             try builder.identRaw("_"),
             try builder.unary(.address_of, total),
         )}),
-        .{ .is_inline = true },
-    );
-    const loop_while = try builder.stmtWhile(
-        try builder.binary(.less_than, total, four),
-        try builder.bodyBlock(&.{try builder.stmtBreak(null)}),
-        .{
-            .continue_expression = .{ .assignment = .{
-                .target = total.*,
-                .value = (try builder.binary(.add, total, one)).*,
-            } },
-        },
-    );
+    });
+    const loop_while = try builder.stmt(.@"while", .{
+        .condition = try builder.binary(.less_than, total, four),
+        .continue_expression = .{ .assignment = .{
+            .target = total.*,
+            .value = (try builder.binary(.add, total, one)).*,
+        } },
+        .body = try builder.bodyBlock(&.{try builder.stmt(.@"break", .{})}),
+    });
 
     const kitchen_fn = try builder.func(&.{
         try builder.param("items", items_ty, .{}),
@@ -607,25 +642,42 @@ test "Builder constructs types, operators, access, control flow, and declaration
         try builder.stmtDecl(.constant, "buf", null, init_arr),
         try builder.stmtDecl(.constant, "casted", null, builtin_len),
         try builder.stmtDecl(.constant, "inv", null, negated),
-        try builder.stmtBlock(&.{try builder.stmtExpr(Builder.undefExpr())}),
+        try builder.stmt(.block, .{
+            .statements = &.{try builder.stmt(.expression, Builder.undefExpr())},
+        }),
         loop_for,
         loop_inline,
         loop_while,
         try builder.stmtReturn(total),
-    });
+    }, .{});
 
-    const record = try builder.structDecl(&.{
-        try builder.memberField("count", usize_ty, zero),
-        try builder.memberDecl(
-            .constant,
-            "Prime",
-            null,
-            try builder.bigUintHex("ffffffff00000001"),
-            .public,
-        ),
-        try builder.memberDecl(.constant, "Kind", null, try builder.fromType(status_enum), .public),
-        try builder.memberFn("run", kitchen_fn, .public),
-    }, .automatic);
+    const record = try builder.create(zast.Container, .{
+        .kind = .{ .@"struct" = .{} },
+        .members = &.{
+            .{ .field = .{ .name = "count", .type_expression = usize_ty, .value = zero } },
+            .{ .declaration = .{
+                .name = "Prime",
+                .declaration = .{
+                    .kind = .constant,
+                    .value = try builder.bigUintHex("ffffffff00000001"),
+                },
+                .visibility = .public,
+            } },
+            .{ .declaration = .{
+                .name = "Kind",
+                .declaration = .{
+                    .kind = .constant,
+                    .value = try builder.fromType(status_enum),
+                },
+                .visibility = .public,
+            } },
+            .{ .function = .{
+                .name = "run",
+                .declaration = kitchen_fn,
+                .visibility = .public,
+            } },
+        },
+    });
 
     try emitDeclAndExpect(allocator, record, "Record",
         \\pub const Record = struct {
@@ -677,7 +729,13 @@ test "Builder constructs types, operators, access, control flow, and declaration
     // Invalid inputs rejected cleanly without corrupting the builder.
     try testing.expectError(error.InvalidIdentifier, builder.identRaw("a; b"));
     try testing.expectError(error.InvalidIdentifier, builder.builtinCall("bad", &.{}));
-    try testing.expectError(error.InvalidIdentifier, builder.enumDecl("a; b", &.{}, false));
+    try testing.expectError(
+        error.InvalidIdentifier,
+        builder.create(zast.Container, .{
+            .kind = .{ .@"enum" = .{ .backing_type = .{ .identifier = "a; b" } } },
+            .members = &.{},
+        }),
+    );
     try testing.expectError(error.InvalidLiteral, builder.bigUintDecimal("01"));
     try testing.expectError(error.InvalidLiteral, builder.char(0x110000));
 }
@@ -707,7 +765,7 @@ test "Builder stmtDeclRaw preserves freshName spellings without double-escaping"
         try builder.stmtDeclRaw(.variable, second_temp, u32_ty, try builder.uint(2)),
         try builder.stmtDeclRaw(.constant, keyword_temp, null, try builder.uint(3)),
         try builder.stmtReturn(total),
-    });
+    }, .{});
 
     try emitDeclAndExpect(allocator, calc_fn, "compute",
         \\pub fn compute() u32 {
@@ -731,6 +789,59 @@ test "Builder stmtDeclRaw preserves freshName spellings without double-escaping"
             builder.stmtDeclRaw(.variable, bad_binding, null, zero),
         );
     }
+}
+
+test "Builder escape and escapeCapture reuse arena slices in O(1) without double-escaping" {
+    const allocator = testing.allocator;
+    var builder = Builder.init(allocator);
+    defer builder.deinit();
+
+    const escaped_kw = try builder.escape("const");
+    const escaped_cap_kw = try builder.escapeCapture("const");
+    const escaped_discard = try builder.escapeCapture("_");
+    try testing.expectEqualStrings("@\"const\"", escaped_kw);
+    try testing.expectEqualStrings("@\"const\"", escaped_cap_kw);
+    try testing.expectEqualStrings("_", escaped_discard);
+
+    const zero = try builder.uint(0);
+    const val = try builder.ident("val");
+    const decl_stmt = try builder.stmt(.declaration, .{
+        .name = escaped_kw,
+        .declaration = .{ .kind = .constant, .value = zero },
+    });
+    const catch_expr = try builder.expr(.@"catch", .{
+        .left = val,
+        .capture = escaped_cap_kw,
+        .right = zero,
+    });
+    const for_stmt = try builder.stmt(.@"for", .{
+        .inputs = &.{.{ .expression = val }},
+        .captures = &.{.{ .name = escaped_discard }},
+        .body = try builder.bodyBlock(&.{}),
+    });
+
+    // Owned escaped slices are reused in O(1) without re-allocating or double-escaping.
+    try testing.expectEqual(escaped_kw.ptr, decl_stmt.declaration.name.ptr);
+    try testing.expectEqual(escaped_cap_kw.ptr, catch_expr.@"catch".capture.?.ptr);
+    try testing.expectEqual(escaped_discard.ptr, for_stmt.@"for".captures[0].name.ptr);
+
+    const demo_fn = try builder.func(
+        &.{try builder.param("val", null, .{})},
+        try builder.identRaw("u32"),
+        &.{
+            decl_stmt,
+            for_stmt,
+            try builder.stmtReturn(catch_expr),
+        },
+        .{},
+    );
+    try emitDeclAndExpect(allocator, demo_fn, "escapeReuse",
+        \\pub fn escapeReuse(val: anytype) u32 {
+        \\    const @"const" = 0;
+        \\    for (val) |_| {}
+        \\    return val catch |@"const"| 0;
+        \\}
+    );
 }
 
 fn buildFromMutableStackBuffers(builder: *Builder) !struct {
@@ -776,7 +887,7 @@ fn buildFromMutableStackBuffers(builder: *Builder) !struct {
         .{ .name = &param_buf, .type_spec = .{ .explicit = stack_type } },
     };
 
-    const copied_fn = try builder.func(&stack_params, &stack_type, &stack_body_stmts);
+    const copied_fn = try builder.func(&stack_params, &stack_type, &stack_body_stmts, .{});
     var stack_decl: zast.Declaration = .{
         .kind = .constant,
         .type_expression = stack_type,
@@ -791,17 +902,29 @@ fn buildFromMutableStackBuffers(builder: *Builder) !struct {
         } },
         .{ .function = .{ .name = &param_buf, .declaration = copied_fn, .visibility = .public } },
     };
-    const record = try builder.structDecl(&stack_members, .automatic);
+    const record = try builder.create(zast.Container, .{
+        .kind = .{ .@"struct" = .{} },
+        .members = &stack_members,
+    });
 
-    var stack_union_fields = [_]zast.Field{
-        .{ .name = &field_buf, .type_expression = stack_type },
+    var stack_union_members = [_]zast.Container.Member{
+        .{ .field = .{ .name = &field_buf, .type_expression = stack_type } },
     };
-    const tagged = try builder.unionDecl(.{ .backing_type = stack_tag }, &stack_union_fields);
+    const tagged = try builder.create(zast.Container, .{
+        .kind = .{ .@"union" = .{ .backing_type = stack_tag } },
+        .members = &stack_union_members,
+    });
 
-    var stack_enum_fields = [_]zast.Field{
-        .{ .name = &field_buf, .value = .{ .integer_literal = "1" } },
+    var stack_enum_members = [_]zast.Container.Member{
+        .{ .field = .{ .name = &field_buf, .value = .{ .integer_literal = "1" } } },
     };
-    const status = try builder.enumDecl(&tag_buf, &stack_enum_fields, true);
+    const status = try builder.create(zast.Container, .{
+        .kind = .{ .@"enum" = .{
+            .backing_type = .{ .identifier = &tag_buf },
+            .non_exhaustive = true,
+        } },
+        .members = &stack_enum_members,
+    });
 
     // Clobber every mutable buffer, slice, and struct before returning.
     @memset(&ident_buf, 'Z');
@@ -822,8 +945,8 @@ fn buildFromMutableStackBuffers(builder: *Builder) !struct {
     stack_params[0] = .{ .name = "CLOBBER", .type_spec = .@"anytype" };
     stack_decl = .{ .kind = .variable, .value = .{ .integer_literal = "0" } };
     stack_members[0] = .{ .field = .{ .name = "CLOBBER" } };
-    stack_union_fields[0] = .{ .name = "CLOBBER" };
-    stack_enum_fields[0] = .{ .name = "CLOBBER" };
+    stack_union_members[0] = .{ .field = .{ .name = "CLOBBER" } };
+    stack_enum_members[0] = .{ .field = .{ .name = "CLOBBER" } };
 
     return .{ .record = record, .tagged = tagged, .status = status };
 }
@@ -874,9 +997,10 @@ test "Builder aggregate constructors validate supplied identifier spellings" {
     defer builder.deinit();
 
     const u32_ty = try builder.identRaw("u32");
+    const u8_ty = try builder.identRaw("u8");
     const zero = try builder.uint(0);
-    const valid_fn = try builder.func(&.{}, null, &.{});
-    const valid_decl = try builder.decl(.constant, null, zero);
+    const valid_fn = try builder.func(&.{}, null, &.{}, .{});
+    const valid_decl = try builder.create(zast.Declaration, .{ .kind = .constant, .value = zero });
 
     // Parameter validation in func.
     for ([_][]const u8{ "a-b", "const", "u32", "a; b" }) |bad_param| {
@@ -886,72 +1010,110 @@ test "Builder aggregate constructors validate supplied identifier spellings" {
                 &.{.{ .name = bad_param, .type_spec = .{ .explicit = u32_ty.* } }},
                 null,
                 &.{},
+                .{},
             ),
         );
     }
     try testing.expectError(
         error.EmptyIdentifier,
-        builder.func(&.{.{ .name = "", .type_spec = .{ .explicit = u32_ty.* } }}, null, &.{}),
+        builder.func(&.{.{ .name = "", .type_spec = .{ .explicit = u32_ty.* } }}, null, &.{}, .{}),
     );
 
-    // Raw statement declaration and capture validation in block / func.
+    // Raw statement declaration and capture validation in Block / func.
     for ([_][]const u8{ "a-b", "_", "u32", "const" }) |bad_decl_name| {
         const bad_stmt: zast.Block.Statement = .{ .declaration = .{
             .name = bad_decl_name,
             .declaration = .{ .kind = .constant, .value = zero.* },
         } };
-        try testing.expectError(error.InvalidIdentifier, builder.block(&.{bad_stmt}));
-        try testing.expectError(error.InvalidIdentifier, builder.func(&.{}, null, &.{bad_stmt}));
+        try testing.expectError(
+            error.InvalidIdentifier,
+            builder.make(zast.Block, .{ .statements = &.{bad_stmt} }),
+        );
+        try testing.expectError(
+            error.InvalidIdentifier,
+            builder.func(&.{}, null, &.{bad_stmt}, .{}),
+        );
     }
     const bad_capture_stmt: zast.Block.Statement = .{ .@"for" = .{
         .inputs = &.{.{ .expression = zero.* }},
         .captures = &.{.{ .name = "a-b" }},
         .body = .{ .block = .{ .statements = &.{} } },
     } };
-    try testing.expectError(error.InvalidIdentifier, builder.stmtBlock(&.{bad_capture_stmt}));
+    try testing.expectError(
+        error.InvalidIdentifier,
+        builder.stmt(.block, .{ .statements = &.{bad_capture_stmt} }),
+    );
 
-    // Field and member validation in structDecl, enumDecl, and unionDecl.
+    // Field and member validation in struct, enum, and union containers.
     for ([_][]const u8{ "a-b", "const", "a; b" }) |bad_field| {
         try testing.expectError(
             error.InvalidIdentifier,
-            builder.structDecl(&.{.{ .field = .{
-                .name = bad_field,
-                .type_expression = u32_ty.*,
-            } }}, .automatic),
+            builder.create(zast.Container, .{
+                .kind = .{ .@"struct" = .{} },
+                .members = &.{.{ .field = .{
+                    .name = bad_field,
+                    .type_expression = u32_ty,
+                } }},
+            }),
         );
         try testing.expectError(
             error.InvalidIdentifier,
-            builder.enumDecl("u8", &.{.{ .name = bad_field }}, false),
+            builder.create(zast.Container, .{
+                .kind = .{ .@"enum" = .{ .backing_type = u8_ty } },
+                .members = &.{.{ .field = .{ .name = bad_field } }},
+            }),
         );
         try testing.expectError(
             error.InvalidIdentifier,
-            builder.unionDecl(.inferred, &.{.{ .name = bad_field }}),
+            builder.create(zast.Container, .{
+                .kind = .{ .@"union" = .inferred },
+                .members = &.{.{ .field = .{ .name = bad_field } }},
+            }),
         );
     }
     try testing.expectError(
         error.EmptyIdentifier,
-        builder.enumDecl("u8", &.{.{ .name = "" }}, false),
+        builder.create(zast.Container, .{
+            .kind = .{ .@"enum" = .{ .backing_type = u8_ty } },
+            .members = &.{.{ .field = .{ .name = "" } }},
+        }),
     );
-    for ([_][]const u8{ "_", "a-b", "const", "a; b" }) |bad_backing| {
+    for ([_][]const u8{ "a-b", "const", "a; b" }) |bad_backing| {
         try testing.expectError(
             error.InvalidIdentifier,
-            builder.enumDecl(bad_backing, &.{}, false),
+            builder.create(zast.Container, .{
+                .kind = .{ .@"enum" = .{ .backing_type = .{ .identifier = bad_backing } } },
+                .members = &.{},
+            }),
         );
     }
+    try testing.expectError(
+        error.EmptyIdentifier,
+        builder.create(zast.Container, .{
+            .kind = .{ .@"enum" = .{ .backing_type = .{ .identifier = "" } } },
+            .members = &.{},
+        }),
+    );
     for ([_][]const u8{ "a-b", "_", "u32", "const" }) |bad_member| {
         try testing.expectError(
             error.InvalidIdentifier,
-            builder.structDecl(&.{.{ .function = .{
-                .name = bad_member,
-                .declaration = valid_fn,
-            } }}, .automatic),
+            builder.create(zast.Container, .{
+                .kind = .{ .@"struct" = .{} },
+                .members = &.{.{ .function = .{
+                    .name = bad_member,
+                    .declaration = valid_fn,
+                } }},
+            }),
         );
         try testing.expectError(
             error.InvalidIdentifier,
-            builder.structDecl(&.{.{ .declaration = .{
-                .name = bad_member,
-                .declaration = valid_decl.*,
-            } }}, .automatic),
+            builder.create(zast.Container, .{
+                .kind = .{ .@"struct" = .{} },
+                .members = &.{.{ .declaration = .{
+                    .name = bad_member,
+                    .declaration = valid_decl.*,
+                } }},
+            }),
         );
     }
 }
@@ -972,23 +1134,32 @@ test "Builder validates nested external expression spellings recursively" {
     try testing.expectError(error.InvalidIdentifier, builder.call(callee, &.{&bad_ident}));
     try testing.expectError(
         error.InvalidIdentifier,
-        builder.func(&.{}, u32_ty, &.{.{ .return_value = bad_ident }}),
+        builder.func(&.{}, u32_ty, &.{.{ .return_value = bad_ident }}, .{}),
     );
     try testing.expectError(
         error.InvalidIdentifier,
-        builder.structDecl(&.{.{ .field = .{
-            .name = "slot",
-            .type_expression = u32_ty.*,
-            .value = bad_ident,
-        } }}, .automatic),
+        builder.create(zast.Container, .{
+            .kind = .{ .@"struct" = .{} },
+            .members = &.{.{ .field = .{
+                .name = "slot",
+                .type_expression = u32_ty,
+                .value = bad_ident,
+            } }},
+        }),
     );
     try testing.expectError(
         error.InvalidIdentifier,
-        builder.enumDecl("u8", &.{.{ .name = "first", .value = bad_ident }}, false),
+        builder.create(zast.Container, .{
+            .kind = .{ .@"enum" = .{ .backing_type = try builder.identRaw("u8") } },
+            .members = &.{.{ .field = .{ .name = "first", .value = bad_ident } }},
+        }),
     );
     try testing.expectError(
         error.InvalidIdentifier,
-        builder.unionDecl(.{ .enum_type = bad_ident }, &.{}),
+        builder.create(zast.Container, .{
+            .kind = .{ .@"union" = .{ .enum_type = bad_ident } },
+            .members = &.{},
+        }),
     );
 
     // Every external expression spelling class is validated recursively.
@@ -1062,7 +1233,7 @@ test "Builder preserves shared call and argument slices without exponential clon
         owned_acc = try builder.call(add_fn, &.{ owned_acc, owned_acc });
         owned_slices[level] = @intFromPtr(owned_acc.call.arguments.ptr);
     }
-    const owned_fn = try builder.func(&.{}, u32_ty, &.{try builder.stmtReturn(owned_acc)});
+    const owned_fn = try builder.func(&.{}, u32_ty, &.{try builder.stmtReturn(owned_acc)}, .{});
     var owned_seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
     defer owned_seen.deinit(allocator);
     try countDistinctCallSlices(allocator, owned_fn.body.statements[0].return_value.?, &owned_seen);
@@ -1084,7 +1255,12 @@ test "Builder preserves shared call and argument slices without exponential clon
         ext_args[level] = .{ prev, prev };
         ext_calls[level] = .{ .call = .{ .callee = &ext_callee, .arguments = &ext_args[level] } };
     }
-    const ext_fn = try builder.func(&.{}, u32_ty, &.{.{ .return_value = ext_calls[depth - 1] }});
+    const ext_fn = try builder.func(
+        &.{},
+        u32_ty,
+        &.{.{ .return_value = ext_calls[depth - 1] }},
+        .{},
+    );
     // Clobber external stack arrays after func returns.
     @memset(&ext_seed_buf, 'Z');
     @memset(&ext_callee_buf, 'Z');
@@ -1113,7 +1289,7 @@ test "Builder preserves shared call and argument slices without exponential clon
         .callee = &small_callee,
         .arguments = &small_args_1,
     } };
-    const small_fn = try builder.func(&.{}, u32_ty, &.{.{ .return_value = small_call_1 }});
+    const small_fn = try builder.func(&.{}, u32_ty, &.{.{ .return_value = small_call_1 }}, .{});
     @memset(&small_seed, 'Z');
     @memset(&small_fn_name, 'Z');
     small_args_0[0] = .{ .integer_literal = "0" };
@@ -1166,7 +1342,7 @@ fn allocationSweep(backing_allocator: std.mem.Allocator) !void {
         .callee = &seed_callee,
         .arguments = &shared_args,
     } };
-    _ = try builder.func(&.{}, null, &.{.{ .return_value = shared_call }});
+    _ = try builder.func(&.{}, null, &.{.{ .return_value = shared_call }}, .{});
     const func_decl = try buildDynamicFunctionInLoop(&builder, allocator);
 
     var context = try AstContext.init(allocator);

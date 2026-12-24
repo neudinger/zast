@@ -100,7 +100,8 @@ expressions. Set `.kind = .variable` to emit `var` instead of `const`.
 
 ```zig
 const byte_type: zast.Expression = .{ .identifier = "u8" };
-const text_type: zast.Expression = .{ .slice_type = .{
+const text_type: zast.Expression = .{ .pointer_type = .{
+    .kind = .{ .slice = null },
     .child_type = &byte_type,
     .is_const = true,
 } };
@@ -132,12 +133,11 @@ This is the enum shown in the illustration.
 **zast**
 
 ```zig
-const status: zast.EnumDeclaration = .{
-    .backing_type = null,
-    .non_exhaustive = false,
-    .fields = &.{
-        .{ .name = "unknown" },
-        .{ .name = "ok" },
+const status: zast.Container = .{
+    .kind = .{ .@"enum" = .{} },
+    .members = &.{
+        .{ .field = .{ .name = "unknown" } },
+        .{ .field = .{ .name = "ok" } },
     },
 };
 try status.emit(
@@ -161,13 +161,15 @@ This variant adds numeric values and a non-exhaustive field.
 **zast**
 
 ```zig
-const declaration: zast.EnumDeclaration = .{
-    .backing_type = "u8",
-    .non_exhaustive = true,
-    .fields = &.{
-        .{ .name = "unknown", .value = .{ .integer_literal = "0" } },
-        .{ .name = "ok", .value = .{ .integer_literal = "1" } },
-        .{ .name = "warning", .value = .{ .integer_literal = "2" } },
+const declaration: zast.Container = .{
+    .kind = .{ .@"enum" = .{
+        .backing_type = .{ .identifier = "u8" },
+        .non_exhaustive = true,
+    } },
+    .members = &.{
+        .{ .field = .{ .name = "unknown", .value = .{ .integer_literal = "0" } } },
+        .{ .field = .{ .name = "ok", .value = .{ .integer_literal = "1" } } },
+        .{ .field = .{ .name = "warning", .value = .{ .integer_literal = "2" } } },
     },
 };
 try declaration.emit(allocator, context, "Status", .public);
@@ -195,12 +197,12 @@ type, set `non_exhaustive` to false, and omit explicit field values.
 **zast**
 
 ```zig
-const declaration: zast.UnionDeclaration = .{
-    .tag_type = .inferred,
-    .fields = &.{
-        .{ .name = "none" },
-        .{ .name = "number", .type_expression = .{ .identifier = "u32" } },
-        .{ .name = "boolean", .type_expression = .{ .identifier = "bool" } },
+const declaration: zast.Container = .{
+    .kind = .{ .@"union" = .{ .tag = .inferred } },
+    .members = &.{
+        .{ .field = .{ .name = "none" } },
+        .{ .field = .{ .name = "number", .type_expression = .{ .identifier = "u32" } } },
+        .{ .field = .{ .name = "boolean", .type_expression = .{ .identifier = "bool" } } },
     },
 };
 try declaration.emit(allocator, context, "Payload", .public);
@@ -230,7 +232,7 @@ without a type has a `void` payload.
 const declaration: zast.FunctionDeclaration = .{
     .parameters = &.{.{
         .name = "value",
-        .type_expression = .{ .identifier = "u32" },
+        .type_spec = .{ .explicit = .{ .identifier = "u32" } },
     }},
     .return_type = .{ .identifier = "u32" },
     .body = .{ .statements = &.{
@@ -264,10 +266,10 @@ const receiver: zast.Expression = .{ .identifier = "self" };
 const getter: zast.FunctionDeclaration = .{
     .parameters = &.{.{
         .name = "self",
-        .type_expression = .{ .pointer_type = .{
+        .type_spec = .{ .explicit = .{ .pointer_type = .{
             .child_type = &self_type,
             .is_const = true,
-        } },
+        } } },
     }},
     .return_type = .{ .identifier = "u32" },
     .body = .{ .statements = &.{.{ .return_value = .{ .field_access = .{
@@ -275,7 +277,8 @@ const getter: zast.FunctionDeclaration = .{
         .name = "value",
     } } }} },
 };
-const declaration: zast.StructDeclaration = .{
+const declaration: zast.Container = .{
+    .kind = .{ .@"struct" = .{} },
     .members = &.{
         .{ .field = .{
             .name = "value",
@@ -315,12 +318,15 @@ The struct emits the member; do not also emit `getter` at the file root.
 **zast**
 
 ```zig
-const status: zast.EnumDeclaration = .{
-    .backing_type = null,
-    .non_exhaustive = false,
-    .fields = &.{ .{ .name = "unknown" }, .{ .name = "ok" } },
+const status: zast.Container = .{
+    .kind = .{ .@"enum" = .{} },
+    .members = &.{
+        .{ .field = .{ .name = "unknown" } },
+        .{ .field = .{ .name = "ok" } },
+    },
 };
-const declaration: zast.StructDeclaration = .{
+const declaration: zast.Container = .{
+    .kind = .{ .@"struct" = .{} },
     .members = &.{.{ .field = .{
         .name = "status",
         .type_expression = zast.Expression.fromType(&status),
@@ -552,10 +558,10 @@ const function: zast.FunctionDeclaration = .{
     .parameters = &.{
         .{
             .name = "Value",
-            .is_comptime = true,
-            .type_expression = .{ .identifier = "type" },
+            .qualifier = .@"comptime",
+            .type_spec = .{ .explicit = .{ .identifier = "type" } },
         },
-        .{ .name = "value", .type_expression = result_type },
+        .{ .name = "value", .type_spec = .{ .explicit = result_type } },
     },
     .return_type = result_type,
     .body = .{ .statements = &.{
@@ -672,7 +678,7 @@ zig build run-flatbuf-json > /tmp/reading.generated.zig
 zig build test
 ```
 
-The generator maps `UByte` enums to `enum(u8)` and `UInt` fields to `u32`, preserves the names and defaults, and escapes Zig identifiers. It uses `EnumDeclaration` and `StructDeclaration`, then renders their shared AST. The full output is recorded in [expected.zig](../examples/flatbuf_json/expected.zig); [the tests](../tests/test_flatbuf_json.zig) compare rendering and compile the actual generated output.
+The generator maps `UByte` enums to `enum(u8)` and `UInt` fields to `u32`, preserves the names and defaults, and escapes Zig identifiers. It uses `Container` (`.@"enum"` and `.@"struct"`), then renders their shared AST. The full output is recorded in [expected.zig](../examples/flatbuf_json/expected.zig); [the tests](../tests/test_flatbuf_json.zig) compare rendering and compile the actual generated output.
 
 See the [example guide](../examples/flatbuf_json/README.md) for the complete input, output, and component mapping. This is a small illustration of where `zast` can be used, not a reference FlatBuffers generator. The generated structs have ordinary Zig layouts.
 
@@ -1069,10 +1075,12 @@ pub fn scanRows(rows: []const []const ?u32, threshold: u32) ?u32 {
 
 Run with `zig build run-switch-and-labels`. Covers labeled `switch` expressions
 with multi-item prongs, inclusive ranges, value captures, and
-`continue :state_switch` (`Builder.continueExpr`), `switch` statements with
-`inline` multi-item prongs and pointer captures (`|*amount|`), labeled `for`
-and `while` loops, labeled block statements (`guard_blk`), `stmtLabeledContinue`,
-`stmtLabeledBreak`, and `orelse break :col_loop` (`Builder.breakExpr`).
+`continue :state_switch` (`Builder.expr(.@"continue", ...)`), `switch`
+statements with `inline` multi-item prongs and pointer captures (`|*amount|`),
+labeled `for` and `while` loops, labeled block statements (`guard_blk`),
+labeled `continue`/`break` statements (`Builder.stmt(.@"continue", ...)` /
+`Builder.stmt(.@"break", ...)`), and `orelse break :col_loop`
+(`Builder.expr(.@"break", ...)`).
 
 ## 27. Function modifiers and packed struct backing
 
@@ -1107,8 +1115,8 @@ pub export fn headerLength(header: PacketHeader) callconv(.c) u16 {
 ```
 
 Run with `zig build run-function-modifiers`. Demonstrates
-`Builder.packedStructDecl` for explicit `packed struct(u32)` backing integers
-alongside `Builder.funcWithOptions`, `Builder.param`, and `Builder.fromType`
+`Builder.create(zast.Container, ...)` for explicit `packed struct(u32)` backing
+integers alongside `Builder.func`, `Builder.param`, and `Builder.fromType`
 for `inline fn`, `noinline fn`, `export fn`, bare and library-qualified
 `extern fn`, `noalias` parameters, inferred error sets (`!T`), `align(16)`, and
 `callconv(.c)` on both function declarations and function pointer types.

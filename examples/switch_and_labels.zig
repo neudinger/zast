@@ -61,143 +61,183 @@ pub fn main(init: std.process.Init) !void {
     defer builder.deinit();
 
     const word_type = try builder.identRaw("u32");
-    const opt_word = try builder.optType(word_type);
-    const word_ptr = try builder.ptrType(word_type, .{});
+    const opt_word = try builder.expr(.optional_type, word_type);
+    const word_ptr = try builder.expr(.pointer_type, .{ .kind = .single, .child_type = word_type });
     const zero = try builder.uint(0);
     const one = try builder.uint(1);
     const two = try builder.uint(2);
 
     // 1. Tagged union used by the `switch` statement with `inline` pointer captures.
-    const command_union = try builder.unionDecl(.inferred, &.{
-        try builder.fieldDesc("add", word_type, null),
-        try builder.fieldDesc("sub", word_type, null),
-        try builder.fieldDesc("clear", null, null),
+    const command_union = try builder.create(zast.Container, .{
+        .kind = .{ .@"union" = .inferred },
+        .members = &.{
+            .{ .field = .{ .name = "add", .type_expression = word_type } },
+            .{ .field = .{ .name = "sub", .type_expression = word_type } },
+            .{ .field = .{ .name = "clear" } },
+        },
     });
 
     // 2. Labeled `switch` expression with multi-item, range, captures, and `continue :label val`.
     const counter_deref = try builder.deref(try builder.ident("counter"));
     const code = try builder.ident("code");
-    const state_block = try builder.labeledBlock("state_blk", &.{
-        try builder.stmtCompoundAssign(.add_wrap, counter_deref, code),
-        try builder.stmtLabeledBreak("state_blk", code),
+    const state_block = try builder.expr(.block, .{
+        .label = "state_blk",
+        .statements = &.{
+            try builder.stmt(.assignment, .{
+                .operator = .add_wrap,
+                .target = counter_deref,
+                .value = code,
+            }),
+            try builder.stmt(.@"break", .{ .label = "state_blk", .value = code }),
+        },
     });
-    const labeled_switch = try builder.switchExpr(try builder.ident("start_state"), &.{
-        try builder.switchProng(
-            &.{ try builder.switchItemExpr(zero), try builder.switchItemExpr(one) },
-            try builder.bodyExpr(
-                try builder.continueExpr("state_switch", try builder.binary(.add_wrap, code, two)),
-            ),
-            .{ .capture = .{ .name = "code" } },
-        ),
-        try builder.switchProng(
-            &.{try builder.switchItemRange(two, try builder.uint(4))},
-            try builder.bodyExpr(try builder.blockExpr(state_block)),
-            .{ .capture = .{ .name = "code" } },
-        ),
-        try builder.switchElse(try builder.bodyExpr(counter_deref), .{}),
-    }, .{ .label = "state_switch" });
+    const labeled_switch = try builder.expr(.@"switch", .{
+        .label = "state_switch",
+        .condition = try builder.ident("start_state"),
+        .prongs = &.{
+            .{
+                .items = &.{ .{ .expression = zero }, .{ .expression = one } },
+                .capture = .{ .name = "code" },
+                .body = try builder.bodyExpr(try builder.expr(.@"continue", .{
+                    .label = "state_switch",
+                    .value = try builder.binary(.add_wrap, code, two),
+                })),
+            },
+            .{
+                .items = &.{.{ .range = .{ .start = two, .end = try builder.uint(4) } }},
+                .capture = .{ .name = "code" },
+                .body = try builder.bodyExpr(state_block),
+            },
+            .{
+                .items = null,
+                .body = try builder.bodyExpr(counter_deref),
+            },
+        },
+    });
     const run_state_machine = try builder.func(&.{
         try builder.param("start_state", try builder.identRaw("u8"), .{}),
         try builder.param("counter", word_ptr, .{}),
     }, word_type, &.{
         try builder.stmtReturn(labeled_switch),
-    });
+    }, .{});
 
     // 3. `switch` statement with `inline` multi-item prong and pointer capture `|*amount|`.
     const total_deref = try builder.deref(try builder.ident("total"));
     const amount_deref = try builder.deref(try builder.ident("amount"));
     const apply_command = try builder.func(&.{
-        try builder.param("command", try builder.ptrType(try builder.ident("Command"), .{}), .{}),
+        try builder.param(
+            "command",
+            try builder.expr(.pointer_type, .{
+                .kind = .single,
+                .child_type = try builder.ident("Command"),
+            }),
+            .{},
+        ),
         try builder.param("total", word_ptr, .{}),
     }, null, &.{
-        try builder.stmtSwitch(try builder.deref(try builder.ident("command")), &.{
-            try builder.switchProng(
-                &.{
-                    try builder.switchItemExpr(try builder.enumLit("add")),
-                    try builder.switchItemExpr(try builder.enumLit("sub")),
+        try builder.stmt(.@"switch", .{
+            .condition = try builder.deref(try builder.ident("command")),
+            .prongs = &.{
+                .{
+                    .is_inline = true,
+                    .items = &.{
+                        .{ .expression = try builder.enumLit("add") },
+                        .{ .expression = try builder.enumLit("sub") },
+                    },
+                    .capture = .{ .name = "amount", .by_pointer = true },
+                    .body = try builder.bodyBlock(&.{
+                        try builder.stmt(.assignment, .{
+                            .operator = .add_wrap,
+                            .target = total_deref,
+                            .value = amount_deref,
+                        }),
+                        try builder.stmtAssign(amount_deref, zero),
+                    }),
                 },
-                try builder.bodyBlock(&.{
-                    try builder.stmtCompoundAssign(.add_wrap, total_deref, amount_deref),
-                    try builder.stmtAssign(amount_deref, zero),
-                }),
-                .{ .is_inline = true, .capture = .{ .name = "amount", .by_pointer = true } },
-            ),
-            try builder.switchProng(
-                &.{try builder.switchItemExpr(try builder.enumLit("clear"))},
-                try builder.bodyStmt(try builder.stmtAssign(total_deref, zero)),
-                .{},
-            ),
-        }, .{}),
-    });
+                .{
+                    .items = &.{.{ .expression = try builder.enumLit("clear") }},
+                    .body = try builder.bodyStmt(try builder.stmtAssign(total_deref, zero)),
+                },
+            },
+        }),
+    }, .{});
 
     // 4. Labeled `for`, labeled block statement, labeled `while`, `orelse break`, `continue :lbl`.
-    const rows_type = try builder.sliceType(
-        try builder.sliceType(opt_word, .{ .is_const = true }),
-        .{ .is_const = true },
-    );
+    const rows_type = try builder.expr(.pointer_type, .{
+        .kind = .{ .slice = null },
+        .child_type = try builder.expr(.pointer_type, .{
+            .kind = .{ .slice = null },
+            .child_type = opt_word,
+            .is_const = true,
+        }),
+        .is_const = true,
+    });
     const row = try builder.ident("row");
     const row_len = try builder.field(row, "len");
     const found = try builder.ident("found");
     const column = try builder.ident("column");
     const entry = try builder.ident("entry");
 
-    const column_loop = try builder.stmtWhile(
-        try builder.binary(.less_than, column, row_len),
-        try builder.bodyBlock(&.{
+    const column_loop = try builder.stmt(.@"while", .{
+        .label = "col_loop",
+        .condition = try builder.binary(.less_than, column, row_len),
+        .continue_expression = .{ .assignment = .{
+            .operator = .add,
+            .target = column,
+            .value = one,
+        } },
+        .body = try builder.bodyBlock(&.{
             try builder.stmtDecl(
                 .constant,
                 "entry",
                 null,
-                try builder.orelseExpr(
+                try builder.binary(
+                    .@"orelse",
                     try builder.index(row, column),
-                    try builder.breakExpr("col_loop", null),
+                    try builder.expr(.@"break", .{ .label = "col_loop" }),
                 ),
             ),
-            try builder.stmtIf(
-                try builder.binary(.equal_equal, entry, zero),
-                try builder.bodyStmt(try builder.stmtLabeledContinue("row_loop", null)),
-                .{},
-            ),
-            try builder.stmtIf(
-                try builder.binary(.greater_or_equal, entry, try builder.ident("threshold")),
-                try builder.bodyBlock(&.{
+            try builder.stmt(.@"if", .{
+                .condition = try builder.binary(.equal_equal, entry, zero),
+                .then_body = try builder.bodyStmt(try builder.stmt(.@"continue", .{
+                    .label = "row_loop",
+                })),
+            }),
+            try builder.stmt(.@"if", .{
+                .condition = try builder.binary(.greater_or_equal, entry, try builder.ident("threshold")),
+                .then_body = try builder.bodyBlock(&.{
                     try builder.stmtAssign(found, entry),
-                    try builder.stmtLabeledBreak("row_loop", null),
+                    try builder.stmt(.@"break", .{ .label = "row_loop" }),
                 }),
-                .{},
-            ),
+            }),
         }),
-        .{
-            .label = "col_loop",
-            .continue_expression = .{ .assignment = .{
-                .operator = .add,
-                .target = column.*,
-                .value = one.*,
-            } },
+    });
+    const guard_block = try builder.stmt(.block, .{
+        .label = "guard_blk",
+        .statements = &.{
+            try builder.stmt(.@"if", .{
+                .condition = try builder.binary(.equal_equal, row_len, zero),
+                .then_body = try builder.bodyStmt(try builder.stmt(.@"break", .{
+                    .label = "guard_blk",
+                })),
+            }),
+            try builder.stmtDecl(.variable, "column", try builder.identRaw("usize"), zero),
+            column_loop,
         },
-    );
-    const guard_block = try builder.labeledBlock("guard_blk", &.{
-        try builder.stmtIf(
-            try builder.binary(.equal_equal, row_len, zero),
-            try builder.bodyStmt(try builder.stmtLabeledBreak("guard_blk", null)),
-            .{},
-        ),
-        try builder.stmtDecl(.variable, "column", try builder.identRaw("usize"), zero),
-        column_loop,
     });
     const scan_rows = try builder.func(&.{
         try builder.param("rows", rows_type, .{}),
         try builder.param("threshold", word_type, .{}),
     }, opt_word, &.{
         try builder.stmtDecl(.variable, "found", opt_word, zast.Builder.nullExpr()),
-        try builder.stmtFor(
-            &.{try builder.forInputExpr(try builder.ident("rows"))},
-            &.{.{ .name = "row" }},
-            try builder.bodyBlock(&.{.{ .block = guard_block }}),
-            .{ .label = "row_loop" },
-        ),
+        try builder.stmt(.@"for", .{
+            .label = "row_loop",
+            .inputs = &.{.{ .expression = try builder.ident("rows") }},
+            .captures = &.{.{ .name = "row" }},
+            .body = try builder.bodyBlock(&.{guard_block}),
+        }),
         try builder.stmtReturn(found),
-    });
+    }, .{});
 
     try printDeclaration(init, command_union, "Command", .public);
     try printDeclaration(init, run_state_machine, "runStateMachine", .public);
