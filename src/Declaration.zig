@@ -33,7 +33,7 @@
 //!     .type_expression = .{ .identifier = "u32" },
 //!     .value = .{ .integer_literal = "0" },
 //! };
-//! try counter.emit(allocator, &context, "counter", .private);
+//! try context.emitDecl(allocator, counter, "counter", .private);
 //!
 //! const byte_type: Expression = .{ .identifier = "u8" };
 //! const bytes_alias: Declaration = .{
@@ -43,7 +43,7 @@
 //!         .is_const = true,
 //!     } },
 //! };
-//! try bytes_alias.emit(allocator, &context, "Bytes", .public);
+//! try context.emitDecl(allocator, bytes_alias, "Bytes", .public);
 //! ```
 //!
 //! ## Expected output
@@ -62,7 +62,6 @@ const AstContext = @import("AstContext.zig");
 const expr_mod = @import("Expression.zig");
 const Expression = expr_mod.Expression;
 /// Standard AST node and token definitions used by this emitter.
-const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 /// This file is the component struct; descriptions own no allocations.
 const Self = @This();
@@ -96,39 +95,39 @@ value: Expression,
 
 /// Emit `[pub] const/var name[: type] = value;` and register its root node.
 ///
-/// `name` must already be a valid identifier spelling; it is not escaped.
-/// Reserve the context's root first. Use the context's allocator and finalize
-/// its declaration range before rendering. Does not compile or type-check.
+/// Prefer `AstContext.emitChecked` or `AstContext.emitDecl`. `name` must
+/// already be a valid identifier spelling; it is not escaped. Reserve the
+/// context's root first and finalize its declaration range before rendering.
 ///
 /// ### Errors
 ///
 /// Returns `error.InvalidComptimeDeclaration` when `is_comptime` is `true`
 /// (Zig forbids `comptime var` at file scope) before writing tokens. Allocation
 /// and child type errors propagate; partial output is retained.
-pub fn emit(
+pub fn emitRoot(
     declaration: Self,
-    allocator: Allocator,
-    context: *AstContext,
+    out: AstContext.Emitter,
     name: []const u8,
     visibility: Visibility,
 ) errors.EmitError!void {
     const fast = descriptor_check.fast_sink;
     try descriptor_check.comptimeDeclaration(declaration, false, visibility, fast);
-    const node = try declaration.emitNode(allocator, context, name, visibility);
-    try context.addDeclaration(allocator, node);
+    const node = try declaration.emitNode(out, name, visibility);
+    try out.addDeclaration(node);
 }
 
 /// Emit the declaration and return its node without registering it at root.
 ///
-/// Blocks use this for local bindings; container emitters can attach it as a
-/// member. Use `.private` inside blocks. Names and errors follow `emit`.
+/// Prefer `AstContext.emitMember`. Blocks use this for local bindings;
+/// container emitters can attach it as a member. Use `.private` inside blocks.
+/// Names and errors follow `emitRoot`.
 ///
 /// ### Example
 ///
 /// With `counter` from the module example and a fresh context:
 ///
 /// ```zig
-/// const binding_node = try counter.emitNode(allocator, &context, "counter", .private);
+/// const binding_node = try context.emitMember(allocator, counter, "counter", .private);
 /// // Attach binding_node to a block or container member list.
 /// ```
 ///
@@ -141,35 +140,26 @@ pub fn emit(
 /// ```
 pub fn emitNode(
     declaration: Self,
-    allocator: Allocator,
-    context: *AstContext,
+    out: AstContext.Emitter,
     name: []const u8,
     visibility: Visibility,
 ) errors.EmitError!Ast.Node.Index {
     const fast = descriptor_check.fast_sink;
     try descriptor_check.comptimeDeclaration(declaration, true, visibility, fast);
-    const out = context.emitter(allocator);
     return emitBinding(out, name, visibility, declaration, declaration.value);
 }
 
-/// Package-internal helper used by `Container` to emit `[pub] const name = type;`
-/// and register it at root.
+/// Package-internal helper used by `AstContext.emitDecl` to emit
+/// `[pub] const name = type;` and register it at root.
 pub fn emitRootType(
-    allocator: Allocator,
-    context: *AstContext,
+    out: AstContext.Emitter,
     type_description: anytype,
     name: []const u8,
     visibility: Visibility,
 ) !void {
     const default_header: Self = .{ .value = .{ .identifier = "" } };
-    const node = try emitBinding(
-        context.emitter(allocator),
-        name,
-        visibility,
-        default_header,
-        type_description,
-    );
-    try context.addDeclaration(allocator, node);
+    const node = try emitBinding(out, name, visibility, default_header, type_description);
+    try out.addDeclaration(node);
 }
 
 fn emitBinding(
@@ -193,9 +183,9 @@ fn emitBinding(
     });
     try out.syntax(.equal);
     const value_node = if (@TypeOf(value_emitter) == Expression)
-        try value_emitter.emit(out.allocator, out.context)
+        try expr_mod.emit(value_emitter, out)
     else
-        try value_emitter.emitType(out.allocator, out.context);
+        try value_emitter.emitType(out);
     try out.syntax(.semicolon);
     return out.addNode(.simple_var_decl, decl_token, .{
         .opt_node_and_opt_node = .{ type_node, value_node.toOptional() },

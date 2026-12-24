@@ -40,7 +40,7 @@
 //!         .{ .field = .{ .name = "ok", .value = .{ .integer_literal = "1" } } },
 //!     },
 //! };
-//! try status.emit(allocator, &context, "Status", .public);
+//! try context.emitDecl(allocator, status, "Status", .public);
 //!
 //! const payload: Container = .{
 //!     .kind = .{ .@"union" = .inferred },
@@ -49,7 +49,7 @@
 //!         .{ .field = .{ .name = "count", .type_expression = .{ .identifier = "u32" } } },
 //!     },
 //! };
-//! try payload.emit(allocator, &context, "Payload", .public);
+//! try context.emitDecl(allocator, payload, "Payload", .public);
 //!
 //! const count: Field = .{
 //!     .name = "count",
@@ -60,7 +60,7 @@
 //!     .kind = .{ .@"struct" = .{} },
 //!     .members = &.{.{ .field = count }},
 //! };
-//! try counter.emit(allocator, &context, "Counter", .public);
+//! try context.emitDecl(allocator, counter, "Counter", .public);
 //! ```
 //!
 //! ## Expected output
@@ -85,8 +85,8 @@
 const std = @import("std");
 const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
-const Expression = @import("Expression.zig").Expression;
-const Allocator = std.mem.Allocator;
+const expr_mod = @import("Expression.zig");
+const Expression = expr_mod.Expression;
 const Ast = std.zig.Ast;
 
 /// Complete Zig identifier spelling, borrowed until emission finishes.
@@ -105,18 +105,13 @@ value: ?Expression = null,
 ///
 /// Uses the context's allocator; allocation and child type errors propagate
 /// and may leave partial output on failure.
-pub fn emit(
-    field: @This(),
-    allocator: Allocator,
-    context: *AstContext,
-) errors.EmitError!Ast.Node.Index {
-    const out = context.emitter(allocator);
+pub fn emit(field: @This(), out: AstContext.Emitter) errors.EmitError!Ast.Node.Index {
     const field_token = try out.token(.identifier, field.name);
     const type_node = if (field.type_expression) |type_expr| type_blk: {
         try out.syntax(.colon);
-        break :type_blk try type_expr.emitTypeExpression(allocator, context);
+        break :type_blk try expr_mod.emitTypeExpression(type_expr, out);
     } else try out.addNode(.identifier, field_token, undefined);
-    const val = try Expression.emitOptional(field.value, allocator, context, &.{.equal}, &.{});
+    const val = try expr_mod.emitOpt(out, field.value, .{ .prefix = &.{.equal} });
     const node = try out.addNode(.container_field_init, field_token, .{
         .node_and_opt_node = .{ type_node, val },
     });

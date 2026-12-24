@@ -33,7 +33,7 @@ fn expectRenderedEnum(
     var context: zast.AstContext = .{};
     defer context.deinit(allocator);
     _ = try context.addNode(allocator, .root, 0, undefined);
-    try declaration.emit(allocator, &context, name, .public);
+    try context.emitDecl(allocator, declaration, name, .public);
 
     var generated_tree = try context.finish(allocator);
     const generated_source = generated_tree.source;
@@ -239,8 +239,8 @@ test "enum validation rejects invalid inferred types before emitting any syntax"
         defer context.deinit(allocator);
         _ = try context.addNode(allocator, .root, 0, undefined);
 
-        try std.testing.expectError(error.MissingBackingType, description.emitType(allocator, &context));
-        try std.testing.expectError(error.MissingBackingType, description.emit(allocator, &context, "Invalid", .public));
+        try std.testing.expectError(error.MissingBackingType, context.emitType(allocator, description));
+        try std.testing.expectError(error.MissingBackingType, context.emitDecl(allocator, description, "Invalid", .public));
         try std.testing.expectEqual(@as(usize, 0), context.source.items.len);
         try std.testing.expectEqual(@as(usize, 0), context.tokens.len);
         try std.testing.expectEqual(@as(usize, 1), context.nodes.len);

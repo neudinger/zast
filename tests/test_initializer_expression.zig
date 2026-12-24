@@ -28,7 +28,7 @@ test "enum literals use a period followed by an identifier main token" {
         var context: zast.AstContext = .{};
         defer context.deinit(allocator);
         _ = try context.addNode(allocator, .root, 0, undefined);
-        try (zast.Declaration{ .value = .{ .enum_literal = name } }).emit(allocator, &context, "Generated", .public);
+        try context.emitDecl(allocator, zast.Declaration{ .value = .{ .enum_literal = name } }, "Generated", .public);
         var tree = try context.finish(allocator);
         const source = tree.source;
         defer allocator.free(source);
@@ -127,7 +127,7 @@ test "initializer layouts match parsed ASTs at every inline boundary and trailin
                             .elements = elements[0..entry_count],
                             .trailing_comma = trailing_comma,
                         } };
-                    try (zast.Declaration{ .value = initializer }).emit(allocator, &context, "Generated", .public);
+                    try context.emitDecl(allocator, zast.Declaration{ .value = initializer }, "Generated", .public);
                     const uses_extra = entry_count > @as(usize, if (explicit_type) 1 else 2);
                     try std.testing.expectEqual(
                         if (uses_extra) entry_count + @as(usize, if (explicit_type) 2 else 0) else 0,

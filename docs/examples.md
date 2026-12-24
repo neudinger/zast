@@ -17,8 +17,9 @@ the [complete runner](#complete-runner). The runner supplies:
 - `allocator: std.mem.Allocator`
 - `context: *zast.AstContext`, with its root node already reserved.
 
-Descriptions provide values and types; `emitChecked` (or raw `emit`) adds a
-named declaration to the file. The runner calls `finishOwned` and `renderAlloc`
+Descriptions provide values and types; `AstContext.emitChecked` (or unchecked
+`emitDecl`; see also `emitNode`, `emitType`, and `emitMember`) adds a named
+declaration to the file. The runner calls `finishOwned` and `renderAlloc`
 once after generation.
 
 ## Complete runner
@@ -79,7 +80,7 @@ const declaration: zast.Declaration = .{
     .type_expression = .{ .identifier = "u32" },
     .value = .{ .integer_literal = "42" },
 };
-try declaration.emit(allocator, context, "answer", .public);
+try context.emitDecl(allocator, declaration, "answer", .public);
 ```
 
 **Rendered Zig**
@@ -108,7 +109,7 @@ const text_type: zast.Expression = .{ .pointer_type = .{
 const optional_text: zast.Declaration = .{
     .value = .{ .optional_type = &text_type },
 };
-try optional_text.emit(allocator, context, "OptionalText", .public);
+try context.emitDecl(allocator, optional_text, "OptionalText", .public);
 ```
 
 **Rendered Zig**
@@ -140,8 +141,8 @@ const status: zast.Container = .{
         .{ .field = .{ .name = "ok" } },
     },
 };
-try status.emit(
-    allocator, context, "Status", .public,
+try context.emitDecl(
+    allocator, status, "Status", .public,
 );
 ```
 
@@ -172,7 +173,7 @@ const declaration: zast.Container = .{
         .{ .field = .{ .name = "warning", .value = .{ .integer_literal = "2" } } },
     },
 };
-try declaration.emit(allocator, context, "Status", .public);
+try context.emitDecl(allocator, declaration, "Status", .public);
 ```
 
 **Rendered Zig**
@@ -205,7 +206,7 @@ const declaration: zast.Container = .{
         .{ .field = .{ .name = "boolean", .type_expression = .{ .identifier = "bool" } } },
     },
 };
-try declaration.emit(allocator, context, "Payload", .public);
+try context.emitDecl(allocator, declaration, "Payload", .public);
 ```
 
 **Rendered Zig**
@@ -239,7 +240,7 @@ const declaration: zast.FunctionDeclaration = .{
         .{ .return_value = .{ .identifier = "value" } },
     } },
 };
-try declaration.emit(allocator, context, "identity", .public);
+try context.emitDecl(allocator, declaration, "identity", .public);
 ```
 
 **Rendered Zig**
@@ -292,7 +293,7 @@ const declaration: zast.Container = .{
         } },
     },
 };
-try declaration.emit(allocator, context, "Reading", .public);
+try context.emitDecl(allocator, declaration, "Reading", .public);
 ```
 
 **Rendered Zig**
@@ -333,7 +334,7 @@ const declaration: zast.Container = .{
         .value = .{ .enum_literal = "unknown" },
     } }},
 };
-try declaration.emit(allocator, context, "Response", .public);
+try context.emitDecl(allocator, declaration, "Response", .public);
 ```
 
 **Rendered Zig**
@@ -368,7 +369,7 @@ const declaration: zast.Declaration = .{
         .arguments = &.{.{ .identifier = "u32" }},
     } },
 };
-try declaration.emit(allocator, context, "scalar_size", .public);
+try context.emitDecl(allocator, declaration, "scalar_size", .public);
 ```
 
 **Rendered Zig**
@@ -398,7 +399,7 @@ const declaration: zast.Declaration = .{
         .trailing_comma = true,
     } },
 };
-try declaration.emit(allocator, context, "options", .public);
+try context.emitDecl(allocator, declaration, "options", .public);
 ```
 
 **Rendered Zig**
@@ -477,7 +478,7 @@ const callback: zast.Declaration = .{
         .is_const = true,
     } },
 };
-try callback.emit(allocator, context, "Callback", .public);
+try context.emitDecl(allocator, callback, "Callback", .public);
 ```
 
 **Rendered Zig**
@@ -517,7 +518,7 @@ const function: zast.FunctionDeclaration = .{
         .{ .return_value = null },
     } },
 };
-try function.emit(allocator, context, "noop", .public);
+try context.emitDecl(allocator, function, "noop", .public);
 ```
 
 **Rendered Zig**
@@ -583,7 +584,7 @@ const function: zast.FunctionDeclaration = .{
         .{ .return_value = .{ .identifier = "result" } },
     } },
 };
-try function.emit(allocator, context, "forward", .public);
+try context.emitDecl(allocator, function, "forward", .public);
 ```
 
 **Rendered Zig**

@@ -15,16 +15,17 @@
 //!
 //! ## Usage
 //!
-//! - `emitType` emits an anonymous container type expression without a semicolon
-//!   or root registration.
-//! - `emit` emits `[pub] const name = <type>;` and registers it at the file root.
+//! - `AstContext.emitChecked` / `AstContext.emitDecl` emit `[pub] const name = <type>;`
+//!   and register it at the file root.
+//! - `AstContext.emitType` emits an anonymous container type expression without a
+//!   semicolon or root registration.
 //!
 //! Nested types use `Expression.fromType(&nested_container)` inside a `.declaration`
 //! member or field type. Function bodies reuse `Block`, not `Container.members`.
 //!
 //! ## Validation and errors
 //!
-//! `emit` and `emitType` validate the container descriptor via `descriptor_check.container`
+//! Emission validates the container descriptor via `descriptor_check.container`
 //! before writing any tokens, reporting `ContainerError`:
 //!
 //! - `UnexpectedBackingType`: non-null `backing_type` on a non-`packed` struct.
@@ -60,7 +61,7 @@
 //!         } },
 //!     },
 //! };
-//! try reading.emit(allocator, &context, "Reading", .public);
+//! try context.emitDecl(allocator, reading, "Reading", .public);
 //! ```
 //!
 //! ## Expected output
@@ -84,8 +85,8 @@ const expr_mod = @import("Expression.zig");
 const Expression = expr_mod.Expression;
 const Field = @import("Field.zig");
 const FunctionDeclaration = @import("FunctionDeclaration.zig");
-const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
+const Emitter = AstContext.Emitter;
 const Visibility = Declaration.Visibility;
 const Self = @This();
 
@@ -156,16 +157,11 @@ pub const Member = union(enum) {
     declaration: Named(Declaration),
 
     /// Emit a member and return its node without root registration.
-    pub fn emit(
-        member: Member,
-        allocator: Allocator,
-        context: *AstContext,
-    ) errors.EmitError!Ast.Node.Index {
+    pub fn emit(member: Member, out: Emitter) errors.EmitError!Ast.Node.Index {
         return switch (member) {
-            .field => |field| field.emit(allocator, context),
+            .field => |field| field.emit(out),
             inline .function, .declaration => |bind| bind.declaration.emitNode(
-                allocator,
-                context,
+                out,
                 bind.name,
                 bind.visibility,
             ),
@@ -180,26 +176,22 @@ members: []const Member = &.{},
 
 /// Emit the anonymous container type expression and return its node index.
 ///
-/// Validates the container descriptor via `descriptor_check.container` before
-/// writing any tokens. No `const Name =`, semicolon, or root registration is emitted.
-/// Allocation or child emission errors may leave partial output.
-pub fn emitType(
-    self: *const Self,
-    allocator: Allocator,
-    context: *AstContext,
-) errors.EmitError!Ast.Node.Index {
+/// Prefer `AstContext.emitType`. Validates the container descriptor via
+/// `descriptor_check.container` before writing any tokens. No `const Name =`,
+/// semicolon, or root registration is emitted. Allocation or child emission
+/// errors may leave partial output.
+pub fn emitType(self: *const Self, out: Emitter) errors.EmitError!Ast.Node.Index {
     try descriptor_check.container(self.*, descriptor_check.fast_sink);
-    const emit_ctx = context.emitter(allocator);
     var argument_node: ?Ast.Node.Index = null;
     var is_tagged_union = false;
     var non_exhaustive = false;
 
     const main_token = switch (self.kind) {
         .@"struct" => |info| struct_blk: {
-            if (info.layout == .@"extern") try emit_ctx.syntax(.keyword_extern);
-            if (info.layout == .@"packed") try emit_ctx.syntax(.keyword_packed);
-            const struct_token = try emit_ctx.token(.keyword_struct, null);
-            argument_node = (try expr_mod.emitOpt(emit_ctx, info.backing_type, .{
+            if (info.layout == .@"extern") try out.syntax(.keyword_extern);
+            if (info.layout == .@"packed") try out.syntax(.keyword_packed);
+            const struct_token = try out.token(.keyword_struct, null);
+            argument_node = (try expr_mod.emitOpt(out, info.backing_type, .{
                 .prefix = &.{.l_paren},
                 .suffix = &.{.r_paren},
                 .min_prec = .type_prefix,
@@ -207,21 +199,21 @@ pub fn emitType(
             break :struct_blk struct_token;
         },
         .@"union" => |tag| union_blk: {
-            const union_token = try emit_ctx.token(.keyword_union, null);
+            const union_token = try out.token(.keyword_union, null);
             switch (tag) {
                 .untagged => {},
                 .inferred => {
-                    try emit_ctx.syntaxList(&.{ .l_paren, .keyword_enum, .r_paren });
+                    try out.syntaxList(&.{ .l_paren, .keyword_enum, .r_paren });
                     is_tagged_union = true;
                 },
                 .backing_type => |type_expr| {
-                    try emit_ctx.syntaxList(&.{ .l_paren, .keyword_enum, .l_paren });
-                    argument_node = try type_expr.emit(allocator, context);
-                    try emit_ctx.syntaxList(&.{ .r_paren, .r_paren });
+                    try out.syntaxList(&.{ .l_paren, .keyword_enum, .l_paren });
+                    argument_node = try expr_mod.emit(type_expr, out);
+                    try out.syntaxList(&.{ .r_paren, .r_paren });
                     is_tagged_union = true;
                 },
                 .enum_type => |type_expr| {
-                    try emit_ctx.syntax(.l_paren);
+                    try out.syntax(.l_paren);
                     const needs_parens = type_expr == .type_description or
                         type_expr == .container or
                         type_expr == .function_type;
@@ -229,15 +221,15 @@ pub fn emitType(
                         Expression{ .grouped = &type_expr }
                     else
                         type_expr;
-                    argument_node = try arg.emit(allocator, context);
-                    try emit_ctx.syntax(.r_paren);
+                    argument_node = try expr_mod.emit(arg, out);
+                    try out.syntax(.r_paren);
                 },
             }
             break :union_blk union_token;
         },
         .@"enum" => |info| enum_blk: {
-            const enum_token = try emit_ctx.token(.keyword_enum, null);
-            argument_node = (try expr_mod.emitOpt(emit_ctx, info.backing_type, .{
+            const enum_token = try out.token(.keyword_enum, null);
+            argument_node = (try expr_mod.emitOpt(out, info.backing_type, .{
                 .prefix = &.{.l_paren},
                 .suffix = &.{.r_paren},
                 .min_prec = .type_prefix,
@@ -254,16 +246,16 @@ pub fn emitType(
             .function => |func| func.declaration.modifier == .@"extern",
         });
     const trailing_offset: usize = @intFromBool(trailing_separator);
-    var children = try ChildNodes.init(allocator, context, member_count, 0);
+    var children = try ChildNodes.init(out, member_count, 0);
 
-    try emit_ctx.syntax(.l_brace);
+    try out.syntax(.l_brace);
     for (self.members) |member| {
-        children.appendAssumeCapacity(context, try member.emit(allocator, context));
+        children.appendAssumeCapacity(out, try member.emit(out));
     }
     if (non_exhaustive) {
-        children.appendAssumeCapacity(context, try (Field{ .name = "_" }).emit(allocator, context));
+        children.appendAssumeCapacity(out, try (Field{ .name = "_" }).emit(out));
     }
-    try emit_ctx.syntax(.r_brace);
+    try out.syntax(.r_brace);
 
     const family: [5]Ast.Node.Tag = if (is_tagged_union) .{
         .tagged_union,                   .tagged_union_trailing, .tagged_union_enum_tag,
@@ -274,32 +266,17 @@ pub fn emitType(
     };
 
     if (argument_node == null and member_count == 0) {
-        return emit_ctx.addNode(family[4], main_token, .{
+        return out.addNode(family[4], main_token, .{
             .opt_node_and_opt_node = .{ .none, .none },
         });
     }
     if (argument_node) |arg| {
-        const range_index = try children.appendRange(allocator, context);
-        return emit_ctx.addNode(family[2 + trailing_offset], main_token, .{
+        const range_index = try children.appendRange(out);
+        return out.addNode(family[2 + trailing_offset], main_token, .{
             .node_and_extra = .{ arg, range_index },
         });
     }
-    return emit_ctx.addNode(family[trailing_offset], main_token, .{
+    return out.addNode(family[trailing_offset], main_token, .{
         .extra_range = children.range,
     });
-}
-
-/// Emit `[pub] const name = <container>;` and register its root declaration.
-///
-/// Validates the container descriptor before writing the declaration prefix.
-/// `name` must be a complete Zig identifier spelling; reserve `.root` before use.
-pub fn emit(
-    self: *const Self,
-    allocator: Allocator,
-    context: *AstContext,
-    name: []const u8,
-    visibility: Visibility,
-) errors.EmitError!void {
-    try descriptor_check.container(self.*, descriptor_check.fast_sink);
-    return Declaration.emitRootType(allocator, context, self, name, visibility);
 }

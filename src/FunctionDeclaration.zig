@@ -15,9 +15,11 @@
 //!
 //! ## Usage
 //!
-//! - `emit` registers a complete named function at the file root.
-//! - `emitNode` returns a named function for a container to attach as a member.
-//! - `emitType` returns an anonymous prototype, omitting the function body.
+//! - `AstContext.emitChecked` / `AstContext.emitDecl` register a complete named
+//!   function at the file root.
+//! - `AstContext.emitMember` returns a named function for a container to attach
+//!   as a member.
+//! - `AstContext.emitType` returns an anonymous prototype, omitting the body.
 //!
 //! All three build source tokens and AST nodes directly; they do not parse, render,
 //! or compile.
@@ -52,7 +54,7 @@
 //!     .return_type = .{ .identifier = "u32" },
 //!     .body = .{ .statements = &statements },
 //! };
-//! try function_decl.emit(allocator, &context, "identity", .public);
+//! try context.emitDecl(allocator, function_decl, "identity", .public);
 //! ```
 //!
 //! ## Expected output
@@ -78,7 +80,7 @@
 //! const callback: Expression = .{ .pointer_type = .{
 //!     .child_type = &function_type, .is_const = true,
 //! } };
-//! try (Declaration{ .value = callback }).emit(allocator, &context, "Callback", .public);
+//! try context.emitDecl(allocator, Declaration{ .value = callback }, "Callback", .public);
 //! ```
 //!
 //! ### Expected output
@@ -110,7 +112,7 @@
 //!     .return_type = .{ .identifier = "type" },
 //!     .body = .{ .statements = &.{.{ .return_value = Expression.fromType(&storage_type) }} },
 //! };
-//! try storage.emit(allocator, &context, "Storage", .public);
+//! try context.emitDecl(allocator, storage, "Storage", .public);
 //! ```
 //!
 //! ## Expected type factory output
@@ -159,7 +161,7 @@
 //!         .{ .return_value = .{ .identifier = "result" } },
 //!     } },
 //! };
-//! try reader.emit(allocator, &context, "read", .public);
+//! try context.emitDecl(allocator, reader, "read", .public);
 //! ```
 //!
 //! ## Expected error propagation output
@@ -197,7 +199,7 @@
 //!     .return_type = .{ .identifier = "T" },
 //!     .body = .{ .statements = &.{.{ .return_value = .{ .identifier = "value" } }} },
 //! };
-//! try generic_fn.emit(allocator, &context, "passThrough", .public);
+//! try context.emitDecl(allocator, generic_fn, "passThrough", .public);
 //! ```
 //!
 //! ### Expected output
@@ -240,7 +242,7 @@
 //!     },
 //!     .calling_convention = .{ .enum_literal = "c" },
 //! };
-//! try copy_extern.emit(allocator, &context, "copyBytes", .public);
+//! try context.emitDecl(allocator, copy_extern, "copyBytes", .public);
 //! const read_byte: FunctionDeclaration = .{
 //!     .modifier = .@"inline",
 //!     .alignment = .{ .integer_literal = "16" },
@@ -248,7 +250,7 @@
 //!     .return_type = .{ .identifier = "u8" },
 //!     .body = .{ .statements = &.{.{ .return_value = .{ .integer_literal = "0" } }} },
 //! };
-//! try read_byte.emit(allocator, &context, "readByte", .private);
+//! try context.emitDecl(allocator, read_byte, "readByte", .private);
 //! ```
 //!
 //! ### Expected output
@@ -270,8 +272,8 @@ const Expression = expr_mod.Expression;
 const Block = @import("Block.zig");
 const Declaration = @import("Declaration.zig");
 /// Standard AST node layouts used for function prototypes and declarations.
-const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
+const Emitter = AstContext.Emitter;
 const Self = @This();
 
 /// Prefix linkage or inlining modifier placed before `fn` on named declarations.
@@ -329,12 +331,7 @@ pub const Parameter = struct {
     ///
     /// Returns the emitted type expression node, or `.none` for an `anytype`
     /// parameter (Zig's AST omits `anytype` from prototype child node slices).
-    pub fn emit(
-        parameter: Parameter,
-        allocator: std.mem.Allocator,
-        context: *AstContext,
-    ) errors.EmitError!Ast.Node.OptionalIndex {
-        const out = context.emitter(allocator);
+    pub fn emit(parameter: Parameter, out: Emitter) errors.EmitError!Ast.Node.OptionalIndex {
         switch (parameter.qualifier) {
             .none => {},
             .@"comptime" => try out.syntax(.keyword_comptime),
@@ -345,7 +342,7 @@ pub const Parameter = struct {
             try out.syntax(.colon);
         }
         return switch (parameter.type_spec) {
-            .explicit => |expr| (try expr.emitTypeExpression(allocator, context)).toOptional(),
+            .explicit => |expr| (try expr_mod.emitTypeExpression(expr, out)).toOptional(),
             .@"anytype" => anytype_blk: {
                 try out.syntax(.keyword_anytype);
                 break :anytype_blk .none;
@@ -426,7 +423,7 @@ pub fn validateParameters(self: *const Self) errors.FunctionError!void {
 ///     .parameters = &parameters,
 ///     .return_type = .{ .identifier = "u32" },
 /// };
-/// const type_node = try function_type.emitType(allocator, &context);
+/// const type_node = try context.emitType(allocator, function_type);
 /// // Attach type_node as a declaration's initializer or another type's child.
 /// ```
 ///
@@ -437,12 +434,8 @@ pub fn validateParameters(self: *const Self) errors.FunctionError!void {
 /// ```zig
 /// fn (u32) u32
 /// ```
-pub fn emitType(
-    self: *const Self,
-    allocator: Allocator,
-    context: *AstContext,
-) errors.EmitError!Ast.Node.Index {
-    return self.emitPrototype(allocator, context, null, .private);
+pub fn emitType(self: *const Self, out: Emitter) errors.EmitError!Ast.Node.Index {
+    return self.emitPrototype(out, null, .private);
 }
 
 /// Emit a named function definition or `extern` prototype and return its node.
@@ -475,8 +468,8 @@ pub fn emitType(
 /// Uses the descriptor setup from the module example.
 ///
 /// ```zig
-/// const member_node = try function_decl.emitNode(
-///     allocator, &context, "identity", .public,
+/// const member_node = try context.emitMember(
+///     allocator, function_decl, "identity", .public,
 /// );
 /// // Store member_node in the surrounding container's member range.
 /// // It is not automatically added to context.declarations.
@@ -493,19 +486,17 @@ pub fn emitType(
 /// ```
 pub fn emitNode(
     self: *const Self,
-    allocator: std.mem.Allocator,
-    context: *AstContext,
+    out: Emitter,
     name: []const u8,
     visibility: Declaration.Visibility,
 ) errors.EmitError!Ast.Node.Index {
-    const out = context.emitter(allocator);
-    const proto_node = try self.emitPrototype(allocator, context, name, visibility);
+    const proto_node = try self.emitPrototype(out, name, visibility);
     if (self.modifier == .@"extern") {
         try out.syntax(.semicolon);
         return proto_node;
     }
-    const body_node = try self.body.emit(allocator, context);
-    const main_tok = context.nodes.items(.main_token)[@backingInt(proto_node)];
+    const body_node = try self.body.emit(out);
+    const main_tok = out.context.nodes.items(.main_token)[@backingInt(proto_node)];
     return out.addNode(.fn_decl, main_tok, .{ .node_and_node = .{ proto_node, body_node } });
 }
 
@@ -513,14 +504,12 @@ pub fn emitNode(
 ///
 /// ### Usage
 ///
-/// `.public` includes `pub`; `.private` omits it. `name` must be a complete Zig
-/// identifier spelling; no escaping is performed. Reserve the root before use.
-/// This appends the declaration's index (`.fn_decl`, or the `.fn_proto*` node for
+/// Prefer `AstContext.emitChecked` or `AstContext.emitDecl`. `.public` includes
+/// `pub`; `.private` omits it. `name` must be a complete Zig identifier
+/// spelling; no escaping is performed. Reserve the root before use. This
+/// appends the declaration's index (`.fn_decl`, or the `.fn_proto*` node for
 /// `.@"extern"`) to `context.declarations`; finalization must still connect that
 /// list to the root and terminate the source.
-///
-/// Pass the context's buffer allocator. Finalize and render the context; this
-/// method does not compile it.
 ///
 /// ### Errors
 ///
@@ -535,7 +524,7 @@ pub fn emitNode(
 /// Uses the descriptor setup from the module example.
 ///
 /// ```zig
-/// try function_decl.emit(allocator, &context, "identity", .public);
+/// try context.emitDecl(allocator, function_decl, "identity", .public);
 /// ```
 ///
 /// ### Expected output
@@ -545,15 +534,14 @@ pub fn emitNode(
 ///     return value;
 /// }
 /// ```
-pub fn emit(
+pub fn emitRoot(
     self: *const Self,
-    allocator: std.mem.Allocator,
-    context: *AstContext,
+    out: Emitter,
     name: []const u8,
     visibility: Declaration.Visibility,
 ) errors.EmitError!void {
-    const declaration_node = try self.emitNode(allocator, context, name, visibility);
-    try context.addDeclaration(allocator, declaration_node);
+    const declaration_node = try self.emitNode(out, name, visibility);
+    try out.addDeclaration(declaration_node);
 }
 
 /// Share prototype construction between anonymous types and named definitions.
@@ -563,8 +551,7 @@ pub fn emit(
 /// `fn_proto_multi` (2+); with either clause, uses `fn_proto_one` or `fn_proto`.
 fn emitPrototype(
     self: *const Self,
-    allocator: std.mem.Allocator,
-    context: *AstContext,
+    out: Emitter,
     name: ?[]const u8,
     visibility: Declaration.Visibility,
 ) errors.EmitError!Ast.Node.Index {
@@ -575,31 +562,30 @@ fn emitPrototype(
         try descriptor_check.parameter(parameter, is_named, descriptor_check.fast_sink);
         if (parameter.type_spec == .explicit) typed_count += 1;
     }
-    const emit_ctx = context.emitter(allocator);
-    var children = try ChildNodes.init(allocator, context, typed_count, 1);
+    var children = try ChildNodes.init(out, typed_count, 1);
 
-    if (visibility == .public) try emit_ctx.syntax(.keyword_pub);
+    if (visibility == .public) try out.syntax(.keyword_pub);
     switch (self.modifier) {
         .none => {},
         inline else => |payload, tag| {
-            try emit_ctx.syntax(@field(std.zig.Token.Tag, "keyword_" ++ @tagName(tag)));
+            try out.syntax(@field(std.zig.Token.Tag, "keyword_" ++ @tagName(tag)));
             if (tag == .@"extern") {
-                if (payload) |spelling| _ = try emit_ctx.token(.string_literal, spelling);
+                if (payload) |spelling| _ = try out.token(.string_literal, spelling);
             }
         },
     }
-    const function_token = try emit_ctx.token(.keyword_fn, null);
-    if (name) |function_name| _ = try emit_ctx.token(.identifier, function_name);
-    try emit_ctx.syntax(.l_paren);
+    const function_token = try out.token(.keyword_fn, null);
+    if (name) |function_name| _ = try out.token(.identifier, function_name);
+    try out.syntax(.l_paren);
     for (self.parameters, 0..) |parameter, parameter_index| {
-        if (parameter_index != 0) try emit_ctx.syntax(.comma);
-        if ((try parameter.emit(allocator, context)).unwrap()) |type_node| {
+        if (parameter_index != 0) try out.syntax(.comma);
+        if ((try parameter.emit(out)).unwrap()) |type_node| {
             if (children.len >= children.count) return error.ParameterCountMismatch;
-            children.appendAssumeCapacity(context, type_node);
+            children.appendAssumeCapacity(out, type_node);
         }
     }
     if (children.len != children.count) return error.ParameterCountMismatch;
-    try emit_ctx.syntax(.r_paren);
+    try out.syntax(.r_paren);
 
     const none_word = @backingInt(Ast.Node.OptionalIndex.none);
     const second_word = if (children.uses_extra)
@@ -613,25 +599,25 @@ fn emitPrototype(
         .{ self.alignment, std.zig.Token.Tag.keyword_align, 2 },
         .{ self.calling_convention, std.zig.Token.Tag.keyword_callconv, 5 },
     }) |clause| {
-        const node = try expr_mod.emitClause(emit_ctx, clause[0], clause[1]);
+        const node = try expr_mod.emitClause(out, clause[0], clause[1]);
         extra_words[clause[2]] = @backingInt(node);
     }
-    if (self.inferred_error_set) try emit_ctx.syntax(.bang);
-    const return_node = try self.return_type.emitTypeExpression(allocator, context);
+    if (self.inferred_error_set) try out.syntax(.bang);
+    const return_node = try expr_mod.emitTypeExpression(self.return_type, out);
 
     const has_clauses = extra_words[2] != none_word or extra_words[5] != none_word;
     if (!has_clauses and !children.uses_extra) {
-        return emit_ctx.addNode(.fn_proto_simple, function_token, .{
+        return out.addNode(.fn_proto_simple, function_token, .{
             .opt_node_and_opt_node = .{ children.inline_nodes[0], return_node.toOptional() },
         });
     }
     const extra_slice = extra_words[@intFromBool(!children.uses_extra)..if (has_clauses) 6 else 2];
-    const extra_index = try context.addExtra(allocator, extra_slice);
+    const extra_index = try out.addExtra(extra_slice);
     const proto_tag: Ast.Node.Tag = if (has_clauses)
         (if (children.uses_extra) .fn_proto else .fn_proto_one)
     else
         .fn_proto_multi;
-    return emit_ctx.addNode(proto_tag, function_token, .{
+    return out.addNode(proto_tag, function_token, .{
         .extra_and_opt_node = .{ extra_index, return_node.toOptional() },
     });
 }

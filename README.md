@@ -47,8 +47,9 @@ sections 14–15 use their linked JSON generators and inputs, and sections 16–
 document standalone runnable examples (`examples/*.zig`) with their expected
 output and `zig build run-...` commands.
 
-Descriptions provide values and types; `emitChecked` (or raw `emit`) adds a
-named declaration to the file. The runner calls `finishOwned` and `renderAlloc`
+Descriptions provide values and types; `AstContext.emitChecked` (or unchecked
+`emitDecl`; see also `emitNode`, `emitType`, and `emitMember`) adds a named
+declaration to the file. The runner calls `finishOwned` and `renderAlloc`
 once after generation.
 
 ```mermaid
@@ -388,7 +389,9 @@ Arena-allocated descriptions can be created with `arena.create(T)` or through
 `Builder`; borrowed fields, names, and child expressions remain borrowed until
 emission completes, and the arena can be released afterwards.
 
-AST buffers use the allocator passed to `emit`. Token spelling is copied into
+AST buffers use the allocator passed to `AstContext` emission methods
+(`emitChecked`, `emitDecl`, `emitNode`, `emitType`, `emitMember`). Token
+spelling is copied into
 the context. The renderer formats the finished AST; it does not type-check the
 generated program. Compile generated output to verify name resolution and
 semantics. Borrowed descriptors expect already-valid Zig identifier and literal
@@ -442,4 +445,5 @@ zig build bench -Doptimize=ReleaseFast
 
 See [docs/benchmarks.md](docs/benchmarks.md) for measured `Debug`, `ReleaseSafe`,
 and `ReleaseFast` baselines, scaling notes, and configured `Validation.Options`
-limits (`tests/test_stress.zig` is also compile-checked by `zig build check`).
+limits (`tests/test_stress.zig` is also compile-checked by `zig build check`, and
+documentation snippets are verified by `zig build test-docs`).

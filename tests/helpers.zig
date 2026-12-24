@@ -2,7 +2,9 @@
 //!
 //! ## Emission contract
 //!
-//! Descriptions provide `emit(allocator, context, name, visibility)`, which
+//! Built-in descriptors (`Declaration`, `Container`, `FunctionDeclaration`) and
+//! custom root emitters providing `emit(allocator, context, name, visibility)`
+//! are emitted via `AstContext.emitChecked` / `AstContext.emitDecl`, which
 //! appends a complete named declaration and registers its node in the context.
 //! Verification helpers independently parse expected and actual Zig source,
 //! reject syntax errors, and compare normalized ASTs alongside formatted text.
@@ -86,8 +88,9 @@ pub fn emitOwnedDeclaration(
 
 /// Emit named declarations into a fresh context, finalize its root, and render.
 ///
-/// Accepts a value or pointer with `emit(allocator, *zast.AstContext, name, visibility)`.
-/// The name must already be valid Zig identifier spelling. Descriptions may register
+/// Accepts any built-in root descriptor (`Declaration`, `Container`, `FunctionDeclaration`)
+/// or a custom emitter value/pointer with `emit(allocator, *zast.AstContext, name, visibility)`.
+/// The name must already be valid Zig identifier spelling. Custom emitters may register
 /// multiple root declarations.
 ///
 /// ### Ownership and errors

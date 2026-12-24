@@ -177,8 +177,8 @@ const CounterPointer = struct {
             .type_expression = .{ .identifier = "u32" },
             .value = .{ .integer_literal = "0" },
         };
-        try counter.emit(allocator, context, "counter", .private);
-        try example.pointer_declaration.emit(allocator, context, name, visibility);
+        try context.emitDecl(allocator, counter, "counter", .private);
+        try context.emitDecl(allocator, example.pointer_declaration, name, visibility);
     }
 };
 

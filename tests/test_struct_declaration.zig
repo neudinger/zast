@@ -172,7 +172,7 @@ const AnonymousStruct = struct {
         const declaration_token = try context.token(allocator, .keyword_const, null);
         _ = try context.token(allocator, .identifier, name);
         _ = try context.token(allocator, .equal, null);
-        const type_node = try description.declaration.emitType(allocator, context);
+        const type_node = try context.emitType(allocator, description.declaration);
         try std.testing.expectEqual(@as(usize, 0), context.declarations.items.len);
         _ = try context.token(allocator, .semicolon, null);
         const declaration_node = try context.addNode(allocator, .simple_var_decl, declaration_token, .{
@@ -212,8 +212,8 @@ test "struct errors are rejected before any AST writes even through borrowed ali
         var context: zast.AstContext = .{};
         defer context.deinit(allocator);
         _ = try context.addNode(allocator, .root, 0, undefined);
-        try std.testing.expectError(expected_error, declaration.emitType(allocator, &context));
-        try std.testing.expectError(expected_error, declaration.emit(allocator, &context, "Invalid", .public));
+        try std.testing.expectError(expected_error, context.emitType(allocator, declaration));
+        try std.testing.expectError(expected_error, context.emitDecl(allocator, declaration, "Invalid", .public));
         try std.testing.expectEqual(@as(usize, 1), context.nodes.len);
         try std.testing.expectEqual(@as(usize, 0), context.tokens.len);
         try std.testing.expectEqual(@as(usize, 0), context.source.items.len);
@@ -522,11 +522,11 @@ test "backing_type on automatic or extern structs fails pre-write with Validatio
         defer raw_ctx.deinit(allocator);
         try testing.expectError(
             error.UnexpectedBackingType,
-            invalid.emitType(allocator, &raw_ctx),
+            raw_ctx.emitType(allocator, invalid),
         );
         try testing.expectError(
             error.UnexpectedBackingType,
-            invalid.emit(allocator, &raw_ctx, "Invalid", .public),
+            raw_ctx.emitDecl(allocator, invalid, "Invalid", .public),
         );
         try helpers.expectUntouchedContext(&raw_ctx);
 

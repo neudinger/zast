@@ -329,11 +329,11 @@ test "invalid parameter specifications fail pre-write across all function and st
         defer direct.deinit(allocator);
         try testing.expectError(
             error.MissingParameterName,
-            func_decl.emitNode(allocator, &direct, "bad", .public),
+            direct.emitMember(allocator, func_decl, "bad", .public),
         );
         try testing.expectError(
             error.MissingParameterName,
-            func_decl.emit(allocator, &direct, "bad", .public),
+            direct.emitDecl(allocator, func_decl, "bad", .public),
         );
         try expectUntouchedContext(&direct);
 
@@ -342,10 +342,10 @@ test "invalid parameter specifications fail pre-write across all function and st
             .kind = .{ .@"struct" = .{} },
             .members = &.{.{ .function = .{ .name = "bad", .declaration = &func_decl } }},
         };
-        try testing.expectError(error.MissingParameterName, record.emitType(allocator, &direct));
+        try testing.expectError(error.MissingParameterName, direct.emitType(allocator, record));
         try testing.expectError(
             error.MissingParameterName,
-            record.emit(allocator, &direct, "Bad", .public),
+            direct.emitDecl(allocator, record, "Bad", .public),
         );
         try expectUntouchedContext(&direct);
 
@@ -373,7 +373,7 @@ test "mid-emission parameter mutation fails closed with ParameterCountMismatch" 
             context: *AstContext,
         ) !Ast.Node.Index {
             self.target.* = self.replacement;
-            return u32_expr.emit(alloc, context);
+            return context.emitNode(alloc, u32_expr);
         }
     };
 

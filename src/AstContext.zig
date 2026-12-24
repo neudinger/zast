@@ -80,9 +80,17 @@
 //! ```
 
 const std = @import("std");
+const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
+const Block = @import("Block.zig");
+const Container = @import("Container.zig");
+const ControlFlow = @import("ControlFlow.zig");
 const Declaration = @import("Declaration.zig");
 const Diagnostics = @import("Diagnostics.zig");
+const expr_mod = @import("Expression.zig");
+const Expression = expr_mod.Expression;
+const Field = @import("Field.zig");
+const FunctionDeclaration = @import("FunctionDeclaration.zig");
 const Validation = @import("Validation.zig");
 const Ast = std.zig.Ast;
 const Token = std.zig.Token;
@@ -294,15 +302,17 @@ fn validateReady(self: *const Self) Error!void {
 ///
 /// ### Preconditions and errors
 ///
-/// `description` must implement `emit(allocator, *AstContext, name, visibility)`.
+/// `description` must be a `Declaration`, `Container`, or `FunctionDeclaration`
+/// (by value or single-item pointer), or a custom root emitter implementing
+/// `emit(allocator, *AstContext, name, visibility)`.
 /// Readiness checks and `Validation.validate` run before any buffer
 /// writes; errors from readiness or preflight leave `state` (`.building`) and
 /// all context buffers untouched so the context remains usable. Default
 /// preflight enforces `max_depth = 512`, `max_emitted_nodes = 1_000_000`,
 /// token-spelling validation (including integer-only `.integer_literal`), and
 /// rejects `[*c]allowzero`; raise limits or disable spelling checks through
-/// `emitCheckedWithOptions`, or use raw `description.emit` to opt out. Any error
-/// returned after preflight passes by `description.emit` (allocation,
+/// `emitCheckedWithOptions`, or use unchecked `emitDecl` to opt out. Any error
+/// returned after preflight passes by `emitDecl` (allocation,
 /// `AstContext.Error`, `ParameterCountMismatch`, or custom emitter error)
 /// transitions `state` to `.failed` without rolling back partial writes; call
 /// `deinit(allocator)` rather than retrying or finalizing.
@@ -342,7 +352,7 @@ pub fn emitChecked(
 /// Resets `diagnostic_out.*` to `null` when provided. Readiness checks and
 /// `Validation.validate` run before any buffer mutation; failures there leave
 /// `state` and buffers untouched and populate `diagnostic_out` on
-/// non-allocation errors. Once `description.emit` begins, any error transitions
+/// non-allocation errors. Once `emitDecl` begins, any error transitions
 /// `state` to `.failed` (and populates `diagnostic_out` for non-OOM failures).
 ///
 /// `error.OutOfMemory` always propagates directly without populating a
@@ -366,11 +376,154 @@ pub fn emitCheckedWithOptions(
     decl_options.declaration_name = name;
     _ = try Validation.validate(allocator, description, decl_options, diagnostic_out);
     errdefer context.state = .failed;
-    description.emit(allocator, context, name, visibility) catch |err| {
+    context.emitDecl(allocator, description, name, visibility) catch |err| {
         if (@as(anyerror, err) != error.OutOfMemory) {
             try recordDeclDiagnostic(allocator, diagnostic_out, name, err);
         }
         return err;
+    };
+}
+
+fn Unwrap(comptime ValueType: type) type {
+    return switch (@typeInfo(ValueType)) {
+        .pointer => |ptr| if (ptr.size == .one) ptr.child else ValueType,
+        else => ValueType,
+    };
+}
+
+fn deref(item: anytype) Unwrap(@TypeOf(item)) {
+    return if (Unwrap(@TypeOf(item)) != @TypeOf(item)) item.* else item;
+}
+
+/// Emit one named root declaration and register it at file scope without preflight validation.
+///
+/// ### Accepted descriptors
+///
+/// Accepts `Declaration`, `Container`, or `FunctionDeclaration` (by value or
+/// single-item pointer), or any custom root emitter implementing
+/// `emit(allocator, *AstContext, name, visibility)`.
+///
+/// ### Ownership, preconditions, and errors
+///
+/// `name` must be a complete Zig identifier spelling; reserve `.root` before
+/// calling and pass the context's buffer allocator. Descriptions remain
+/// borrowed until this call returns. Runs construct-local checks before writing
+/// syntax, but skips full-graph `Validation.validate` and does not poison
+/// `state` on mid-emission failure; partial writes may remain. Prefer
+/// `emitChecked` for fail-closed preflight validation.
+pub fn emitDecl(
+    context: *Self,
+    allocator: Allocator,
+    description: anytype,
+    name: []const u8,
+    visibility: Declaration.Visibility,
+) !void {
+    const out = context.emitter(allocator);
+    return switch (Unwrap(@TypeOf(description))) {
+        Declaration, FunctionDeclaration => deref(description).emitRoot(out, name, visibility),
+        Container => container_blk: {
+            const container = deref(description);
+            try descriptor_check.container(container, descriptor_check.fast_sink);
+            break :container_blk Declaration.emitRootType(out, &container, name, visibility);
+        },
+        else => description.emit(allocator, context, name, visibility),
+    };
+}
+
+/// Emit one named declaration or function without root registration, returning its node.
+///
+/// ### Accepted descriptors
+///
+/// Accepts `Declaration` or `FunctionDeclaration` (by value or single-item
+/// pointer). Use inside a container member list or statement block; the caller
+/// must attach the returned node in the same context.
+///
+/// ### Ownership, preconditions, and errors
+///
+/// `name` must be a complete Zig identifier spelling; pass the context's buffer
+/// allocator. Descriptions remain borrowed until this call returns. Runs
+/// construct-local validation (`DeclarationError` / `FunctionError`) before
+/// writing tokens; mid-emission, context, or allocation errors propagate and
+/// may leave partial output.
+pub fn emitMember(
+    context: *Self,
+    allocator: Allocator,
+    description: anytype,
+    name: []const u8,
+    visibility: Declaration.Visibility,
+) errors.EmitError!Ast.Node.Index {
+    const out = context.emitter(allocator);
+    return switch (Unwrap(@TypeOf(description))) {
+        Declaration, FunctionDeclaration => deref(description).emitNode(out, name, visibility),
+        else => @compileError(
+            "emitMember expects Declaration or FunctionDeclaration, got " ++
+                @typeName(@TypeOf(description)),
+        ),
+    };
+}
+
+/// Emit an anonymous type expression at Zig `TypeExpr` precedence, returning its node.
+///
+/// ### Accepted descriptors
+///
+/// Accepts `Expression`, `Container`, or `FunctionDeclaration` (by value or
+/// single-item pointer). Enforces `.type_prefix` precedence for `Expression`
+/// and omits declaration prefixes, semicolons, and root registration.
+///
+/// ### Ownership, preconditions, and errors
+///
+/// Pass the context's buffer allocator; attach the returned node in the same
+/// context. Descriptions remain borrowed until this call returns. Propagates
+/// `errors.EmitError` (construct-local validation, context, and allocation
+/// errors); mid-emission failures may leave partial output.
+pub fn emitType(
+    context: *Self,
+    allocator: Allocator,
+    description: anytype,
+) errors.EmitError!Ast.Node.Index {
+    const out = context.emitter(allocator);
+    return switch (Unwrap(@TypeOf(description))) {
+        Expression => expr_mod.emitTypeExpression(deref(description), out),
+        Container, FunctionDeclaration => deref(description).emitType(out),
+        else => @compileError(
+            "emitType expects Expression, Container, or FunctionDeclaration, got " ++
+                @typeName(@TypeOf(description)),
+        ),
+    };
+}
+
+/// Emit a child AST construct without root registration, returning its node index.
+///
+/// ### Accepted descriptors
+///
+/// Accepts `Expression`, `Block`, `Block.Statement`, `Block.Assignment`,
+/// `Field`, `Container.Member`, `ControlFlow.If`, `ControlFlow.IfExpression`,
+/// `ControlFlow.For`, `ControlFlow.While`, or `ControlFlow.Switch` (by value
+/// or single-item pointer).
+///
+/// ### Ownership, preconditions, and errors
+///
+/// Pass the context's buffer allocator; the caller must attach the returned
+/// node to an enclosing construct in the same context and emit surrounding
+/// syntax in source order. Descriptions remain borrowed until this call
+/// returns. Propagates `errors.EmitError`; mid-emission failures may leave
+/// partial output.
+pub fn emitNode(
+    context: *Self,
+    allocator: Allocator,
+    item: anytype,
+) errors.EmitError!Ast.Node.Index {
+    const out = context.emitter(allocator);
+    return switch (Unwrap(@TypeOf(item))) {
+        Expression => expr_mod.emit(deref(item), out),
+        Block, Block.Statement, Block.Assignment, Field, Container.Member => deref(item).emit(out),
+        ControlFlow.If,
+        ControlFlow.IfExpression,
+        ControlFlow.For,
+        ControlFlow.While,
+        ControlFlow.Switch,
+        => ControlFlow.emit(deref(item), out),
+        else => @compileError("unsupported emitNode type: " ++ @typeName(@TypeOf(item))),
     };
 }
 
@@ -638,6 +791,16 @@ pub const Emitter = struct {
         data: Ast.Node.Data,
     ) ResultError!Ast.Node.Index {
         return self.context.addNode(self.allocator, tag, main, data);
+    }
+
+    /// Append encoded `extra_data` words via `AstContext.addExtra`.
+    pub fn addExtra(self: Emitter, words: []const u32) ResultError!Ast.ExtraIndex {
+        return self.context.addExtra(self.allocator, words);
+    }
+
+    /// Register a root declaration node index via `AstContext.addDeclaration`.
+    pub fn addDeclaration(self: Emitter, node: Ast.Node.Index) ResultError!void {
+        return self.context.addDeclaration(self.allocator, node);
     }
 
     /// Append a typed `std.zig.Ast.Node.*` record via `AstContext.addExtraStruct`.

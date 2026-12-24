@@ -75,7 +75,7 @@ fn expectPoisonedOrFinalized(
         error.InvalidLifecycle,
         context.addDeclaration(allocator, @fromBackingInt(1)),
     );
-    try testing.expectError(error.InvalidLifecycle, one_stmt_block.emit(allocator, context));
+    try testing.expectError(error.InvalidLifecycle, context.emitNode(allocator, one_stmt_block));
     try testing.expectEqual(token_before, context.tokens.len);
     try testing.expectEqual(extra_before, context.extra_data.items.len);
     try testing.expectEqual(expected_state, context.state);
@@ -132,7 +132,7 @@ fn finishAllocationScenario(
             defer context.deinit(allocator);
             _ = try context.addNode(allocator, .root, 0, undefined);
             if (emit_declaration) {
-                try answer_declaration.emit(allocator, &context, "answer", .public);
+                try context.emitDecl(allocator, answer_declaration, "answer", .public);
             }
             break :finished_blk try context.finish(allocator);
         };
@@ -546,5 +546,137 @@ test "centralized error sets expose exact domain members and aliases" {
     };
     inline for (expected_cases) |error_case| {
         try expectErrorSetNames(error_case[0], error_case[1]);
+    }
+}
+
+test "AstContext unified facade emits values and pointers with concrete EmitError" {
+    const allocator = testing.allocator;
+
+    const CustomRootEmitter = struct {
+        value: []const u8,
+
+        pub fn emit(
+            self: @This(),
+            alloc: std.mem.Allocator,
+            context: *AstContext,
+            name: []const u8,
+            visibility: zast.Declaration.Visibility,
+        ) !void {
+            const decl: zast.Declaration = .{ .value = .{ .integer_literal = self.value } };
+            try context.emitDecl(alloc, decl, name, visibility);
+        }
+    };
+
+    const decl: zast.Declaration = .{ .value = .{ .integer_literal = "1" } };
+    const struct_desc: zast.Container = .{
+        .kind = .{ .@"struct" = .{} },
+        .members = &.{.{ .field = .{
+            .name = "x",
+            .type_expression = .{ .identifier = "u32" },
+        } }},
+    };
+    const func_desc: zast.FunctionDeclaration = .{
+        .return_type = .{ .identifier = "void" },
+        .body = .{ .statements = &.{} },
+    };
+    const custom_root: CustomRootEmitter = .{ .value = "7" };
+
+    // 1. `emitDecl` with both by-value and `*const` pointer inputs + custom root emitter.
+    {
+        var context = try AstContext.init(allocator);
+        defer context.deinit(allocator);
+        try context.emitDecl(allocator, decl, "val_decl", .public);
+        try context.emitDecl(allocator, &decl, "ptr_decl", .private);
+        try context.emitDecl(allocator, struct_desc, "ValStruct", .public);
+        try context.emitDecl(allocator, &struct_desc, "PtrStruct", .private);
+        try context.emitDecl(allocator, func_desc, "valFn", .public);
+        try context.emitDecl(allocator, &func_desc, "ptrFn", .private);
+        try context.emitDecl(allocator, custom_root, "val_custom", .public);
+        try context.emitDecl(allocator, &custom_root, "ptr_custom", .private);
+
+        var owned = try context.finishOwned(allocator);
+        defer owned.deinit(allocator);
+        try helpers.expectConstructedAst(
+            allocator,
+            &owned.tree,
+            \\pub const val_decl = 1;
+            \\const ptr_decl = 1;
+            \\pub const ValStruct = struct {
+            \\    x: u32,
+            \\};
+            \\const PtrStruct = struct {
+            \\    x: u32,
+            \\};
+            \\pub fn valFn() void {}
+            \\fn ptrFn() void {}
+            \\pub const val_custom = 7;
+            \\const ptr_custom = 7;
+            ,
+        );
+    }
+
+    // 2. `emitMember`, `emitType`, and `emitNode` accept values and pointers without root
+    // registration, and return concrete `zast.EmitError!Ast.Node.Index`.
+    {
+        var context = try AstContext.init(allocator);
+        defer context.deinit(allocator);
+
+        const decl_val_res = context.emitMember(allocator, decl, "m_val", .public);
+        const decl_ptr_res = context.emitMember(allocator, &decl, "m_ptr", .private);
+        const fn_val_res = context.emitMember(allocator, func_desc, "f_val", .public);
+        const fn_ptr_res = context.emitMember(allocator, &func_desc, "f_ptr", .private);
+        try comptime testing.expect(
+            @typeInfo(@TypeOf(decl_val_res)).error_union.error_set == zast.EmitError,
+        );
+        try comptime testing.expect(
+            @typeInfo(@TypeOf(fn_ptr_res)).error_union.error_set == zast.EmitError,
+        );
+        _ = try decl_val_res;
+        _ = try decl_ptr_res;
+        _ = try fn_val_res;
+        _ = try fn_ptr_res;
+
+        const expr: zast.Expression = .{ .identifier = "u32" };
+        const expr_type_res = context.emitType(allocator, expr);
+        const struct_type_res = context.emitType(allocator, &struct_desc);
+        const fn_type_res = context.emitType(allocator, func_desc);
+        try comptime testing.expect(
+            @typeInfo(@TypeOf(expr_type_res)).error_union.error_set == zast.EmitError,
+        );
+        try comptime testing.expect(
+            @typeInfo(@TypeOf(struct_type_res)).error_union.error_set == zast.EmitError,
+        );
+        try comptime testing.expect(
+            @typeInfo(@TypeOf(fn_type_res)).error_union.error_set == zast.EmitError,
+        );
+        _ = try expr_type_res;
+        _ = try struct_type_res;
+        _ = try fn_type_res;
+
+        const block: zast.Block = .{ .statements = &.{.{ .return_value = null }} };
+        const cond: zast.Expression = .{ .identifier = "ok" };
+        const if_stmt: zast.ControlFlow.If = .{
+            .condition = &cond,
+            .then_body = .{ .block = .{ .statements = &.{.{ .return_value = null }} } },
+        };
+        const field: zast.Field = .{ .name = "a", .type_expression = .{ .identifier = "u8" } };
+        const member: zast.Container.Member = .{ .field = field };
+
+        const node_res = context.emitNode(allocator, expr);
+        try comptime testing.expect(
+            @typeInfo(@TypeOf(node_res)).error_union.error_set == zast.EmitError,
+        );
+        _ = try node_res;
+        _ = try context.emitNode(allocator, &expr);
+        _ = try context.emitNode(allocator, block);
+        _ = try context.emitNode(allocator, &block);
+        _ = try context.emitNode(allocator, if_stmt);
+        _ = try context.emitNode(allocator, &if_stmt);
+        _ = try context.emitNode(allocator, field);
+        _ = try context.emitNode(allocator, &field);
+        _ = try context.emitNode(allocator, member);
+        _ = try context.emitNode(allocator, &member);
+
+        try testing.expectEqual(@as(usize, 0), context.declarations.items.len);
     }
 }

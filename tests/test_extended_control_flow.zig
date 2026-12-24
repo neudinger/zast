@@ -253,11 +253,11 @@ test "Batch 9B: comptime expressions, statements, comptime var, and rejection ru
     defer raw_ctx.deinit(allocator);
     try testing.expectError(
         error.InvalidComptimeDeclaration,
-        root_comptime_var.emit(allocator, &raw_ctx, "bad", .private),
+        raw_ctx.emitDecl(allocator, root_comptime_var, "bad", .private),
     );
     try testing.expectError(
         error.InvalidComptimeDeclaration,
-        bad_struct.emit(allocator, &raw_ctx, "BadStruct", .public),
+        raw_ctx.emitDecl(allocator, bad_struct, "BadStruct", .public),
     );
     try testing.expectError(
         error.InvalidComptimeDeclaration,
@@ -461,11 +461,11 @@ test "Batch 9D: switch expressions, statements, ranges, inline prongs, and valid
     defer ctx.deinit(allocator);
     try testing.expectError(
         error.InvalidSwitchProng,
-        ControlFlow.emit(empty_prong, allocator, &ctx),
+        ctx.emitNode(allocator, empty_prong),
     );
     try testing.expectError(
         error.InvalidBranchStatement,
-        ControlFlow.emit(decl_prong, allocator, &ctx),
+        ctx.emitNode(allocator, decl_prong),
     );
     try testing.expectEqual(@as(usize, 0), ctx.tokens.len);
 

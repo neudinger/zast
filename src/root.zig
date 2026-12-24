@@ -8,7 +8,9 @@
 //!
 //! 1. Create an `AstContext` via `AstContext.init(allocator)` (reserving `.root`).
 //! 2. Describe the desired types, values, fields, and declarations.
-//! 3. Emit via `emitChecked` (fail-closed) or direct `emit`, passing the allocator.
+//! 3. Emit through the unified `AstContext` facade: `emitChecked` / `emitCheckedWithOptions`
+//!    (fail-closed preflight validation) or unchecked `emitDecl`, `emitNode`, `emitType`,
+//!    and `emitMember`, passing the allocator.
 //! 4. Finalize with `finishOwned` (returns single-owner `OwnedAst`) and `renderAlloc`.
 //!    Legacy `.{}` setup with manual `.root` reservation and `finish` remains supported.
 //!
@@ -22,10 +24,12 @@
 //! Arena-allocated descriptors can be created directly with `arena.create(T)`
 //! or through `Builder`.
 //!
-//! Emit a complete named declaration with `emit`. Methods named `emitType` or
-//! `emitNode`, and the emitters on `Expression`, `Field`, `Block`, and `Container`,
-//! return child nodes without root registration. Their caller must attach them
-//! to an enclosing node in the same context and emit surrounding tokens in order.
+//! `AstContext` is the single public emission facade, accepting descriptor values
+//! or single-item pointers: `emitChecked` / `emitCheckedWithOptions` and `emitDecl`
+//! emit and register named root declarations; `emitMember`, `emitType`, and
+//! `emitNode` emit child nodes without root registration. Their caller must attach
+//! returned child nodes to an enclosing node in the same context and emit
+//! surrounding tokens in order.
 //!
 //! ## Choose a component
 //!
@@ -80,10 +84,11 @@
 //! live in `errors.zig` and are re-exported here (`IndexError`, `ContextError`,
 //! `DeclarationError`, `ContainerError`, `FunctionError`, `ControlFlowError`,
 //! `IdentifierError`, `LiteralError`, `ValidationError`, `DescriptorError`,
-//! `EmitError`, and `Error`). Raw `emit` methods recheck current borrowed
-//! inputs without walking the full child graph first, so allocation, child
-//! validation, and mid-emission `ParameterCountMismatch` errors can leave partial
-//! output. `AstContext.emitChecked` and `emitCheckedWithOptions` run preflight
+//! `EmitError`, and `Error`). Unchecked `AstContext.emitDecl`, `emitMember`,
+//! `emitType`, and `emitNode` recheck current borrowed inputs without walking
+//! the full child graph first, so allocation, child validation, and mid-emission
+//! `ParameterCountMismatch` errors can leave partial output.
+//! `AstContext.emitChecked` and `emitCheckedWithOptions` run preflight
 //! `Validation.validate` before mutating the context (leaving `state`
 //! and buffers untouched on preflight failure) and poison `state` to `.failed`
 //! on mid-emission failure. `finishOwned` and `finish` run zero-allocation

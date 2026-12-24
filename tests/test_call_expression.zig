@@ -83,7 +83,7 @@ test "call layouts preserve tokens and ordered arguments across inline boundarie
                 .{ .builtin_call = .{ .name = "@TypeOf", .arguments = arguments[0..argument_count] } }
             else
                 .{ .call = .{ .callee = &callee, .arguments = arguments[0..argument_count] } };
-            try (zast.Declaration{ .value = invocation }).emit(allocator, &context, "Generated", .public);
+            try context.emitDecl(allocator, zast.Declaration{ .value = invocation }, "Generated", .public);
             const uses_extra = argument_count > @as(usize, if (is_builtin) 2 else 1);
             try std.testing.expectEqual(
                 if (uses_extra) argument_count + @as(usize, if (is_builtin) 0 else 2) else 0,

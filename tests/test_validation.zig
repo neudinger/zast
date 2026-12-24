@@ -52,7 +52,7 @@ const CustomRootEmitter = struct {
             return error.CustomEmitBoom;
         }
         const decl: Declaration = .{ .value = .{ .integer_literal = "7" } };
-        try decl.emit(allocator, context, name, visibility);
+        try context.emitDecl(allocator, decl, name, visibility);
     }
 };
 
@@ -540,7 +540,7 @@ test "structural validation covers pointers, enums, unions, structs, functions, 
     defer raw_ctx.deinit(allocator);
     try testing.expectError(
         error.MissingParameterName,
-        mixed_struct.emit(allocator, &raw_ctx, "Mixed", .public),
+        raw_ctx.emitDecl(allocator, mixed_struct, "Mixed", .public),
     );
     try expectUntouchedContext(&raw_ctx);
     var mixed_diag: ?Diagnostics.Diagnostic = null;
@@ -967,7 +967,7 @@ test "trusted custom fromType emitters using extra Zig AST tags pass finalizatio
         // Legacy finish path.
         var legacy = try AstContext.init(allocator);
         defer legacy.deinit(allocator);
-        try (Declaration{ .value = case[0] }).emit(allocator, &legacy, "value", .public);
+        try legacy.emitDecl(allocator, Declaration{ .value = case[0] }, "value", .public);
         var tree = try legacy.finish(allocator);
         const src = tree.source;
         defer allocator.free(src);

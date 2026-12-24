@@ -5,7 +5,7 @@
 //! Statement forms attach through `Block.Statement` (`.@"if"`, `.@"for"`,
 //! `.@"while"`, `.@"switch"`). Value-producing forms attach through
 //! `Expression.@"if"` (`IfExpression`) and `Expression.@"switch"` (`Switch`).
-//! Emit any construct directly via `ControlFlow.emit(item, allocator, context)`.
+//! Emit any construct directly via `AstContext.emitNode`.
 //!
 //! ## Ownership and errors
 //!
@@ -48,7 +48,7 @@
 //!     .body = .{ .block = .{ .statements = &loop_body } },
 //! };
 //! const statements = [_]Block.Statement{.{ .@"for" = loop }};
-//! const body_node = try (Block{ .statements = &statements }).emit(allocator, &context);
+//! const body_node = try context.emitNode(allocator, Block{ .statements = &statements });
 //! // Attach body_node to a FunctionDeclaration.
 //! ```
 //!
@@ -72,7 +72,6 @@ const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const expr_mod = @import("Expression.zig");
 const Expression = expr_mod.Expression;
-const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const Emitter = AstContext.Emitter;
 const NodeIndex = Ast.Node.Index;
@@ -294,18 +293,14 @@ pub const Switch = struct {
 ///
 /// Validates structural preconditions (`ControlFlowError`) before writing syntax.
 /// Allocation, context, and child validation errors propagate and may leave partial output.
-pub fn emit(
-    item: anytype,
-    allocator: Allocator,
-    context: *AstContext,
-) errors.EmitError!Ast.Node.Index {
-    const out = context.emitter(allocator);
+pub fn emit(item: anytype, out: Emitter) errors.EmitError!Ast.Node.Index {
     return switch (@TypeOf(item)) {
         IfExpression, If, While => emitConditional(item, out),
         For => emitFor(item, out),
         Switch => emitSwitch(item, out),
         ContinueExpression => switch (item) {
-            inline else => |payload| payload.emit(allocator, context),
+            .expression => |expr| expr_mod.emit(expr, out),
+            .assignment => |assign| assign.emit(out),
         },
         ForInput => emitRangeItem(item, out, .ellipsis2, .for_range, true),
         SwitchCaseItem => emitRangeItem(item, out, .ellipsis3, .switch_range, false),
@@ -321,8 +316,8 @@ pub fn emitBody(
     mode: Block.StatementMode,
 ) errors.EmitError!Ast.Node.Index {
     return switch (body) {
-        .block => |block| block.emit(out.allocator, out.context),
-        .statement => |stmt| stmt.emitWithMode(out.allocator, out.context, mode),
+        .block => |block| block.emit(out),
+        .statement => |stmt| stmt.emitWithMode(out, mode),
     };
 }
 
@@ -335,7 +330,7 @@ fn emitFor(self: For, out: Emitter) errors.EmitError!Ast.Node.Index {
     const uses_full = self.inputs.len > 1 or has_else;
     // Pre-reserve contiguous [inputs..., body, (else_body)] before child emission.
     const total = self.inputs.len + 1 + @intFromBool(has_else);
-    var children = try ChildNodes.init(out.allocator, out.context, total, if (uses_full) 0 else 2);
+    var children = try ChildNodes.init(out, total, if (uses_full) 0 else 2);
 
     try emitLoopPrefix(out, self.label, self.is_inline);
     const for_tok = try out.token(.keyword_for, null);
@@ -345,8 +340,8 @@ fn emitFor(self: For, out: Emitter) errors.EmitError!Ast.Node.Index {
     try out.captures(self.captures);
 
     const body_node, const else_node = try emitBranches(out, self.body, self.else_body, null);
-    children.appendAssumeCapacity(out.context, body_node);
-    if (else_node) |fallback| children.appendAssumeCapacity(out.context, fallback);
+    children.appendAssumeCapacity(out, body_node);
+    if (else_node) |fallback| children.appendAssumeCapacity(out, fallback);
 
     if (!uses_full) return out.addNode(.for_simple, for_tok, .{ .node_and_node = .{
         children.inline_nodes[0].unwrap().?, children.inline_nodes[1].unwrap().?,
@@ -358,7 +353,7 @@ fn emitFor(self: For, out: Emitter) errors.EmitError!Ast.Node.Index {
 
 fn emitSwitchProng(prong: SwitchProng, out: Emitter) errors.EmitError!Ast.Node.Index {
     const count = if (prong.items) |items| items.len else 0;
-    var nodes = try ChildNodes.init(out.allocator, out.context, count, 1);
+    var nodes = try ChildNodes.init(out, count, 1);
     if (prong.is_inline) try out.syntax(.keyword_inline);
     if (prong.items) |items|
         try nodes.appendCommaSeparated(out, items, emit)
@@ -372,14 +367,14 @@ fn emitSwitchProng(prong: SwitchProng, out: Emitter) errors.EmitError!Ast.Node.I
         const first = nodes.inline_nodes[0];
         return out.addNode(tag, arrow, .{ .opt_node_and_node = .{ first, target } });
     }
-    const range = try nodes.appendRange(out.allocator, out.context);
+    const range = try nodes.appendRange(out);
     const tag: NodeTag = if (prong.is_inline) .switch_case_inline else .switch_case;
     return out.addNode(tag, arrow, .{ .extra_and_node = .{ range, target } });
 }
 
 fn emitSwitch(self: Switch, out: Emitter) errors.EmitError!Ast.Node.Index {
     for (self.prongs) |prong| try descriptor_check.switchProng(prong, descriptor_check.fast_sink);
-    var nodes = try ChildNodes.init(out.allocator, out.context, self.prongs.len, 0);
+    var nodes = try ChildNodes.init(out, self.prongs.len, 0);
     const label_tok = try out.optLabel(self.label);
     const tok, const cond = try emitConditionHeader(out, .keyword_switch, self.condition.*, null);
     try out.syntax(.l_brace);
@@ -387,7 +382,7 @@ fn emitSwitch(self: Switch, out: Emitter) errors.EmitError!Ast.Node.Index {
     const trailing = self.trailing_comma and self.prongs.len != 0;
     if (trailing) try out.syntax(.comma);
     try out.syntax(.r_brace);
-    const range_idx = try nodes.appendRange(out.allocator, out.context);
+    const range_idx = try nodes.appendRange(out);
     const tag: Ast.Node.Tag = if (trailing) .switch_comma else .@"switch";
     return out.addNode(tag, label_tok orelse tok, .{ .node_and_extra = .{ cond, range_idx } });
 }
@@ -424,21 +419,16 @@ fn emitConditional(stmt: anytype, out: Emitter) errors.EmitError!NodeIndex {
         stmt.payload_capture,
     );
     if (is_expr) {
-        const then_node = try expr_mod.emitAtPrecedence(
-            stmt.then_expression.*,
-            out.allocator,
-            out.context,
-            .bool_or,
-        );
+        const then_node = try expr_mod.emitAtPrecedence(stmt.then_expression.*, out, .bool_or);
         try emitElseHeader(out, else_cap);
-        const else_node = try stmt.else_expression.emit(out.allocator, out.context);
+        const else_node = try expr_mod.emit(stmt.else_expression.*, out);
         const extra: Ast.Node.If = .{ .then_expr = then_node, .else_expr = else_node };
         return out.addNodeWithExtra(.@"if", keyword, cond, extra, .node_and_extra);
     }
     const cont: OptNode = if (is_while and stmt.continue_expression != null) cont_blk: {
         try out.syntax(.colon);
         try out.syntax(.l_paren);
-        const node = try emit(stmt.continue_expression.?.*, out.allocator, out.context);
+        const node = try emit(stmt.continue_expression.?.*, out);
         try out.syntax(.r_paren);
         break :cont_blk node.toOptional();
     } else .none;
@@ -472,18 +462,18 @@ fn emitRangeItem(
     comptime open_end: bool,
 ) errors.EmitError!NodeIndex {
     return switch (item) {
-        .expression => |expr| expr.emit(out.allocator, out.context),
+        .expression => |expr| expr_mod.emit(expr, out),
         .range => |range| {
-            const start = try range.start.emit(out.allocator, out.context);
+            const start = try expr_mod.emit(range.start, out);
             const dots = try out.token(dot_tag, null);
             if (open_end) {
                 const end: OptNode = if (range.end) |bound|
-                    (try expr_mod.emitRangeBound(bound, out.allocator, out.context)).toOptional()
+                    (try expr_mod.emitRangeBound(bound, out)).toOptional()
                 else
                     .none;
                 return out.addNode(range_tag, dots, .{ .node_and_opt_node = .{ start, end } });
             }
-            const end = try range.end.emit(out.allocator, out.context);
+            const end = try expr_mod.emit(range.end, out);
             return out.addNode(range_tag, dots, .{ .node_and_node = .{ start, end } });
         },
     };
@@ -517,7 +507,7 @@ fn emitConditionHeader(
 ) errors.EmitError!struct { Ast.TokenIndex, Ast.Node.Index } {
     const tok = try out.token(keyword, null);
     try out.syntax(.l_paren);
-    const cond = try condition.emit(out.allocator, out.context);
+    const cond = try expr_mod.emit(condition, out);
     try out.syntax(.r_paren);
     try out.optCapture(payload_capture);
     return .{ tok, cond };

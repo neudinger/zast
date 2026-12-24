@@ -18,12 +18,13 @@
 //! `AstContext.init(allocator)` (node zero reserved as `.root`):
 //!
 //! ```zig
-//! var children = try ChildNodes.init(allocator, &context, 3, 2);
+//! const out = context.emitter(allocator);
+//! var children = try ChildNodes.init(out, 3, 2);
 //! for ([_][]const u8{ "first", "second", "third" }) |name| {
 //!     const node = try context.identifierExpression(allocator, name);
-//!     children.appendAssumeCapacity(&context, node);
+//!     children.appendAssumeCapacity(out, node);
 //! }
-//! const range_index = try children.appendRange(allocator, &context);
+//! const range_index = try children.appendRange(out);
 //! // Attach range_index to a node whose layout expects a SubRange record.
 //! ```
 //!
@@ -72,19 +73,18 @@ uses_extra: bool,
 /// `extra_data` would exceed `AstContext.max_extra_words`, or `error.OutOfMemory` on allocation
 /// failure. Discard and `deinit` the enclosing context after failure.
 pub fn init(
-    allocator: std.mem.Allocator,
-    context: *AstContext,
+    out: AstContext.Emitter,
     count: usize,
     inline_capacity: usize,
 ) ResultError!Self {
     std.debug.assert(inline_capacity <= 2);
-    if (context.state != .building) return error.InvalidLifecycle;
+    if (out.context.state != .building) return error.InvalidLifecycle;
     const uses_extra = count > inline_capacity;
     const extra_count = if (uses_extra) count else 0;
     const max_words = AstContext.max_extra_words;
-    const end = try AstContext.checkedEnd(context.extra_data.items.len, extra_count, max_words);
-    const start: u32 = @intCast(context.extra_data.items.len);
-    if (uses_extra) try context.extra_data.appendNTimes(allocator, empty_slot, count);
+    const end = try AstContext.checkedEnd(out.context.extra_data.items.len, extra_count, max_words);
+    const start: u32 = @intCast(out.context.extra_data.items.len);
+    if (uses_extra) try out.context.extra_data.appendNTimes(out.allocator, empty_slot, count);
     return .{
         .range = .{ .start = @fromBackingInt(start), .end = @fromBackingInt(end) },
         .count = @intCast(count),
@@ -94,16 +94,16 @@ pub fn init(
 
 /// Store the next emitted child node in source order without allocating.
 ///
-/// Reacquires `extra_data` by index after any recursive child buffer growth. Use the same
-/// `context` passed to `init` with its reserved range intact. Asserts `self.len < self.count` and
-/// that `node` does not alias `Ast.Node.OptionalIndex.none` (via `toOptional()`). Callers must
-/// write all `count` children via `appendAssumeCapacity` before reading `range`, `inline_nodes`,
-/// or calling `appendRange`.
-pub fn appendAssumeCapacity(self: *Self, context: *AstContext, node: Ast.Node.Index) void {
+/// Reacquires `extra_data` by index after any recursive child buffer growth. Use an `out`
+/// cursor for the same context passed to `init` with its reserved range intact. Asserts
+/// `self.len < self.count` and that `node` does not alias `Ast.Node.OptionalIndex.none`
+/// (via `toOptional()`). Callers must write all `count` children via `appendAssumeCapacity`
+/// before reading `range`, `inline_nodes`, or calling `appendRange`.
+pub fn appendAssumeCapacity(self: *Self, out: AstContext.Emitter, node: Ast.Node.Index) void {
     std.debug.assert(self.len < self.count);
     const optional_node = node.toOptional();
     if (self.uses_extra)
-        context.extra_data.items[@backingInt(self.range.start) + self.len] = @backingInt(node)
+        out.context.extra_data.items[@backingInt(self.range.start) + self.len] = @backingInt(node)
     else
         self.inline_nodes[self.len] = optional_node;
     self.len += 1;
@@ -117,20 +117,16 @@ pub fn appendAssumeCapacity(self: *Self, context: *AstContext, node: Ast.Node.In
 ///
 /// ### Errors
 ///
-/// Delegates to `AstContext.addExtra`, returning `error.InvalidLifecycle` if `context.state !=
-/// .building`, `error.IndexOverflow` if `extra_data` would exceed `AstContext.max_extra_words`, or
-/// `error.OutOfMemory`.
-pub fn appendRange(
-    self: Self,
-    allocator: std.mem.Allocator,
-    context: *AstContext,
-) ResultError!Ast.ExtraIndex {
+/// Delegates to `AstContext.addExtraStruct`, returning `error.InvalidLifecycle` if
+/// `out.context.state != .building`, `error.IndexOverflow` if `extra_data` would exceed
+/// `AstContext.max_extra_words`, or `error.OutOfMemory`.
+pub fn appendRange(self: Self, out: AstContext.Emitter) ResultError!Ast.ExtraIndex {
     std.debug.assert(self.len == self.count);
     std.debug.assert(self.uses_extra or self.count == 0);
-    return context.addExtraStruct(allocator, self.range);
+    return out.addExtraStruct(self.range);
 }
 
-/// Emit `items` separated by `.comma` tokens via `emit_fn(item, allocator, context)`.
+/// Emit `items` separated by `.comma` tokens via `emit_fn(item, out)`.
 ///
 /// `items.len` must fit the remaining capacity reserved in `init`.
 pub fn appendCommaSeparated(
@@ -141,7 +137,7 @@ pub fn appendCommaSeparated(
 ) errors.EmitError!void {
     for (items, 0..) |item, index| {
         if (index != 0) try out.syntax(.comma);
-        self.appendAssumeCapacity(out.context, try emit_fn(item, out.allocator, out.context));
+        self.appendAssumeCapacity(out, try emit_fn(item, out));
     }
 }
 
@@ -186,7 +182,7 @@ pub fn finishWithNode(
             .{ .node_and_opt_node = .{ lead_node, self.inline_nodes[0] } };
         return emitter.addNode(inline_tag, main_token, data);
     }
-    const range_index = try self.appendRange(emitter.allocator, emitter.context);
+    const range_index = try self.appendRange(emitter);
     return emitter.addNode(extra_tag, main_token, .{
         .node_and_extra = .{ lead_node, range_index },
     });

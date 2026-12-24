@@ -996,7 +996,7 @@ test "control-flow pre-write validation rejects invalid descriptors without muta
         defer direct_ctx.deinit(allocator);
         try testing.expectError(
             case[1],
-            case[0].emitWithMode(allocator, &direct_ctx, .block_statement),
+            case[0].emitWithMode(direct_ctx.emitter(allocator), .block_statement),
         );
         try testing.expectEqual(@as(usize, 0), direct_ctx.tokens.len);
         try testing.expectEqual(@as(usize, 1), direct_ctx.nodes.len);
@@ -1023,11 +1023,11 @@ test "control-flow pre-write validation rejects invalid descriptors without muta
     defer ctx.deinit(allocator);
     try testing.expectError(
         error.InvalidBranchStatement,
-        local_decl.emitWithMode(allocator, &ctx, .unterminated),
+        local_decl.emitWithMode(ctx.emitter(allocator), .unterminated),
     );
     try testing.expectError(
         error.InvalidBranchStatement,
-        inner_if.emitWithMode(allocator, &ctx, .unterminated),
+        inner_if.emitWithMode(ctx.emitter(allocator), .unterminated),
     );
     try testing.expectEqual(@as(usize, 0), ctx.tokens.len);
 }

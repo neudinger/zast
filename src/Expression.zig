@@ -14,6 +14,7 @@ const ControlFlow = @import("ControlFlow.zig");
 const FunctionDeclaration = @import("FunctionDeclaration.zig");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
+const Emitter = AstContext.Emitter;
 const NodeIndex = Ast.Node.Index;
 const NodeTag = Ast.Node.Tag;
 const OptNode = Ast.Node.OptionalIndex;
@@ -68,46 +69,58 @@ pub const OptSpec = struct {
 };
 
 pub fn emitOpt(
-    out: AstContext.Emitter,
+    out: Emitter,
     expression: anytype,
     comptime spec: OptSpec,
 ) errors.EmitError!OptNode {
     const value = expression orelse return .none;
     try out.syntaxList(spec.prefix);
     const expr = if (@typeInfo(@TypeOf(value)) == .pointer) value.* else value;
-    const node = try emitAtPrecedence(expr, out.allocator, out.context, spec.min_prec);
+    const node = try emitAtPrecedence(expr, out, spec.min_prec);
     try out.syntaxList(spec.suffix);
     return node.toOptional();
 }
 
 pub fn emitClause(
-    out: AstContext.Emitter,
+    out: Emitter,
     expression: anytype,
     comptime keyword: Token.Tag,
 ) errors.EmitError!OptNode {
     return emitOpt(out, expression, .{ .prefix = &.{ keyword, .l_paren }, .suffix = &.{.r_paren} });
 }
 
+/// Package-internal helper emitting `expr` at `Expression.Precedence.lowest`.
+pub fn emit(expr: Expression, out: Emitter) errors.EmitError!NodeIndex {
+    return emitAtPrecedence(expr, out, Expression.Precedence.lowest);
+}
+
+/// Package-internal helper emitting `expr` at Zig `TypeExpr` (`.type_prefix`) precedence.
+pub fn emitTypeExpression(expr: Expression, out: Emitter) errors.EmitError!NodeIndex {
+    return emitAtPrecedence(expr, out, .type_prefix);
+}
+
 /// Emit an expression, wrapping it in parentheses when `needs_parens` is `true`.
 /// Package-internal helper shared with `Block` and `ControlFlow`.
 pub fn emitGroupedIf(
     expression: Expression,
-    allocator: Allocator,
-    context: *AstContext,
+    out: Emitter,
     needs_parens: bool,
-) errors.EmitError!Ast.Node.Index {
-    const out = context.emitter(allocator);
+) errors.EmitError!NodeIndex {
     if (expression == .grouped or needs_parens) {
         const operand = if (expression == .grouped) expression.grouped.* else expression;
         const open = try out.token(.l_paren, null);
-        const inner = try operand.emit(allocator, context);
+        const inner = try emit(operand, out);
         const close = try out.token(.r_paren, null);
         return out.addNode(.grouped_expression, open, .{ .node_and_token = .{ inner, close } });
     }
 
     switch (expression) {
-        .type_description => |desc| return desc.emit_type(desc.descriptor, allocator, context),
-        inline .container, .function_type => |desc| return desc.emitType(allocator, context),
+        .type_description => |desc| return desc.emit_type(
+            desc.descriptor,
+            out.allocator,
+            out.context,
+        ),
+        inline .container, .function_type => |desc| return desc.emitType(out),
         inline .identifier,
         .enum_literal,
         .integer_literal,
@@ -137,15 +150,15 @@ pub fn emitGroupedIf(
                 else => .prefix,
             };
             const op_tok = try out.token(tok_tag, null);
-            const inner = try emitAtPrecedence(operand, allocator, context, floor);
+            const inner = try emitAtPrecedence(operand, out, floor);
             return out.addNode(node_tag, op_tok, .{ .node = inner });
         },
         .array_type => |array| {
             const open = try out.token(.l_bracket, null);
-            const len = try array.length.emit(allocator, context);
+            const len = try emit(array.length.*, out);
             const sent = try emitOpt(out, array.sentinel, .{ .prefix = &.{.colon} });
             try out.syntax(.r_bracket);
-            const child = try array.child_type.emitTypeExpression(allocator, context);
+            const child = try emitTypeExpression(array.child_type.*, out);
             if (sent.unwrap()) |val| {
                 const rec: Ast.Node.ArrayTypeSentinel = .{ .sentinel = val, .elem_type = child };
                 return out.addNodeWithExtra(.array_type_sentinel, open, len, rec, .node_and_extra);
@@ -172,7 +185,7 @@ pub fn emitGroupedIf(
             const align_node = try emitClause(out, desc.alignment, .keyword_align);
             if (desc.is_const) try out.syntax(.keyword_const);
             if (desc.is_volatile) try out.syntax(.keyword_volatile);
-            const child = try desc.child_type.emitTypeExpression(allocator, context);
+            const child = try emitTypeExpression(desc.child_type.*, out);
             if (sent != .none and align_node != .none) {
                 const extra: Ast.Node.PtrType = .{
                     .sentinel = sent,
@@ -196,9 +209,9 @@ pub fn emitGroupedIf(
             return out.addNode(.error_set_decl, main, .{ .token_and_token = .{ open, close } });
         },
         .error_union_type => |err_union| {
-            const lhs = try emitAtPrecedence(err_union.error_set.*, allocator, context, .suffix);
+            const lhs = try emitAtPrecedence(err_union.error_set.*, out, .suffix);
             const op_tok = try out.token(.bang, null);
-            const rhs = try err_union.payload_type.emitTypeExpression(allocator, context);
+            const rhs = try emitTypeExpression(err_union.payload_type.*, out);
             return out.addNode(.error_union, op_tok, .{ .node_and_node = .{ lhs, rhs } });
         },
         inline .binary, .@"catch" => |ops, kind| {
@@ -208,20 +221,19 @@ pub fn emitGroupedIf(
             else
                 .{ ops.operator.tokenTag(), astNodeTag(ops.operator) };
             const group_lhs = expression.binaryLeftNeedsParens(ops.left.*);
-            const lhs = try emitGroupedIf(ops.left.*, allocator, context, group_lhs);
+            const lhs = try emitGroupedIf(ops.left.*, out, group_lhs);
             const op_tok = try out.token(tok_tag, null);
             if (kind == .@"catch") try out.optCapture(ops.capture);
             const rhs_tier = ops.right.precedence();
             const group_rhs = !(is_unwrap and rhs_tier == .control_flow) and
                 !expression.precedence().below(rhs_tier);
-            const rhs = try emitGroupedIf(ops.right.*, allocator, context, group_rhs);
+            const rhs = try emitGroupedIf(ops.right.*, out, group_rhs);
             return out.addNode(node_tag, op_tok, .{ .node_and_node = .{ lhs, rhs } });
         },
         inline .field_access, .unwrap_optional, .deref => |payload, kind| {
             const base = try emitAtPrecedence(
                 if (kind == .field_access) payload.base.* else payload.*,
-                allocator,
-                context,
+                out,
                 .suffix,
             );
             if (kind == .deref) {
@@ -238,11 +250,11 @@ pub fn emitGroupedIf(
             });
         },
         inline .array_access, .slice => |access, kind| {
-            const base = try emitAtPrecedence(access.base.*, allocator, context, .suffix);
+            const base = try emitAtPrecedence(access.base.*, out, .suffix);
             const open = try out.token(.l_bracket, null);
-            const first = try (if (kind == .array_access) access.index else access.start).emit(
-                allocator,
-                context,
+            const first = try emit(
+                (if (kind == .array_access) access.index else access.start).*,
+                out,
             );
             if (kind == .array_access) {
                 try out.syntax(.r_bracket);
@@ -250,7 +262,7 @@ pub fn emitGroupedIf(
             }
             try out.syntax(.ellipsis2);
             const end_opt: OptNode = if (access.end) |end|
-                (try emitRangeBound(end.*, allocator, context)).toOptional()
+                (try emitRangeBound(end.*, out)).toOptional()
             else
                 .none;
             const sent = try emitOpt(out, access.sentinel, .{ .prefix = &.{.colon} });
@@ -271,14 +283,14 @@ pub fn emitGroupedIf(
         },
         inline .struct_init, .array_init => |init_desc, kind| {
             const type_node: ?Ast.Node.Index = if (init_desc.type_expression) |type_expr|
-                try type_expr.emitTypeExpression(allocator, context)
+                try emitTypeExpression(type_expr.*, out)
             else
                 null;
             if (type_node == null) try out.syntax(.period);
             const open = try out.token(.l_brace, null);
             const entries = if (kind == .struct_init) init_desc.fields else init_desc.elements;
             const cap: usize = if (type_node != null) 1 else 2;
-            var children = try ChildNodes.init(allocator, context, entries.len, cap);
+            var children = try ChildNodes.init(out, entries.len, cap);
             for (entries, 0..) |entry, idx| {
                 if (idx != 0) try out.syntax(.comma);
                 if (kind == .struct_init) {
@@ -287,7 +299,7 @@ pub fn emitGroupedIf(
                     try out.syntax(.equal);
                 }
                 const val = if (kind == .struct_init) entry.value else entry;
-                children.appendAssumeCapacity(context, try val.emit(allocator, context));
+                children.appendAssumeCapacity(out, try emit(val, out));
             }
             const trail = init_desc.trailing_comma and entries.len != 0;
             if (trail) try out.syntax(.comma);
@@ -312,8 +324,7 @@ pub fn emitGroupedIf(
             const is_builtin = kind == .builtin_call;
             const callee: ?NodeIndex = if (is_builtin) null else try emitAtPrecedence(
                 inv.callee.*,
-                allocator,
-                context,
+                out,
                 .suffix,
             );
             const main = try out.token(
@@ -322,18 +333,17 @@ pub fn emitGroupedIf(
             );
             if (is_builtin) try out.syntax(.l_paren);
             const cap: usize = if (is_builtin) 2 else 1;
-            var children = try ChildNodes.init(allocator, context, inv.arguments.len, cap);
-            try children.appendCommaSeparated(out, inv.arguments, Expression.emit);
+            var children = try ChildNodes.init(out, inv.arguments.len, cap);
+            try children.appendCommaSeparated(out, inv.arguments, emit);
             try out.syntax(.r_paren);
             if (is_builtin)
                 return children.finishDirect(out, main, .builtin_call_two, .builtin_call);
             return children.finishWithNode(out, main, callee.?, .call_one, .call, false);
         },
-        inline .@"if", .@"switch" => |ptr| return ControlFlow.emit(ptr.*, allocator, context),
-        .block => |ptr| return ptr.emit(allocator, context),
+        inline .@"if", .@"switch" => |ptr| return ControlFlow.emit(ptr.*, out),
+        .block => |ptr| return ptr.emit(out),
         inline .@"return", .@"break", .@"continue" => |payload, kind| return emitJump(
-            allocator,
-            context,
+            out,
             @field(JumpKind, @tagName(kind)),
             if (kind == .@"return") null else payload.label,
             if (kind == .@"return") (if (payload) |val| val.* else null) else payload.value,
@@ -352,26 +362,21 @@ pub fn binaryTokenTag(operator: Expression.BinaryOperator) Token.Tag {
 /// Package-internal helper shared with `ControlFlow`.
 pub fn emitAtPrecedence(
     expr: Expression,
-    allocator: Allocator,
-    context: *AstContext,
+    out: Emitter,
     min_prec: Expression.Precedence,
 ) errors.EmitError!Ast.Node.Index {
-    return emitGroupedIf(expr, allocator, context, expr.precedence().below(min_prec));
+    return emitGroupedIf(expr, out, expr.precedence().below(min_prec));
 }
 
 /// Emit an upper bound immediately after `..` (in slices or `for` ranges), grouping
 /// dot-leading expressions so Zig's renderer never merges `..` and `.` into `...`.
 /// Package-internal helper shared with `ControlFlow`.
-pub fn emitRangeBound(
-    expr: Expression,
-    allocator: Allocator,
-    context: *AstContext,
-) errors.EmitError!NodeIndex {
+pub fn emitRangeBound(expr: Expression, out: Emitter) errors.EmitError!NodeIndex {
     const needs_parens = if (leftmostTag(expr)) |tag|
         tag == .enum_literal or tag == .struct_init or tag == .array_init
     else
         false;
-    return emitGroupedIf(expr, allocator, context, needs_parens);
+    return emitGroupedIf(expr, out, needs_parens);
 }
 
 /// Walk the unparenthesized leftmost operand chain to its leading leaf tag,
@@ -452,25 +457,23 @@ pub const JumpKind = enum { @"return", @"break", @"continue" };
 /// Emit `return [val]`, `break [:label] [val]`, or `continue [:label] [val]` without `;`.
 /// Package-internal helper shared with `Block`.
 pub fn emitJump(
-    allocator: Allocator,
-    context: *AstContext,
+    out: Emitter,
     comptime kind: JumpKind,
     label: ?[]const u8,
     value: ?Expression,
 ) errors.EmitError!Ast.Node.Index {
-    const emitter = context.emitter(allocator);
     const keyword = @field(Token.Tag, "keyword_" ++ @tagName(kind));
     const tag = @field(Ast.Node.Tag, @tagName(kind));
-    const keyword_token = try emitter.token(keyword, null);
+    const keyword_token = try out.token(keyword, null);
     var label_token: Ast.OptionalTokenIndex = .none;
     if (kind != .@"return") {
         if (label) |name| {
-            try emitter.syntax(.colon);
-            label_token = .fromToken(try emitter.token(.identifier, name));
+            try out.syntax(.colon);
+            label_token = .fromToken(try out.token(.identifier, name));
         }
     }
-    const value_node = try emitOpt(emitter, value, .{});
-    return emitter.addNode(tag, keyword_token, if (kind == .@"return")
+    const value_node = try emitOpt(out, value, .{});
+    return out.addNode(tag, keyword_token, if (kind == .@"return")
         .{ .opt_node = value_node }
     else
         .{ .opt_token_and_opt_node = .{ label_token, value_node } });
@@ -523,7 +526,7 @@ pub fn emitJump(
 ///     .operator = .negation,
 ///     .operand = &shifted_value,
 /// } };
-/// const expression_node = try negative_flag.emit(allocator, &context);
+/// const expression_node = try context.emitNode(allocator, negative_flag);
 /// // Attach expression_node to an enclosing construct.
 /// ```
 ///
@@ -578,9 +581,9 @@ pub fn emitJump(
 ///     .left = &left,
 ///     .right = &right,
 /// } };
-/// try (Declaration{ .value = right_nested }).emit(allocator, &context, "difference", .public);
-/// try (Declaration{ .value = combined }).emit(allocator, &context, "combined", .public);
-/// try (Declaration{ .value = remainder }).emit(allocator, &context, "remainder", .public);
+/// try context.emitDecl(allocator, Declaration{ .value = right_nested }, "difference", .public);
+/// try context.emitDecl(allocator, Declaration{ .value = combined }, "combined", .public);
+/// try context.emitDecl(allocator, Declaration{ .value = remainder }, "remainder", .public);
 /// ```
 ///
 /// ### Expected output
@@ -623,10 +626,10 @@ pub fn emitJump(
 /// } };
 /// const value: Expression = .{ .deref = &ptr };
 /// const unwrapped: Expression = .{ .unwrap_optional = &maybe };
-/// try (Declaration{ .value = element }).emit(allocator, &context, "element", .public);
-/// try (Declaration{ .value = window }).emit(allocator, &context, "window", .public);
-/// try (Declaration{ .value = value }).emit(allocator, &context, "value", .public);
-/// try (Declaration{ .value = unwrapped }).emit(allocator, &context, "unwrapped", .public);
+/// try context.emitDecl(allocator, Declaration{ .value = element }, "element", .public);
+/// try context.emitDecl(allocator, Declaration{ .value = window }, "window", .public);
+/// try context.emitDecl(allocator, Declaration{ .value = value }, "value", .public);
+/// try context.emitDecl(allocator, Declaration{ .value = unwrapped }, "unwrapped", .public);
 /// ```
 ///
 /// ### Expected output
@@ -669,12 +672,12 @@ pub fn emitJump(
 /// const result: Expression = .{ .error_union_type = .{
 ///     .error_set = &failures, .payload_type = &text,
 /// } };
-/// try (Declaration{ .value = buffer }).emit(allocator, &context, "Buffer", .public);
-/// try (Declaration{ .value = raw_bytes }).emit(allocator, &context, "RawBytes", .public);
-/// try (Declaration{ .value = c_bytes }).emit(allocator, &context, "CBytes", .public);
-/// try (Declaration{ .value = text }).emit(allocator, &context, "Text", .public);
-/// try (Declaration{ .value = failures }).emit(allocator, &context, "Failure", .public);
-/// try (Declaration{ .value = result }).emit(allocator, &context, "Result", .public);
+/// try context.emitDecl(allocator, Declaration{ .value = buffer }, "Buffer", .public);
+/// try context.emitDecl(allocator, Declaration{ .value = raw_bytes }, "RawBytes", .public);
+/// try context.emitDecl(allocator, Declaration{ .value = c_bytes }, "CBytes", .public);
+/// try context.emitDecl(allocator, Declaration{ .value = text }, "Text", .public);
+/// try context.emitDecl(allocator, Declaration{ .value = failures }, "Failure", .public);
+/// try context.emitDecl(allocator, Declaration{ .value = result }, "Result", .public);
 /// ```
 ///
 /// ### Expected output
@@ -713,7 +716,7 @@ pub fn emitJump(
 ///         .{ .integer_literal = "1" },
 ///     },
 /// } };
-/// try (Declaration{ .value = rotation }).emit(allocator, &context, "answer", .public);
+/// try context.emitDecl(allocator, Declaration{ .value = rotation }, "answer", .public);
 /// ```
 ///
 /// ### Expected output
@@ -741,10 +744,10 @@ pub fn emitJump(
 /// const values: Expression = .{ .array_init = .{ .elements = &.{
 ///     status, .{ .enum_literal = "string" },
 /// } } };
-/// try (Declaration{ .value = options }).emit(allocator, &context, "options", .public);
-/// try (Declaration{ .value = empty }).emit(allocator, &context, "empty", .public);
-/// try (Declaration{ .value = status }).emit(allocator, &context, "status", .public);
-/// try (Declaration{ .value = values }).emit(allocator, &context, "values", .public);
+/// try context.emitDecl(allocator, Declaration{ .value = options }, "options", .public);
+/// try context.emitDecl(allocator, Declaration{ .value = empty }, "empty", .public);
+/// try context.emitDecl(allocator, Declaration{ .value = status }, "status", .public);
+/// try context.emitDecl(allocator, Declaration{ .value = values }, "values", .public);
 /// ```
 ///
 /// ### Expected output
@@ -782,8 +785,8 @@ pub fn emitJump(
 ///     .type_expression = &pair_type,
 ///     .elements = &.{ .{ .integer_literal = "1" }, .{ .integer_literal = "2" } },
 /// } };
-/// try (Declaration{ .value = options }).emit(allocator, &context, "options", .public);
-/// try (Declaration{ .value = bytes }).emit(allocator, &context, "bytes", .public);
+/// try context.emitDecl(allocator, Declaration{ .value = options }, "options", .public);
+/// try context.emitDecl(allocator, Declaration{ .value = bytes }, "bytes", .public);
 /// ```
 ///
 /// ### Expected output
@@ -815,7 +818,7 @@ pub const Expression = union(enum) {
     /// Emitted via `Container.emitType` and fully inspected by `Validation` and `Builder`.
     container: *const Container,
     /// A borrowed anonymous function type `fn (params) [callconv(...)] ReturnType`.
-    /// Emitted via `FunctionDeclaration.emitType` and fully inspected by `Validation` and `Builder`.
+    /// Emitted via `FunctionDeclaration.emitType` and inspected by `Validation` and `Builder`.
     function_type: *const FunctionDeclaration,
     /// An opaque borrowed custom type descriptor. Use `fromType` to bind a custom
     /// descriptor to its `emitType` method; `*const Container` and
@@ -1189,7 +1192,7 @@ pub const Expression = union(enum) {
     ///     .callee = &array_function,
     ///     .arguments = &.{ Expression.fromType(&tags), .{ .identifier = "u32" } },
     /// } };
-    /// try (Declaration{ .value = counts }).emit(allocator, &context, "Counts", .public);
+    /// try context.emitDecl(allocator, Declaration{ .value = counts }, "Counts", .public);
     /// ```
     ///
     /// ### Expected output
@@ -1297,85 +1300,6 @@ pub const Expression = union(enum) {
             .@"switch",
             => .primary,
         };
-    }
-
-    /// Append tokens and nodes, returning this expression's node index.
-    ///
-    /// Adds grouping when needed but no `;`, field comma, or named declaration.
-    /// The enclosing construct must attach the returned node in the same context.
-    /// Pass the context's buffer allocator; descriptions can expire afterward.
-    ///
-    /// ### Errors
-    ///
-    /// Propagates allocation errors and borrowed type emitters' validation errors.
-    /// No partial-output rollback; discard the context after an emission failure.
-    pub fn emit(
-        expr: Expression,
-        allocator: Allocator,
-        context: *AstContext,
-    ) errors.EmitError!NodeIndex {
-        return emitAtPrecedence(expr, allocator, context, Precedence.lowest);
-    }
-
-    /// Emit this expression in a Zig `TypeExpr` grammar slot, returning its node index.
-    ///
-    /// Enforces `.type_prefix` precedence so lower-precedence expressions (such as
-    /// binary `First || Second`, unary `!T`, or `try getType()`) are grouped in
-    /// parentheses, matching Zig's grammar for variable annotations, container
-    /// fields, function parameters, and function return types.
-    ///
-    /// Adds grouping when needed but no `:`, `,`, or `;`. The enclosing construct
-    /// must attach the returned node in the same context. Pass the context's buffer
-    /// allocator; descriptions remain borrowed only until this call returns.
-    ///
-    /// ### Errors
-    ///
-    /// Propagates allocation errors and borrowed type emitters' validation errors.
-    /// No partial-output rollback; discard the context after an emission failure.
-    pub fn emitTypeExpression(
-        expr: Expression,
-        allocator: Allocator,
-        context: *AstContext,
-    ) errors.EmitError!Ast.Node.Index {
-        return emitAtPrecedence(expr, allocator, context, .type_prefix);
-    }
-
-    /// Emit a present optional expression between fixed prefix and suffix tokens.
-    ///
-    /// Accepts `?Expression` or an optional pointer to one; typed `null` emits no
-    /// syntax. Pass an explicitly typed optional, rather than untyped `null`.
-    /// Prefix and suffix tags must have fixed lexemes, such as `.colon` or `.r_paren`.
-    /// Uses ordinary expression precedence. Errors retain partial output.
-    /// Borrows the description until emission ends; context owns the result.
-    ///
-    /// ### Example
-    ///
-    /// With the type's allocator and context setup, an annotation can be emitted
-    /// after its name token (the caller still attaches the returned node):
-    ///
-    /// ```zig
-    /// const annotation: ?Expression = .{ .identifier = "u32" };
-    /// const type_node = try Expression.emitOptional(
-    ///     annotation, allocator, &context, &.{.colon}, &.{},
-    /// );
-    /// // type_node contains the identifier node; no declaration is created.
-    /// ```
-    ///
-    /// ### Expected output
-    ///
-    /// Appended source bytes: `": u32 "`. A `null` annotation returns
-    /// `.none` and leaves source, tokens, and nodes unchanged.
-    pub fn emitOptional(
-        expression: anytype,
-        allocator: Allocator,
-        context: *AstContext,
-        comptime prefix: []const Token.Tag,
-        comptime suffix: []const Token.Tag,
-    ) errors.EmitError!Ast.Node.OptionalIndex {
-        return emitOpt(context.emitter(allocator), expression, .{
-            .prefix = prefix,
-            .suffix = suffix,
-        });
     }
 
     /// Select a fixed struct_init/array_init layout and its optional comma variant.

@@ -506,18 +506,18 @@ test "TypeExpr annotation paths group lower-precedence operators and preserve no
         .{ "bytes", "SliceReturn", const_bytes, "[]const u8", .ptr_type_aligned, false },
     };
 
-    // Direct `Expression.emitTypeExpression` entry point.
+    // Direct `AstContext.emitType` entry point.
     {
         var context = try AstContext.init(allocator);
         defer context.deinit(allocator);
-        const grouped_node = try merged_errors.emitTypeExpression(allocator, &context);
-        const plain_node = try optional_u32.emitTypeExpression(allocator, &context);
+        const grouped_node = try context.emitType(allocator, merged_errors);
+        const plain_node = try context.emitType(allocator, optional_u32);
         const tags = context.nodes.items(.tag);
         try testing.expectEqual(.grouped_expression, tags[@backingInt(grouped_node)]);
         try testing.expectEqual(.optional_type, tags[@backingInt(plain_node)]);
     }
 
-    // 1. Variable annotations (`Declaration.emit` and local `Block.Statement.declaration`).
+    // 1. Variable annotations (`AstContext.emitDecl` and local `Block.Statement.declaration`).
     for (type_cases) |case| {
         const init_expr = if (std.mem.eql(u8, case[0], "flagged")) item_val else first_val;
         const decl: zast.Declaration = .{ .type_expression = case[2], .value = init_expr };

@@ -47,7 +47,7 @@ text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
 <text class="source" x="60" y="956" xml:space="preserve">        } },</text>
 <text class="source" x="60" y="981" xml:space="preserve">    },</text>
 <text class="source" x="60" y="1006" xml:space="preserve">};</text>
-<text class="source" x="60" y="1031" xml:space="preserve"><tspan fill="#d29aef">try</tspan> declaration.emit(allocator, context, <tspan fill="#f29baf">&quot;Reading&quot;</tspan>,</text>
+<text class="source" x="60" y="1031" xml:space="preserve"><tspan fill="#d29aef">try</tspan> context.emitDecl(allocator, declaration, <tspan fill="#f29baf">&quot;Reading&quot;</tspan>,</text>
 <text class="source" x="60" y="1056" xml:space="preserve">    .public);</text>
 <text class="output" x="770" y="181" xml:space="preserve"><tspan fill="#d29aef">pub</tspan> <tspan fill="#d29aef">const</tspan> <tspan fill="#d29aef">Reading</tspan> = <tspan fill="#d29aef">struct</tspan> {</text>
 <text class="output" x="770" y="206" xml:space="preserve">    value: <tspan fill="#d29aef">u32</tspan> = <tspan fill="#f4ba93">42</tspan>,</text>

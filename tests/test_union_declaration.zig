@@ -124,8 +124,8 @@ test "untagged unions validate current borrowed fields before emitting any synta
     var context: zast.AstContext = .{};
     defer context.deinit(allocator);
     _ = try context.addNode(allocator, .root, 0, undefined);
-    try std.testing.expectError(error.MissingFieldType, union_decl.emitType(allocator, &context));
-    try std.testing.expectError(error.MissingFieldType, union_decl.emit(allocator, &context, "Invalid", .public));
+    try std.testing.expectError(error.MissingFieldType, context.emitType(allocator, union_decl));
+    try std.testing.expectError(error.MissingFieldType, context.emitDecl(allocator, union_decl, "Invalid", .public));
     try std.testing.expectEqual(@as(usize, 0), context.source.items.len);
     try std.testing.expectEqual(@as(usize, 0), context.tokens.len);
     try std.testing.expectEqual(@as(usize, 1), context.nodes.len);

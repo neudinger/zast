@@ -45,7 +45,7 @@ test "optional type links its question-mark token to the child type node" {
 
     const integer_type: zast.Expression = .{ .identifier = "u32" };
     const optional_integer: zast.Expression = .{ .optional_type = &integer_type };
-    const optional_node = try optional_integer.emit(allocator, &context);
+    const optional_node = try context.emitNode(allocator, optional_integer);
     const optional_index = @backingInt(optional_node);
     try std.testing.expectEqual(.optional_type, context.nodes.items(.tag)[optional_index]);
 
@@ -85,7 +85,7 @@ fn optionalAllocationScenario(allocator: std.mem.Allocator) !void {
     _ = try context.addNode(allocator, .root, 0, undefined);
     const integer_type: zast.Expression = .{ .identifier = "u32" };
     const optional_integer: zast.Expression = .{ .optional_type = &integer_type };
-    _ = try optional_integer.emit(allocator, &context);
+    _ = try context.emitNode(allocator, optional_integer);
 }
 
 test "optional type emission cleans up allocation failures" {
@@ -102,7 +102,7 @@ test "single-item pointer types link their asterisk token to the child type node
         const pointer_type: zast.Expression = .{
             .pointer_type = .{ .child_type = &integer_type, .is_const = is_const },
         };
-        const pointer_node = try pointer_type.emit(allocator, &context);
+        const pointer_node = try context.emitNode(allocator, pointer_type);
         const pointer_index = @backingInt(pointer_node);
         try std.testing.expectEqual(.ptr_type_aligned, context.nodes.items(.tag)[pointer_index]);
 
@@ -167,7 +167,7 @@ test "address-of links the ampersand token to the referenced field expression" {
     const field_address: zast.Expression = .{
         .unary = .{ .operator = .address_of, .operand = &field_reference },
     };
-    const address_node = try field_address.emit(allocator, &context);
+    const address_node = try context.emitNode(allocator, field_address);
     const address_index = @backingInt(address_node);
     try std.testing.expectEqual(.address_of, context.nodes.items(.tag)[address_index]);
     const operator_token = context.nodes.items(.main_token)[address_index];
@@ -185,12 +185,12 @@ fn pointerAllocationScenario(allocator: std.mem.Allocator) !void {
         .pointer_type = .{ .child_type = &integer_type, .is_const = true },
     };
     const optional_pointer: zast.Expression = .{ .optional_type = &pointer_type };
-    _ = try optional_pointer.emit(allocator, &context);
+    _ = try context.emitNode(allocator, optional_pointer);
     const counter_reference: zast.Expression = .{ .identifier = "counter" };
     const counter_address: zast.Expression = .{
         .unary = .{ .operator = .address_of, .operand = &counter_reference },
     };
-    _ = try counter_address.emit(allocator, &context);
+    _ = try context.emitNode(allocator, counter_address);
 }
 
 test "pointer type and address-of emission clean up allocation failures" {
@@ -301,7 +301,7 @@ test "pointer and slice forms support every const volatile allowzero combination
                     );
                     var raw_context = try zast.AstContext.init(allocator);
                     defer raw_context.deinit(allocator);
-                    try declaration.emit(allocator, &raw_context, "Generated", .public);
+                    try raw_context.emitDecl(allocator, declaration, "Generated", .public);
                     var owned = try raw_context.finishOwned(allocator);
                     defer owned.deinit(allocator);
                     const rendered = try owned.renderAlloc(allocator);
@@ -329,7 +329,7 @@ test "array nodes preserve length sentinel and nested child links" {
     const outer_array: zast.Expression = .{
         .array_type = .{ .length = &length, .sentinel = &sentinel, .child_type = &inner_array },
     };
-    const outer_node = try outer_array.emit(allocator, &context);
+    const outer_node = try context.emitNode(allocator, outer_array);
     const outer_index = @backingInt(outer_node);
     try std.testing.expectEqual(.array_type_sentinel, context.nodes.items(.tag)[outer_index]);
     try std.testing.expectEqual(.l_bracket, context.tokens.items(.tag)[context.nodes.items(.main_token)[outer_index]]);
@@ -366,7 +366,7 @@ test "pointer layouts preserve independent sentinel alignment and element links"
                     .alignment = if (has_alignment) &alignment else null,
                 },
             };
-            const pointer_node = try pointer_type.emit(allocator, &context);
+            const pointer_node = try context.emitNode(allocator, pointer_type);
             const pointer_index = @backingInt(pointer_node);
             const expected_tag: std.zig.Ast.Node.Tag = if (has_sentinel and has_alignment)
                 .ptr_type
@@ -473,7 +473,7 @@ test "error set braces and error union operands are linked without member nodes"
     const errors: zast.Expression = .{ .error_set_type = &.{ "InvalidData", "Truncated" } };
     const byte_type: zast.Expression = .{ .identifier = "u8" };
     const result_type: zast.Expression = .{ .error_union_type = .{ .error_set = &errors, .payload_type = &byte_type } };
-    const result_node = try result_type.emit(allocator, &context);
+    const result_node = try context.emitNode(allocator, result_type);
     const result_index = @backingInt(result_node);
     try std.testing.expectEqual(.error_union, context.nodes.items(.tag)[result_index]);
     try std.testing.expectEqual(.bang, context.tokens.items(.tag)[context.nodes.items(.main_token)[result_index]]);

@@ -34,7 +34,7 @@
 //!     .{ .return_value = .{ .identifier = "answer" } },
 //! };
 //! const body: Block = .{ .statements = &statements };
-//! const body_node = try body.emit(allocator, &context);
+//! const body_node = try context.emitNode(allocator, body);
 //! // Attach body_node to a function declaration.
 //! ```
 //!
@@ -60,8 +60,8 @@ const expr_mod = @import("Expression.zig");
 const Expression = expr_mod.Expression;
 const emitJump = expr_mod.emitJump;
 /// Standard AST node and token definitions used by this emitter.
-const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
+const Emitter = AstContext.Emitter;
 const NodeIndex = Ast.Node.Index;
 const NodeTag = Ast.Node.Tag;
 const TokenTag = std.zig.Token.Tag;
@@ -142,21 +142,16 @@ pub const Assignment = struct {
     ///
     /// Uses the supplied allocator; allocation, context, and child validation
     /// errors propagate and may leave partial output.
-    pub fn emit(
-        self: Assignment,
-        allocator: Allocator,
-        context: *AstContext,
-    ) errors.EmitError!NodeIndex {
-        const out = context.emitter(allocator);
+    pub fn emit(self: Assignment, out: Emitter) errors.EmitError!NodeIndex {
         const group = self.target.precedence().below(.bool_or) or
             expr_mod.startsWithBlockOrSwitch(self.target);
-        const target = try expr_mod.emitGroupedIf(self.target, allocator, context, group);
+        const target = try expr_mod.emitGroupedIf(self.target, out, group);
         const tok_tag, const node_tag = if (self.operator) |compound|
             compound.tags()
         else
             .{ TokenTag.equal, NodeTag.assign };
         const op_tok = try out.token(tok_tag, null);
-        const val = try self.value.emit(allocator, context);
+        const val = try expr_mod.emit(self.value, out);
         return out.addNode(node_tag, op_tok, .{ .node_and_node = .{ target, val } });
     }
 };
@@ -232,26 +227,22 @@ pub const Statement = union(enum) {
     /// `error.InvalidBranchStatement` before writing syntax.
     pub fn emitWithMode(
         statement: Statement,
-        allocator: Allocator,
-        context: *AstContext,
+        out: Emitter,
         mode: StatementMode,
     ) errors.EmitError!Ast.Node.Index {
         const fast = descriptor_check.fast_sink;
         if (mode != .block_statement)
             try descriptor_check.branchStatement(.{ .statement = &statement }, false, fast);
-        const out = context.emitter(allocator);
         const node = switch (statement) {
-            .block => |body| return body.emit(allocator, context),
+            .block => |body| return body.emit(out),
             .declaration => |binding| return binding.declaration.emitNode(
-                allocator,
-                context,
+                out,
                 binding.name,
                 .private,
             ),
             inline .@"if", .@"for", .@"while", .@"switch" => |control| return ControlFlow.emit(
                 control,
-                allocator,
-                context,
+                out,
             ),
             inline .@"comptime", .@"defer", .@"errdefer" => |body, kind| {
                 try descriptor_check.branchStatement(body, false, fast);
@@ -261,7 +252,7 @@ pub const Statement = union(enum) {
             },
             .expression => |expr| expr_blk: {
                 const grouped = expr_mod.needsStatementGrouping(expr);
-                const inner = try expr_mod.emitGroupedIf(expr, allocator, context, grouped);
+                const inner = try expr_mod.emitGroupedIf(expr, out, grouped);
                 const omit_semi = mode == .unterminated or (!grouped and switch (mode) {
                     .block_statement => expr_mod.endsWithBlock(expr),
                     .single_branch => expr == .block,
@@ -270,11 +261,10 @@ pub const Statement = union(enum) {
                 if (omit_semi) return inner;
                 break :expr_blk inner;
             },
-            .assignment => |payload| try payload.emit(allocator, context),
-            .return_value => |val| try emitJump(allocator, context, .@"return", null, val),
+            .assignment => |payload| try payload.emit(out),
+            .return_value => |val| try emitJump(out, .@"return", null, val),
             inline .@"break", .@"continue" => |jmp, kind| try emitJump(
-                allocator,
-                context,
+                out,
                 @field(expr_mod.JumpKind, @tagName(kind)),
                 jmp.label,
                 jmp.value,
@@ -290,14 +280,10 @@ pub const Statement = union(enum) {
     ///
     /// ### Errors
     ///
-    /// Uses the supplied allocator. Allocation, context, and child validation
-    /// errors propagate and may leave partial output.
-    pub fn emit(
-        self: Statement,
-        allocator: Allocator,
-        context: *AstContext,
-    ) errors.EmitError!NodeIndex {
-        return self.emitWithMode(allocator, context, .block_statement);
+    /// Allocation, context, and child validation errors propagate and may leave
+    /// partial output.
+    pub fn emit(self: Statement, out: Emitter) errors.EmitError!NodeIndex {
+        return self.emitWithMode(out, .block_statement);
     }
 };
 
@@ -308,9 +294,9 @@ statements: []const Statement = &.{},
 
 /// Emit optional `label:`, braces, and statements, returning a block node without registration.
 ///
-/// The caller supplies the function prototype, enclosing statement list, or
-/// expression slot and attaches this node there. A block is not a container
-/// member or root declaration.
+/// Prefer `AstContext.emitNode`. The caller supplies the function prototype,
+/// enclosing statement list, or expression slot and attaches this node there.
+/// A block is not a container member or root declaration.
 ///
 /// Zero through two statements use inline node slots; longer blocks reserve
 /// a contiguous `extra_data` range before children can grow that buffer.
@@ -318,18 +304,16 @@ statements: []const Statement = &.{},
 ///
 /// ### Errors
 ///
-/// Uses the supplied allocator; allocation and child type errors propagate
-/// and may leave partial output.
-pub fn emit(body: Self, allocator: Allocator, context: *AstContext) errors.EmitError!NodeIndex {
-    const out = context.emitter(allocator);
-    var children = try ChildNodes.init(allocator, context, body.statements.len, 2);
+/// Allocation and child type errors propagate and may leave partial output.
+pub fn emit(body: Self, out: Emitter) errors.EmitError!NodeIndex {
+    var children = try ChildNodes.init(out, body.statements.len, 2);
     _ = try out.optLabel(body.label);
     const open = try out.token(.l_brace, null);
     for (body.statements) |stmt| {
-        children.appendAssumeCapacity(context, try stmt.emit(allocator, context));
+        children.appendAssumeCapacity(out, try stmt.emit(out));
     }
     const semi = body.statements.len != 0 and
-        context.tokens.items(.tag)[context.tokens.len - 1] == .semicolon;
+        out.context.tokens.items(.tag)[out.context.tokens.len - 1] == .semicolon;
     try out.syntax(.r_brace);
     const two: NodeTag = if (semi) .block_two_semicolon else .block_two;
     const multi: NodeTag = if (semi) .block_semicolon else .block;

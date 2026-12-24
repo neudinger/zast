@@ -28,7 +28,7 @@ text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
 <text class="source" x="60" y="481" xml:space="preserve">        .value = .{ .enum_literal = <tspan fill="#f29baf">&quot;unknown&quot;</tspan> },</text>
 <text class="source" x="60" y="506" xml:space="preserve">    } }},</text>
 <text class="source" x="60" y="531" xml:space="preserve">};</text>
-<text class="source" x="60" y="556" xml:space="preserve"><tspan fill="#d29aef">try</tspan> declaration.emit(allocator, context, <tspan fill="#f29baf">&quot;Response&quot;</tspan>,</text>
+<text class="source" x="60" y="556" xml:space="preserve"><tspan fill="#d29aef">try</tspan> context.emitDecl(allocator, declaration, <tspan fill="#f29baf">&quot;Response&quot;</tspan>,</text>
 <text class="source" x="60" y="581" xml:space="preserve">    .public);</text>
 <text class="output" x="770" y="181" xml:space="preserve"><tspan fill="#d29aef">pub</tspan> <tspan fill="#d29aef">const</tspan> <tspan fill="#d29aef">Response</tspan> = <tspan fill="#d29aef">struct</tspan> {</text>
 <text class="output" x="770" y="206" xml:space="preserve">    status: <tspan fill="#d29aef">enum</tspan> {</text>

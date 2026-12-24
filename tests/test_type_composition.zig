@@ -41,7 +41,7 @@ test "type adapters borrow descriptors and defer emission without root registrat
     var context: zast.AstContext = .{};
     defer context.deinit(allocator);
     _ = try context.addNode(allocator, .root, 0, undefined);
-    const node = try expression.emit(allocator, &context);
+    const node = try context.emitNode(allocator, expression);
     try std.testing.expectEqual(.identifier, context.nodes.items(.tag)[@backingInt(node)]);
     try std.testing.expectEqual(@as(usize, 1), emissions);
     try std.testing.expectEqual(@as(usize, 0), context.declarations.items.len);
@@ -70,7 +70,7 @@ test "anonymous enum arguments preserve call ranges and register only the enclos
     var context: zast.AstContext = .{};
     defer context.deinit(allocator);
     _ = try context.addNode(allocator, .root, 0, undefined);
-    try (zast.Declaration{ .value = counts }).emit(allocator, &context, "Counts", .public);
+    try context.emitDecl(allocator, zast.Declaration{ .value = counts }, "Counts", .public);
     var tree = try context.finish(allocator);
     const source = tree.source;
     defer allocator.free(source);
@@ -186,7 +186,7 @@ test "comptime parameters preserve modifiers and nested type nodes in multi-para
     var context: zast.AstContext = .{};
     defer context.deinit(allocator);
     _ = try context.addNode(allocator, .root, 0, undefined);
-    try (zast.Declaration{ .value = zast.Expression.fromType(&callback) }).emit(allocator, &context, "Factory", .public);
+    try context.emitDecl(allocator, zast.Declaration{ .value = zast.Expression.fromType(&callback) }, "Factory", .public);
     var tree = try context.finish(allocator);
     const source = tree.source;
     defer allocator.free(source);
@@ -233,7 +233,7 @@ test "adapted validation and custom child errors propagate through nested declar
         var context: zast.AstContext = .{};
         defer context.deinit(allocator);
         _ = try context.addNode(allocator, .root, 0, undefined);
-        try std.testing.expectError(expected_error, expression.emit(allocator, &context));
+        try std.testing.expectError(expected_error, context.emitNode(allocator, expression));
         try std.testing.expectEqual(@as(usize, 0), context.source.items.len);
         try std.testing.expectEqual(@as(usize, 0), context.tokens.len);
         try std.testing.expectEqual(@as(usize, 1), context.nodes.len);
@@ -387,7 +387,7 @@ test "first-class container and function_type variants match fromType and suppor
     var context = try zast.AstContext.init(allocator);
     defer context.deinit(allocator);
     const expr: zast.Expression = .{ .identifier = "u32" };
-    _ = expr.emit(allocator, &context) catch |err| switch (err) {
+    _ = context.emitNode(allocator, expr) catch |err| switch (err) {
         error.OutOfMemory,
         error.IndexOverflow,
         error.MissingRootNode,

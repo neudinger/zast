@@ -129,7 +129,7 @@ test "local declarations remain in their block and longer bodies use a member ra
     var context: zast.AstContext = .{};
     defer context.deinit(std.testing.allocator);
     _ = try context.addNode(std.testing.allocator, .root, 0, undefined);
-    try declaration.emit(std.testing.allocator, &context, "answer", .private);
+    try context.emitDecl(std.testing.allocator, declaration, "answer", .private);
     try std.testing.expectEqual(@as(usize, 1), context.declarations.items.len);
     try std.testing.expect(std.mem.startsWith(u8, context.source.items, "fn answer"));
     const terminated = try std.testing.allocator.dupeSentinel(u8, context.source.items, 0);
@@ -246,7 +246,7 @@ test "assignments link target and try nodes in inline and ranged blocks" {
         defer context.deinit(allocator);
         _ = try context.addNode(allocator, .root, 0, undefined);
         const declaration: zast.FunctionDeclaration = .{ .body = .{ .statements = statements[0..statement_count] } };
-        try declaration.emit(allocator, &context, "write", .public);
+        try context.emitDecl(allocator, declaration, "write", .public);
         var tree = try context.finish(allocator);
         const source = tree.source;
         defer allocator.free(source);
@@ -395,7 +395,7 @@ test "try and assignments propagate child emission errors" {
         var context: zast.AstContext = .{};
         defer context.deinit(std.testing.allocator);
         _ = try context.addNode(std.testing.allocator, .root, 0, undefined);
-        try std.testing.expectError(error.MissingBackingType, statement.emit(std.testing.allocator, &context));
+        try std.testing.expectError(error.MissingBackingType, context.emitNode(std.testing.allocator, statement));
         try std.testing.expectEqual(@as(usize, 0), context.declarations.items.len);
     }
 }
@@ -408,7 +408,7 @@ const FunctionType = struct {
         const declaration_token = try context.token(allocator, .keyword_const, null);
         _ = try context.token(allocator, .identifier, name);
         _ = try context.token(allocator, .equal, null);
-        const type_node = try description.declaration.emitType(allocator, context);
+        const type_node = try context.emitType(allocator, description.declaration);
         try std.testing.expectEqual(@as(usize, 0), context.declarations.items.len);
         _ = try context.token(allocator, .semicolon, null);
         const declaration_node = try context.addNode(allocator, .simple_var_decl, declaration_token, .{
@@ -492,8 +492,8 @@ test "missing definition parameter names are rejected before any AST writes" {
     var context: zast.AstContext = .{};
     defer context.deinit(allocator);
     _ = try context.addNode(allocator, .root, 0, undefined);
-    try std.testing.expectError(error.MissingParameterName, declaration.emitNode(allocator, &context, "invalid", .public));
-    try std.testing.expectError(error.MissingParameterName, declaration.emit(allocator, &context, "invalid", .public));
+    try std.testing.expectError(error.MissingParameterName, context.emitMember(allocator, declaration, "invalid", .public));
+    try std.testing.expectError(error.MissingParameterName, context.emitDecl(allocator, declaration, "invalid", .public));
     try std.testing.expectEqual(@as(usize, 1), context.nodes.len);
     try std.testing.expectEqual(@as(usize, 0), context.tokens.len);
     try std.testing.expectEqual(@as(usize, 0), context.source.items.len);
@@ -1081,10 +1081,10 @@ fn expectNamedHeaderRejected(
 
     var raw_ctx = try zast.AstContext.init(allocator);
     defer raw_ctx.deinit(allocator);
-    try testing.expectError(expected_error, bad_fn.emit(allocator, &raw_ctx, "bad", .public));
-    try testing.expectError(expected_error, bad_fn.emitNode(allocator, &raw_ctx, "bad", .public));
-    try testing.expectError(expected_error, bad_struct.emit(allocator, &raw_ctx, "Bad", .public));
-    try testing.expectError(expected_error, bad_struct.emitType(allocator, &raw_ctx));
+    try testing.expectError(expected_error, raw_ctx.emitDecl(allocator, bad_fn, "bad", .public));
+    try testing.expectError(expected_error, raw_ctx.emitMember(allocator, bad_fn, "bad", .public));
+    try testing.expectError(expected_error, raw_ctx.emitDecl(allocator, bad_struct, "Bad", .public));
+    try testing.expectError(expected_error, raw_ctx.emitType(allocator, bad_struct));
     try helpers.expectUntouchedContext(&raw_ctx);
 
     try helpers.expectValidationRejected(
@@ -1346,11 +1346,11 @@ test "modifier, !T, align, and callconv matrix matches Zig AstGen" {
                             if (is_named) {
                                 try testing.expectError(
                                     error.InvalidFunctionModifier,
-                                    declaration.emit(allocator, &raw_ctx, "target", .public),
+                                    raw_ctx.emitDecl(allocator, declaration, "target", .public),
                                 );
                                 try testing.expectError(
                                     error.InvalidFunctionModifier,
-                                    declaration.emitNode(allocator, &raw_ctx, "target", .public),
+                                    raw_ctx.emitMember(allocator, declaration, "target", .public),
                                 );
                                 try helpers.expectUntouchedContext(&raw_ctx);
                                 try testing.expectError(
@@ -1374,7 +1374,7 @@ test "modifier, !T, align, and callconv matrix matches Zig AstGen" {
                             } else {
                                 try testing.expectError(
                                     error.InvalidFunctionModifier,
-                                    declaration.emitType(allocator, &raw_ctx),
+                                    raw_ctx.emitType(allocator, declaration),
                                 );
                                 try helpers.expectUntouchedContext(&raw_ctx);
                                 var checked = try zast.AstContext.init(allocator);

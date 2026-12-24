@@ -19,7 +19,7 @@ fn emitDeclarationTree(
     var context: zast.AstContext = .{};
     defer context.deinit(allocator);
     _ = try context.addNode(allocator, .root, 0, undefined);
-    try declaration.emit(allocator, &context, name, .public);
+    try context.emitDecl(allocator, declaration, name, .public);
     const tree = try context.finish(allocator);
     return .{ .tree = tree, .source = tree.source };
 }
