@@ -19,10 +19,10 @@ const helpers = @import("helpers.zig");
 
 test "enum and union bodies preserve source across zero through three members" {
     const allocator = std.testing.allocator;
-    const field_descriptions = [_]zast.Field{
-        .{ .name = "first" },
-        .{ .name = "second" },
-        .{ .name = "third" },
+    const member_descriptions = [_]zast.Container.Member{
+        .{ .field = .{ .name = "first" } },
+        .{ .field = .{ .name = "second" } },
+        .{ .field = .{ .name = "third" } },
     };
     const expected_bodies = [_][]const u8{
         "{};\n",
@@ -30,16 +30,20 @@ test "enum and union bodies preserve source across zero through three members" {
         "{\n    first,\n    second,\n};\n",
         "{\n    first,\n    second,\n    third,\n};\n",
     };
-    inline for (.{ zast.EnumDeclaration, zast.UnionDeclaration }) |Description| {
+    const kinds = [_]zast.Container.Kind{
+        .{ .@"enum" = .{} },
+        .{ .@"union" = .inferred },
+    };
+    const keywords = [_][]const u8{ "enum", "union(enum)" };
+    for (kinds, keywords) |kind, keyword| {
         for (expected_bodies, 0..) |expected_body, member_count| {
-            const description: Description = if (Description == zast.EnumDeclaration)
-                .{ .fields = field_descriptions[0..member_count] }
-            else
-                .{ .tag_type = .inferred, .fields = field_descriptions[0..member_count] };
+            const description: zast.Container = .{
+                .kind = kind,
+                .members = member_descriptions[0..member_count],
+            };
 
             const rendered = try helpers.renderDescription(allocator, &description);
             defer allocator.free(rendered);
-            const keyword = if (Description == zast.EnumDeclaration) "enum" else "union(enum)";
             const expected = try std.fmt.allocPrint(allocator, "pub const Generated = {s} {s}", .{
                 keyword, expected_body,
             });
@@ -56,17 +60,26 @@ test "enum and union bodies preserve source across zero through three members" {
 }
 
 fn allocationScenario(allocator: std.mem.Allocator) !void {
-    const field_descriptions = [_]zast.Field{
-        .{ .name = "first" },
-        .{ .name = "second" },
-        .{ .name = "third" },
+    const member_descriptions = [_]zast.Container.Member{
+        .{ .field = .{ .name = "first" } },
+        .{ .field = .{ .name = "second" } },
+        .{ .field = .{ .name = "third" } },
     };
-    inline for (.{ zast.EnumDeclaration, zast.UnionDeclaration }) |Description| {
-        const description: Description = if (Description == zast.EnumDeclaration)
-            .{ .backing_type = "u8", .non_exhaustive = true, .fields = &field_descriptions }
-        else
-            .{ .tag_type = .inferred, .fields = &field_descriptions };
-        const rendered = try helpers.renderDescription(allocator, &description);
+    const containers = [_]zast.Container{
+        .{
+            .kind = .{ .@"enum" = .{
+                .backing_type = .{ .identifier = "u8" },
+                .non_exhaustive = true,
+            } },
+            .members = &member_descriptions,
+        },
+        .{
+            .kind = .{ .@"union" = .inferred },
+            .members = &member_descriptions,
+        },
+    };
+    for (&containers) |*description| {
+        const rendered = try helpers.renderDescription(allocator, description);
         defer allocator.free(rendered);
     }
 }

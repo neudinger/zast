@@ -32,7 +32,7 @@ const Declaration = zast.Declaration;
 const Diagnostics = zast.Diagnostics;
 const Expression = zast.Expression;
 const FunctionDeclaration = zast.FunctionDeclaration;
-const StructDeclaration = zast.StructDeclaration;
+const Container = zast.Container;
 const Validation = zast.Validation;
 
 fn expectDeclConstructed(
@@ -239,9 +239,12 @@ test "Batch 9B: comptime expressions, statements, comptime var, and rejection ru
         .is_comptime = true,
         .value = one,
     };
-    const bad_struct: StructDeclaration = .{ .members = &.{
-        .{ .declaration = .{ .name = "bad", .declaration = root_comptime_var } },
-    } };
+    const bad_struct: Container = .{
+        .kind = .{ .@"struct" = .{} },
+        .members = &.{
+            .{ .declaration = .{ .name = "bad", .declaration = root_comptime_var } },
+        },
+    };
     const bad_local_fn: FunctionDeclaration = .{ .body = .{ .statements = &.{
         .{ .declaration = .{ .name = "bad", .declaration = comptime_const } },
     } } };

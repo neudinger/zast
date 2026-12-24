@@ -38,7 +38,7 @@ pub fn main(init: std.process.Init) !void {
             .field_access = .{ .base = &self, .name = "count" },
         } }} },
     };
-    const counter: zast.StructDeclaration = .{ .members = &.{
+    const counter: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
         .{ .field = .{
             .name = "count",
             .type_expression = .{ .identifier = "u32" },
@@ -53,13 +53,13 @@ pub fn main(init: std.process.Init) !void {
     } };
     try printDeclaration(init, &counter, "Counter", .public);
 
-    const point: zast.StructDeclaration = .{ .layout = .@"extern", .members = &.{
+    const point: zast.Container = .{ .kind = .{ .@"struct" = .{ .layout = .@"extern" } }, .members = &.{
         .{ .field = .{ .name = "horizontal", .type_expression = .{ .identifier = "f32" } } },
         .{ .field = .{ .name = "vertical", .type_expression = .{ .identifier = "f32" } } },
     } };
     try printDeclaration(init, &point, "Point", .public);
 
-    const flags: zast.StructDeclaration = .{ .layout = .@"packed", .members = &.{
+    const flags: zast.Container = .{ .kind = .{ .@"struct" = .{ .layout = .@"packed" } }, .members = &.{
         .{ .field = .{ .name = "enabled", .type_expression = .{ .identifier = "bool" } } },
         .{ .field = .{ .name = "priority", .type_expression = .{ .identifier = "u7" } } },
     } };

@@ -1139,11 +1139,14 @@ pub const Expression = union(enum) {
     /// With the type's context setup and `Declaration` import:
     ///
     /// ```zig
-    /// const EnumDeclaration = @import("zast").EnumDeclaration;
-    /// const tags: EnumDeclaration = .{ .backing_type = "u8", .fields = &.{
-    ///     .{ .name = "none", .value = .{ .integer_literal = "0" } },
-    ///     .{ .name = "text", .value = .{ .integer_literal = "1" } },
-    /// } };
+    /// const Container = @import("zast").Container;
+    /// const tags: Container = .{
+    ///     .kind = .{ .@"enum" = .{ .backing_type = .{ .identifier = "u8" } } },
+    ///     .members = &.{
+    ///         .{ .field = .{ .name = "none", .value = .{ .integer_literal = "0" } } },
+    ///         .{ .field = .{ .name = "text", .value = .{ .integer_literal = "1" } } },
+    ///     },
+    /// };
     /// const standard_library: Expression = .{ .builtin_call = .{
     ///     .name = "@import",
     ///     .arguments = &.{.{ .string_literal = "\"std\"" }},

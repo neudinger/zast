@@ -23,7 +23,15 @@ const helpers = @import("helpers.zig");
 
 fn expectRenderedFields(fields: []const zast.Field, expected_source: [:0]const u8) !void {
     const allocator = std.testing.allocator;
-    const union_decl: zast.UnionDeclaration = .{ .tag_type = .inferred, .fields = fields };
+    const members = try allocator.alloc(zast.Container.Member, fields.len);
+    defer allocator.free(members);
+    for (fields, members) |field, *member| {
+        member.* = .{ .field = field };
+    }
+    const union_decl: zast.Container = .{
+        .kind = .{ .@"union" = .inferred },
+        .members = members,
+    };
     const rendered = try helpers.renderDescription(allocator, &union_decl);
     defer allocator.free(rendered);
     try helpers.expectFormattedSource(allocator, expected_source, rendered);

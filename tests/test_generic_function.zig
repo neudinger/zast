@@ -25,7 +25,7 @@ const Declaration = zast.Declaration;
 const Expression = zast.Expression;
 const FunctionDeclaration = zast.FunctionDeclaration;
 const Parameter = FunctionDeclaration.Parameter;
-const StructDeclaration = zast.StructDeclaration;
+const Container = zast.Container;
 
 const ProtoCase = struct {
     params: []const Parameter,
@@ -284,10 +284,13 @@ test "struct methods compose anytype parameters with explicit self receivers" {
             } },
         } },
     };
-    const record: StructDeclaration = .{ .members = &.{
-        .{ .field = .{ .name = "bias", .type_expression = u32_expr } },
-        .{ .function = .{ .name = "apply", .declaration = &method, .visibility = .public } },
-    } };
+    const record: Container = .{
+        .kind = .{ .@"struct" = .{} },
+        .members = &.{
+            .{ .field = .{ .name = "bias", .type_expression = u32_expr } },
+            .{ .function = .{ .name = "apply", .declaration = &method, .visibility = .public } },
+        },
+    };
     var owned = try emitOwned(allocator, &record, "Runner");
     defer owned.deinit(allocator);
     try helpers.expectConstructedAst(
@@ -335,7 +338,8 @@ test "invalid parameter specifications fail pre-write across all function and st
         try expectUntouchedContext(&direct);
 
         // Struct method validation rejects the same errors before writing struct headers.
-        const record: StructDeclaration = .{
+        const record: Container = .{
+            .kind = .{ .@"struct" = .{} },
             .members = &.{.{ .function = .{ .name = "bad", .declaration = &func_decl } }},
         };
         try testing.expectError(error.MissingParameterName, record.emitType(allocator, &direct));

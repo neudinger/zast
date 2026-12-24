@@ -59,16 +59,14 @@ const std = @import("std");
 const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const Block = @import("Block.zig");
+const Container = @import("Container.zig");
 const ControlFlow = @import("ControlFlow.zig");
 const Declaration = @import("Declaration.zig");
-const EnumDeclaration = @import("EnumDeclaration.zig");
 const Expression = @import("Expression.zig").Expression;
 const Field = @import("Field.zig");
 const FunctionDeclaration = @import("FunctionDeclaration.zig");
 const Identifier = @import("Identifier.zig");
 const Literal = @import("Literal.zig");
-const StructDeclaration = @import("StructDeclaration.zig");
-const UnionDeclaration = @import("UnionDeclaration.zig");
 const Allocator = std.mem.Allocator;
 
 /// This file is the owning builder struct.
@@ -414,7 +412,7 @@ pub fn errorUnionType(
     });
 }
 
-/// Wrap an arena-backed descriptor pointer (`*const StructDeclaration`, etc.) as a type expression.
+/// Wrap an arena-backed descriptor pointer (`*const Container`, etc.) as a type expression.
 ///
 /// The wrapped descriptor pointer is opaque and is retained rather than deep-copied; pass a
 /// descriptor built by this `Builder` or keep it alive until emission completes.
@@ -970,25 +968,25 @@ pub fn fieldDesc(
     });
 }
 
-/// Build a struct field member, escaping `raw_name` and deep-copying expressions into the arena.
+/// Build a container field member, escaping `raw_name` and deep-copying expressions into the arena.
 pub fn memberField(
     self: *Self,
     raw_name: []const u8,
     type_expression: *const Expression,
     default_value: ?*const Expression,
-) BuildError!StructDeclaration.Member {
+) BuildError!Container.Member {
     return .{ .field = try self.fieldDesc(raw_name, type_expression, default_value) };
 }
 
-/// Build a struct function/method member, escaping `raw_name` and deep-copying `declaration`.
+/// Build a container function/method member, escaping `raw_name` and deep-copying `declaration`.
 pub fn memberFn(
     self: *Self,
     raw_name: []const u8,
     declaration: *const FunctionDeclaration,
     visibility: Declaration.Visibility,
-) BuildError!StructDeclaration.Member {
+) BuildError!Container.Member {
     return .{
-        .function = try self.importAs(@FieldType(StructDeclaration.Member, "function"), .{
+        .function = try self.importAs(@FieldType(Container.Member, "function"), .{
             .name = raw(.ident, raw_name),
             .declaration = declaration,
             .visibility = visibility,
@@ -996,7 +994,7 @@ pub fn memberFn(
     };
 }
 
-/// Build a struct `const`/`var` member, escaping `raw_name` and deep-copying expressions.
+/// Build a container `const`/`var` member, escaping `raw_name` and deep-copying expressions.
 pub fn memberDecl(
     self: *Self,
     kind: BindingKind,
@@ -1004,9 +1002,9 @@ pub fn memberDecl(
     type_expression: ?*const Expression,
     value: *const Expression,
     visibility: Declaration.Visibility,
-) BuildError!StructDeclaration.Member {
+) BuildError!Container.Member {
     return .{
-        .declaration = try self.importAs(@FieldType(StructDeclaration.Member, "declaration"), .{
+        .declaration = try self.importAs(@FieldType(Container.Member, "declaration"), .{
             .name = raw(.ident, raw_name),
             .declaration = .{ .kind = kind, .type_expression = type_expression, .value = value },
             .visibility = visibility,
@@ -1084,67 +1082,84 @@ pub fn decl(
     }));
 }
 
-/// Allocate a `StructDeclaration`, validating all member names and deep-copying every member.
+/// Allocate a struct `Container`, validating all member names and deep-copying every member.
 ///
 /// Leaves `backing_type == null`; use `packedStructDecl` for `packed struct(T)`.
 pub fn structDecl(
     self: *Self,
-    members: []const StructDeclaration.Member,
-    layout: StructDeclaration.Layout,
-) BuildError!*const StructDeclaration {
-    return self.box(try self.importAs(
-        StructDeclaration,
-        .{ .layout = layout, .members = members },
-    ));
+    members: []const Container.Member,
+    layout: Container.Layout,
+) BuildError!*const Container {
+    return self.box(try self.importAs(Container, .{
+        .kind = Container.Kind{ .@"struct" = .{ .layout = layout } },
+        .members = members,
+    }));
 }
 
-/// Allocate a `packed struct(backing_type)` `StructDeclaration`, validating spellings and
+/// Allocate a `packed struct(backing_type)` `Container`, validating spellings and
 /// deep-copying `backing_type` and every member into the builder arena.
 ///
 /// Validates `backing_type` and `members` before allocating persistent arena descriptors.
 /// Use `structDecl(members, .@"packed")` when the backing integer should be inferred.
 pub fn packedStructDecl(
     self: *Self,
-    members: []const StructDeclaration.Member,
+    members: []const Container.Member,
     backing_type: *const Expression,
-) BuildError!*const StructDeclaration {
-    return self.box(try self.importAs(StructDeclaration, .{
-        .layout = .@"packed",
-        .backing_type = backing_type,
+) BuildError!*const Container {
+    return self.box(try self.importAs(Container, .{
+        .kind = Container.Kind{ .@"struct" = .{
+            .layout = .@"packed",
+            .backing_type = backing_type.*,
+        } },
         .members = members,
     }));
 }
 
-/// Allocate an `EnumDeclaration`, validating `backing_type`/field names and deep-copying fields.
+/// Allocate an enum `Container`, validating `backing_type`/field names and deep-copying fields.
 pub fn enumDecl(
     self: *Self,
     backing_type: ?[]const u8,
     fields: []const Field,
     non_exhaustive: bool,
-) BuildError!*const EnumDeclaration {
+) BuildError!*const Container {
     if (backing_type) |spelling| {
         try Identifier.validate(spelling);
         if (std.zig.isUnderscore(spelling)) return error.InvalidIdentifier;
     }
     const copied_fields = try self.importAs([]const Field, fields);
-    const copied_backing = if (backing_type) |spelling| try self.dupeOwned(spelling) else null;
-    return self.box(EnumDeclaration{
-        .backing_type = copied_backing,
-        .fields = copied_fields,
-        .non_exhaustive = non_exhaustive,
+    const copied_backing: ?Expression = if (backing_type) |spelling|
+        .{ .identifier = try self.dupeOwned(spelling) }
+    else
+        null;
+    return self.box(Container{
+        .kind = .{ .@"enum" = .{
+            .backing_type = copied_backing,
+            .non_exhaustive = non_exhaustive,
+        } },
+        .members = try self.wrapFields(copied_fields),
     });
 }
 
-/// Allocate a `UnionDeclaration`, validating field names and deep-copying `tag_type` and `fields`.
+/// Allocate a union `Container`, validating field names and deep-copying `tag_type` and `fields`.
 pub fn unionDecl(
     self: *Self,
-    tag_type: UnionDeclaration.TagType,
+    tag_type: Container.UnionTag,
     fields: []const Field,
-) BuildError!*const UnionDeclaration {
-    return self.box(try self.importAs(UnionDeclaration, .{
-        .tag_type = tag_type,
-        .fields = fields,
-    }));
+) BuildError!*const Container {
+    const copied_tag = try self.importAs(Container.UnionTag, tag_type);
+    const copied_fields = try self.importAs([]const Field, fields);
+    return self.box(Container{
+        .kind = .{ .@"union" = copied_tag },
+        .members = try self.wrapFields(copied_fields),
+    });
+}
+
+fn wrapFields(self: *Self, fields: []const Field) AllocError![]const Container.Member {
+    if (fields.len == 0) return &.{};
+    const members = try self.allocator().alloc(Container.Member, fields.len);
+    for (fields, members) |item, *slot| slot.* = .{ .field = item };
+    try self.markOwnedSlice(members);
+    return members;
 }
 
 const RawKind = enum { ident, capture, binding, builtin };

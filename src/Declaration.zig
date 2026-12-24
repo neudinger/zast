@@ -156,8 +156,8 @@ pub fn emitNode(
     );
 }
 
-/// Package-internal helper shared by `StructDeclaration`, `UnionDeclaration`, and
-/// `EnumDeclaration` to emit `[pub] const name = type;` and register it at root.
+/// Package-internal helper used by `Container` to emit `[pub] const name = type;`
+/// and register it at root.
 pub fn emitRootType(
     allocator: std.mem.Allocator,
     context: *AstContext,

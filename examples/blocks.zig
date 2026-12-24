@@ -52,7 +52,7 @@ pub fn main(init: std.process.Init) !void {
             .value = value,
         } }} },
     };
-    const state: zast.StructDeclaration = .{ .members = &.{
+    const state: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
         .{ .field = .{ .name = "value", .type_expression = value_type, .value = .{ .integer_literal = "0" } } },
         .{ .function = .{ .name = "set", .visibility = .public, .declaration = &setter } },
         .{ .function = .{ .name = "store", .declaration = &store } },

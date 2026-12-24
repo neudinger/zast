@@ -64,16 +64,14 @@ const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
 const Block = @import("Block.zig");
+const Container = @import("Container.zig");
 const ControlFlow = @import("ControlFlow.zig");
 const Declaration = @import("Declaration.zig");
 const Diagnostics = @import("Diagnostics.zig");
-const EnumDeclaration = @import("EnumDeclaration.zig");
 const Expression = @import("Expression.zig").Expression;
 const Field = @import("Field.zig");
 const FunctionDeclaration = @import("FunctionDeclaration.zig");
 const Literal = @import("Literal.zig");
-const StructDeclaration = @import("StructDeclaration.zig");
-const UnionDeclaration = @import("UnionDeclaration.zig");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const Diagnostic = Diagnostics.Diagnostic;
@@ -129,8 +127,8 @@ pub const Report = struct {
 
 /// Validate a descriptor graph starting at `target`.
 ///
-/// Accepts `Expression`, `Block`, `Declaration`, `EnumDeclaration`,
-/// `UnionDeclaration`, `StructDeclaration`, `FunctionDeclaration` (by value or
+/// Accepts `Expression`, `Block`, `Declaration`, `Container`,
+/// `FunctionDeclaration` (by value or
 /// single-item pointer; prefer passing `&target` to preserve root pointer
 /// identity on direct self-cycles), or custom root emitters (governed by
 /// `options.opaque_policy`). When `options.declaration_name` is non-null,
@@ -167,9 +165,7 @@ pub fn validate(
     const BaseType = @typeInfo(@TypeOf(target_ptr)).pointer.child;
     _ = switch (BaseType) {
         Declaration,
-        EnumDeclaration,
-        UnionDeclaration,
-        StructDeclaration,
+        Container,
         FunctionDeclaration,
         => try validator.visitValue(target_ptr, 0),
         Expression, Block => if (options.declaration_name != null)
@@ -864,7 +860,7 @@ const Validator = struct {
                 defer self.popPath();
                 slice_metrics.merge(try self.visitValue(&item.value, child_depth), 0);
             },
-            StructDeclaration.Member => switch (item.*) {
+            Container.Member => switch (item.*) {
                 .field => |field| {
                     slice_metrics.merge(try self.visitField(field, index, child_depth), 0);
                 },
@@ -929,9 +925,7 @@ const Validator = struct {
             ControlFlow.If, ControlFlow.While => self.visitIfOrWhile(value, depth),
             ControlFlow.For => self.visitFor(value, depth),
             ControlFlow.Switch => self.visitSwitch(value, depth),
-            EnumDeclaration => self.visitEnum(value, depth),
-            UnionDeclaration => self.visitUnion(value, depth),
-            StructDeclaration => self.visitStruct(value, depth),
+            Container => self.visitContainer(value, depth),
             FunctionDeclaration => self.visitFunction(value, depth),
             else => @compileError("unsupported descriptor type: " ++ @typeName(ValueType)),
         };
@@ -950,51 +944,38 @@ const Validator = struct {
         return metrics;
     }
 
-    fn visitEnum(self: *Validator, decl: EnumDeclaration, depth: usize) CheckError!SubtreeMetrics {
+    fn visitContainer(self: *Validator, desc: Container, depth: usize) CheckError!SubtreeMetrics {
         try self.enterDepth(depth);
-        try self.checkOptName("backing_type", .identifier, decl.backing_type);
-        try descriptor_check.enumBacking(decl.backing_type, decl.non_exhaustive, decl.fields, self);
-        for (decl.fields, 0..) |field, index| {
-            try descriptor_check.enumFieldType(field, index, self);
+        try descriptor_check.container(desc, self);
+        if (desc.kind == .@"enum") {
+            for (desc.members, 0..) |member, index| {
+                if (member == .field) {
+                    try descriptor_check.enumFieldType(member.field, index, self);
+                }
+            }
         }
-        const cost: usize = @as(usize, 1) +
-            @intFromBool(decl.backing_type != null) +
-            @intFromBool(decl.non_exhaustive);
+        const cost: usize = switch (desc.kind) {
+            .@"enum" => |info| @as(usize, 1) + @intFromBool(info.non_exhaustive),
+            .@"struct", .@"union" => 1,
+        };
         var metrics = try self.beginNode(cost);
-        try self.mergeSlice(&metrics, decl.fields, .element, depth);
-        return metrics;
-    }
-
-    fn visitUnion(
-        self: *Validator,
-        decl: UnionDeclaration,
-        depth: usize,
-    ) CheckError!SubtreeMetrics {
-        try self.enterDepth(depth);
-        try descriptor_check.untaggedUnionField(decl.tag_type, decl.fields, self);
-        var metrics = try self.beginNode(1);
-        switch (decl.tag_type) {
-            inline else => |payload, tag| try self.mergeChild(
-                &metrics,
-                "tag_type." ++ @tagName(tag),
-                payload,
-                depth,
-            ),
+        switch (desc.kind) {
+            .@"struct" => |info| {
+                try self.mergeChild(&metrics, "backing_type", info.backing_type, depth);
+            },
+            .@"enum" => |info| {
+                try self.mergeChild(&metrics, "backing_type", info.backing_type, depth);
+            },
+            .@"union" => |tag| switch (tag) {
+                inline else => |payload, tag_name| try self.mergeChild(
+                    &metrics,
+                    "tag_type." ++ @tagName(tag_name),
+                    payload,
+                    depth,
+                ),
+            },
         }
-        try self.mergeSlice(&metrics, decl.fields, .element, depth);
-        return metrics;
-    }
-
-    fn visitStruct(
-        self: *Validator,
-        record: StructDeclaration,
-        depth: usize,
-    ) CheckError!SubtreeMetrics {
-        try self.enterDepth(depth);
-        try descriptor_check.structBacking(record.layout, record.backing_type != null, self);
-        try descriptor_check.structMembers(record.members, self);
-        var metrics = try self.beginNode(1);
-        try self.visitStructFields(&metrics, "", false, record, depth);
+        try self.mergeSlice(&metrics, desc.members, .element, depth);
         return metrics;
     }
 

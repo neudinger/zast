@@ -16,25 +16,31 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !zast.AstConte
     defer context.deinit(allocator);
 
     {
-        var enum_fields: std.ArrayList(zast.Field) = .empty;
+        var enum_members: std.ArrayList(zast.Container.Member) = .empty;
 
-        try enum_fields.append(builder_allocator, .{
+        try enum_members.append(builder_allocator, .{ .field = .{
             .name = "unknown",
-        });
-        try enum_fields.append(builder_allocator, .{
+        } });
+        try enum_members.append(builder_allocator, .{ .field = .{
             .name = "ok",
-        });
+        } });
 
-        const enum_decl: zast.EnumDeclaration = .{ .fields = enum_fields.items };
+        const enum_decl: zast.Container = .{
+            .kind = .{ .@"enum" = .{} },
+            .members = enum_members.items,
+        };
         try context.emitChecked(allocator, &enum_decl, "Status", .public);
     }
 
     {
-        const enum_fields = [_]zast.Field{
-            .{ .name = "unknown" },
-            .{ .name = "ok" },
+        const enum_members = [_]zast.Container.Member{
+            .{ .field = .{ .name = "unknown" } },
+            .{ .field = .{ .name = "ok" } },
         };
-        const enum_decl: zast.EnumDeclaration = .{ .fields = &enum_fields };
+        const enum_decl: zast.Container = .{
+            .kind = .{ .@"enum" = .{} },
+            .members = &enum_members,
+        };
         try context.emitChecked(allocator, &enum_decl, "enumName0", .public);
     }
 
@@ -49,18 +55,18 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !zast.AstConte
             },
         };
 
-        const enum_decl: zast.EnumDeclaration = .{
-            .backing_type = "i16",
-            .fields = &.{
-                .{
+        const enum_decl: zast.Container = .{
+            .kind = .{ .@"enum" = .{ .backing_type = .{ .identifier = "i16" } } },
+            .members = &.{
+                .{ .field = .{
                     .name = "negative",
                     .value = .{ .unary = .{ .operator = .negation, .operand = &literal_one } },
-                },
-                .{ .name = "flag", .value = shifted_value },
-                .{
+                } },
+                .{ .field = .{ .name = "flag", .value = shifted_value } },
+                .{ .field = .{
                     .name = "negative_flag",
                     .value = .{ .unary = .{ .operator = .negation, .operand = &shifted_value } },
-                },
+                } },
             },
         };
 
@@ -68,29 +74,30 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !zast.AstConte
     }
 
     {
-        const enum_decl: zast.EnumDeclaration = .{};
+        const enum_decl: zast.Container = .{ .kind = .{ .@"enum" = .{} } };
         try context.emitChecked(allocator, &enum_decl, "enumName1", .public);
     }
 
     {
-        const enum_decl: zast.EnumDeclaration = .{
-            .fields = &.{
-                .{ .name = "unknown" },
-                .{ .name = "ok" },
+        const enum_decl: zast.Container = .{
+            .kind = .{ .@"enum" = .{} },
+            .members = &.{
+                .{ .field = .{ .name = "unknown" } },
+                .{ .field = .{ .name = "ok" } },
             },
         };
         try context.emitChecked(allocator, &enum_decl, "enumName", .public);
     }
 
     {
-        const union_fields = [_]zast.Field{
-            .{ .name = "none" },
-            .{ .name = "number", .type_expression = .{ .identifier = "u32" } },
-            .{ .name = "boolean", .type_expression = .{ .identifier = "bool" } },
+        const union_members = [_]zast.Container.Member{
+            .{ .field = .{ .name = "none" } },
+            .{ .field = .{ .name = "number", .type_expression = .{ .identifier = "u32" } } },
+            .{ .field = .{ .name = "boolean", .type_expression = .{ .identifier = "bool" } } },
         };
-        const union_decl: zast.UnionDeclaration = .{
-            .tag_type = .inferred,
-            .fields = &union_fields,
+        const union_decl: zast.Container = .{
+            .kind = .{ .@"union" = .inferred },
+            .members = &union_members,
         };
         try context.emitChecked(allocator, &union_decl, "Payload", .public);
     }
@@ -99,20 +106,22 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !zast.AstConte
         if (schema_enum.is_union or schema_enum.underlying_type.base_type != .UByte)
             return error.UnsupportedEnum;
 
-        var enum_fields: std.ArrayList(zast.Field) = .empty;
-        defer enum_fields.deinit(allocator);
+        var enum_members: std.ArrayList(zast.Container.Member) = .empty;
+        defer enum_members.deinit(allocator);
         for (schema_enum.values) |enum_value| {
             const value_spelling = try std.fmt.allocPrint(builder_allocator, "{d}", .{enum_value.value});
-            try enum_fields.append(
+            try enum_members.append(
                 allocator,
-                .{ .name = enum_value.name, .value = .{ .integer_literal = value_spelling } },
+                .{ .field = .{ .name = enum_value.name, .value = .{ .integer_literal = value_spelling } } },
             );
         }
         // No unnamed values remain when all 256 u8 values have names.
-        const enum_decl: zast.EnumDeclaration = .{
-            .backing_type = "u8",
-            .non_exhaustive = schema_enum.values.len < 256,
-            .fields = enum_fields.items,
+        const enum_decl: zast.Container = .{
+            .kind = .{ .@"enum" = .{
+                .backing_type = .{ .identifier = "u8" },
+                .non_exhaustive = schema_enum.values.len < 256,
+            } },
+            .members = enum_members.items,
         };
 
         try context.emitChecked(allocator, &enum_decl, schema_enum.name, .public);
@@ -120,7 +129,7 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !zast.AstConte
 
     for (schema.objects) |object| {
         if (object.is_struct) return error.UnsupportedStructLayout;
-        var struct_members: std.ArrayList(zast.StructDeclaration.Member) = .empty;
+        var struct_members: std.ArrayList(zast.Container.Member) = .empty;
         for (object.fields) |field| {
             if (field.type.base_type != .UInt or field.type.index != -1 or
                 field.optional or field.deprecated or field.required or field.offset64)
@@ -142,7 +151,10 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !zast.AstConte
             .declaration = &method,
             .visibility = .public,
         } });
-        const struct_decl: zast.StructDeclaration = .{ .members = struct_members.items };
+        const struct_decl: zast.Container = .{
+            .kind = .{ .@"struct" = .{} },
+            .members = struct_members.items,
+        };
         const object_name = try zast.Identifier.escape(builder_allocator, object.name);
         try context.emitChecked(allocator, &struct_decl, object_name, .public);
     }

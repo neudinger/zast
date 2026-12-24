@@ -40,7 +40,7 @@ pub fn main(init: std.process.Init) !void {
             .right = &amount,
         } } }} },
     };
-    const handler: zast.StructDeclaration = .{ .members = &.{
+    const handler: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
         .{ .field = .{
             .name = "callback",
             .type_expression = .{ .pointer_type = .{ .child_type = &callback_type, .is_const = true } },

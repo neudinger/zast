@@ -15,15 +15,17 @@ const zast = @import("zast");
 const printDeclaration = @import("support.zig").printDeclaration;
 
 pub fn main(init: std.process.Init) !void {
-    const fields = [_]zast.Field{
-        .{ .name = "unknown", .value = .{ .integer_literal = "0" } },
-        .{ .name = "ok", .value = .{ .integer_literal = "1" } },
-        .{ .name = "warning", .value = .{ .integer_literal = "2" } },
+    const members = [_]zast.Container.Member{
+        .{ .field = .{ .name = "unknown", .value = .{ .integer_literal = "0" } } },
+        .{ .field = .{ .name = "ok", .value = .{ .integer_literal = "1" } } },
+        .{ .field = .{ .name = "warning", .value = .{ .integer_literal = "2" } } },
     };
-    const declaration: zast.EnumDeclaration = .{
-        .backing_type = "u8",
-        .non_exhaustive = true,
-        .fields = &fields,
+    const declaration: zast.Container = .{
+        .kind = .{ .@"enum" = .{
+            .backing_type = .{ .identifier = "u8" },
+            .non_exhaustive = true,
+        } },
+        .members = &members,
     };
     try printDeclaration(init, &declaration, "Status", .public);
 }

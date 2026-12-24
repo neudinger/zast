@@ -486,7 +486,8 @@ test "value if expressions group safely across operators, suffixes, nesting, and
     );
     try expectNamed(
         allocator,
-        zast.StructDeclaration{
+        zast.Container{
+            .kind = .{ .@"struct" = .{} },
             .members = &.{.{ .field = .{ .name = "slot", .type_expression = simple_if.* } }},
         },
         "Holder",

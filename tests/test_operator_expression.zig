@@ -555,22 +555,20 @@ test "TypeExpr annotation paths group lower-precedence operators and preserve no
     const local_type = local_owned.tree.fullVarDecl(local_stmts[0]).?.ast.type_node.unwrap().?;
     try expectGroupedNode(&local_owned.tree, local_type, .merge_error_sets);
 
-    // 2. Container fields (`Field.emit` in `StructDeclaration` and `UnionDeclaration`).
-    var fields: [type_cases.len]zast.Field = undefined;
-    var struct_members: [type_cases.len]zast.StructDeclaration.Member = undefined;
-    for (type_cases, &fields, &struct_members) |case, *field_slot, *member_slot| {
-        field_slot.* = .{ .name = case[0], .type_expression = case[2] };
-        member_slot.* = .{ .field = field_slot.* };
+    // 2. Container fields (`Field.emit` in `Container` struct and union kinds).
+    var container_members: [type_cases.len]zast.Container.Member = undefined;
+    for (type_cases, &container_members) |case, *member_slot| {
+        member_slot.* = .{ .field = .{ .name = case[0], .type_expression = case[2] } };
     }
     var record_owned = try emitNamedTree(
         allocator,
-        zast.StructDeclaration{ .members = &struct_members },
+        zast.Container{ .kind = .{ .@"struct" = .{} }, .members = &container_members },
         "Record",
     );
     defer record_owned.deinit(allocator);
     var choice_owned = try emitNamedTree(
         allocator,
-        zast.UnionDeclaration{ .tag_type = .inferred, .fields = &fields },
+        zast.Container{ .kind = .{ .@"union" = .inferred }, .members = &container_members },
         "Choice",
     );
     defer choice_owned.deinit(allocator);
@@ -734,7 +732,7 @@ test "Expression.Precedence ordering is strictly monotonic across all thirteen t
         try testing.expect(prev_rank < @backingInt(expected_tiers[index]));
     }
 
-    const empty_struct: zast.StructDeclaration = .{};
+    const empty_struct: zast.Container = .{ .kind = .{ .@"struct" = .{} } };
     const tier_samples = [_]struct { Expression, Expression.Precedence }{
         .{ .{ .@"if" = &.{
             .condition = &lhs,

@@ -10,9 +10,9 @@
 //! - Missing token spelling checks without buffer mutation.
 //! - Isolated `u32` and sentinel overflow bounds (`checkedEnd`, `checkedSourceEnd`).
 //! - `ChildNodes` sentinel fill on mid-child failure and sequential child emission.
-//! - Centralized error-set exports (`zast.IndexError`, `ContextError`, `EnumError`,
-//!   `UnionError`, `FunctionError`, `StructError`, `ControlFlowError`, `IdentifierError`,
-//!   `LiteralError`, `ValidationError`, `DescriptorError`, `Error`).
+//! - Centralized error-set exports (`zast.IndexError`, `ContextError`, `ContainerError`,
+//!   `FunctionError`, `ControlFlowError`, `IdentifierError`, `LiteralError`,
+//!   `ValidationError`, `DescriptorError`, `Error`).
 //! - Separate and unified `OwnedAst` cleanup at every injected allocation failure.
 //!
 //! ## Allocation setup
@@ -206,7 +206,9 @@ test "repeat finalization and failed emitChecked/finishOwned enforce lifecycle s
 
     var preflight_failed = try AstContext.init(allocator);
     defer preflight_failed.deinit(allocator);
-    const invalid_enum: zast.EnumDeclaration = .{ .backing_type = null, .non_exhaustive = true };
+    const invalid_enum: zast.Container = .{
+        .kind = .{ .@"enum" = .{ .backing_type = null, .non_exhaustive = true } },
+    };
     try testing.expectError(
         error.MissingBackingType,
         preflight_failed.emitChecked(allocator, invalid_enum, "Status", .public),
@@ -435,16 +437,15 @@ test "centralized error sets expose exact domain members and aliases" {
             "InvalidAstInvariant",
         } },
         .{ zast.DeclarationError, &.{"InvalidComptimeDeclaration"} },
-        .{ zast.EnumError, &.{"MissingBackingType"} },
-        .{ zast.UnionError, &.{"MissingFieldType"} },
         .{ zast.FunctionError, &.{
             "MissingParameterName",
             "InvalidFunctionModifier",
             "UnexpectedFunctionBody",
             "ParameterCountMismatch",
         } },
-        .{ zast.StructError, &.{
+        .{ zast.ContainerError, &.{
             "InvalidComptimeDeclaration",
+            "MissingBackingType",
             "MissingFieldType",
             "NonContiguousFields",
             "UnexpectedBackingType",

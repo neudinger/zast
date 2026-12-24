@@ -32,25 +32,28 @@ test "struct declaration borrows members and supports deferred assignment" {
     const allocator = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var members: std.ArrayList(zast.StructDeclaration.Member) = .empty;
+    var members: std.ArrayList(zast.Container.Member) = .empty;
     try members.append(arena.allocator(), .{ .field = .{
         .name = "count",
         .type_expression = .{ .identifier = "u32" },
     } });
-    const fixed_structure: zast.StructDeclaration = .{ .members = members.items };
+    const fixed_structure: zast.Container = .{
+        .kind = .{ .@"struct" = .{} },
+        .members = members.items,
+    };
     try std.testing.expect(fixed_structure.members.ptr == members.items.ptr);
     members.items[0].field.name = "changed";
     try expectRendered(&fixed_structure, "Generated", "pub const Generated = struct { changed: u32, };");
 
-    var deferred_structure: zast.StructDeclaration = .{};
+    var deferred_structure: zast.Container = .{ .kind = .{ .@"struct" = .{} } };
     deferred_structure.members = members.items;
     try expectRendered(&deferred_structure, "Generated", "pub const Generated = struct { changed: u32, };");
-    const empty_structure: zast.StructDeclaration = .{};
+    const empty_structure: zast.Container = .{ .kind = .{ .@"struct" = .{} } };
     try expectRendered(&empty_structure, "Generated", "pub const Generated = struct {};");
 }
 
 test "empty and zero through three named struct fields render correctly" {
-    const members = [_]zast.StructDeclaration.Member{
+    const members = [_]zast.Container.Member{
         .{ .field = .{ .name = "first", .type_expression = .{ .identifier = "u32" } } },
         .{ .field = .{ .name = "second", .type_expression = .{ .identifier = "u16" } } },
         .{ .field = .{ .name = "third", .type_expression = .{ .identifier = "u8" } } },
@@ -62,7 +65,10 @@ test "empty and zero through three named struct fields render correctly" {
         "pub const Generated = struct { first: u32, second: u16, third: u8, };",
     };
     for (expected_sources, 0..) |expected_source, field_count| {
-        const declaration: zast.StructDeclaration = .{ .members = members[0..field_count] };
+        const declaration: zast.Container = .{
+            .kind = .{ .@"struct" = .{} },
+            .members = members[0..field_count],
+        };
         try expectRendered(&declaration, "Generated", expected_source);
     }
 }
@@ -71,7 +77,7 @@ test "struct fields compose slice and optional pointer types with defaults" {
     const byte_type: zast.Expression = .{ .identifier = "u8" };
     const integer_type: zast.Expression = .{ .identifier = "u32" };
     const pointer_type: zast.Expression = .{ .pointer_type = .{ .child_type = &integer_type, .is_const = true } };
-    const declaration: zast.StructDeclaration = .{ .members = &.{
+    const declaration: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
         .{ .field = .{
             .name = "message",
             .type_expression = .{ .pointer_type = .{
@@ -96,21 +102,24 @@ test "struct fields compose slice and optional pointer types with defaults" {
 }
 
 test "struct layout selects automatic extern or packed headers" {
-    const members = [_]zast.StructDeclaration.Member{.{ .field = .{ .name = "value", .type_expression = .{ .identifier = "u8" } } }};
-    const layouts = [_]zast.StructDeclaration.Layout{ .automatic, .@"extern", .@"packed" };
+    const members = [_]zast.Container.Member{.{ .field = .{ .name = "value", .type_expression = .{ .identifier = "u8" } } }};
+    const layouts = [_]zast.Container.Layout{ .automatic, .@"extern", .@"packed" };
     const expected_sources = [_][:0]const u8{
         "pub const Generated = struct { value: u8, };",
         "pub const Generated = extern struct { value: u8, };",
         "pub const Generated = packed struct { value: u8, };",
     };
     for (layouts, expected_sources) |layout, expected_source| {
-        const declaration: zast.StructDeclaration = .{ .layout = layout, .members = &members };
+        const declaration: zast.Container = .{
+            .kind = .{ .@"struct" = .{ .layout = layout } },
+            .members = &members,
+        };
         try expectRendered(&declaration, "Generated", expected_source);
     }
 }
 
 test "namespace declarations can precede and follow one field group" {
-    const declaration: zast.StructDeclaration = .{ .members = &.{
+    const declaration: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
         .{ .declaration = .{
             .name = "default_count",
             .visibility = .public,
@@ -141,7 +150,7 @@ test "a function before fields still selects the final field comma layout" {
         .return_type = .{ .identifier = "u32" },
         .body = .{ .statements = &.{.{ .return_value = .{ .integer_literal = "1" } }} },
     };
-    const declaration: zast.StructDeclaration = .{ .members = &.{
+    const declaration: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
         .{ .function = .{ .name = "version", .declaration = &function, .visibility = .public } },
         .{ .field = .{ .name = "value", .type_expression = .{ .identifier = "u8" } } },
     } };
@@ -156,7 +165,7 @@ test "a function before fields still selects the final field comma layout" {
 }
 
 const AnonymousStruct = struct {
-    declaration: *const zast.StructDeclaration,
+    declaration: *const zast.Container,
 
     pub fn emit(description: AnonymousStruct, allocator: std.mem.Allocator, context: *zast.AstContext, name: []const u8, visibility: zast.Declaration.Visibility) !void {
         if (visibility == .public) _ = try context.token(allocator, .keyword_pub, null);
@@ -174,7 +183,7 @@ const AnonymousStruct = struct {
 };
 
 test "emitType returns an unregistered struct expression for another construct" {
-    const declaration: zast.StructDeclaration = .{ .members = &.{.{ .field = .{
+    const declaration: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{.{ .field = .{
         .name = "count",
         .type_expression = .{ .identifier = "u32" },
     } }} };
@@ -188,14 +197,14 @@ test "struct errors are rejected before any AST writes even through borrowed ali
         .type_spec = .{ .explicit = .{ .identifier = "u32" } },
     }};
     const method: zast.FunctionDeclaration = .{ .parameters = &parameters };
-    const invalid_structures = [_]zast.StructDeclaration{
-        .{ .members = &.{.{ .field = .{ .name = "missing" } }} },
-        .{ .members = &.{
+    const invalid_structures = [_]zast.Container{
+        .{ .kind = .{ .@"struct" = .{} }, .members = &.{.{ .field = .{ .name = "missing" } }} },
+        .{ .kind = .{ .@"struct" = .{} }, .members = &.{
             .{ .field = .{ .name = "first", .type_expression = .{ .identifier = "u32" } } },
             .{ .declaration = .{ .name = "answer", .declaration = .{ .value = .{ .integer_literal = "42" } } } },
             .{ .field = .{ .name = "second", .type_expression = .{ .identifier = "u32" } } },
         } },
-        .{ .members = &.{.{ .function = .{ .name = "invalid", .declaration = &method } }} },
+        .{ .kind = .{ .@"struct" = .{} }, .members = &.{.{ .function = .{ .name = "invalid", .declaration = &method } }} },
     };
     parameters[0].name = null;
     const expected_errors = [_]anyerror{ error.MissingFieldType, error.NonContiguousFields, error.MissingParameterName };
@@ -214,7 +223,7 @@ test "struct errors are rejected before any AST writes even through borrowed ali
 }
 
 test "struct and field names support escaped Zig identifiers" {
-    const declaration: zast.StructDeclaration = .{ .members = &.{.{ .field = .{
+    const declaration: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{.{ .field = .{
         .name = "@\"error\"",
         .type_expression = .{ .identifier = "u32" },
         .value = .{ .integer_literal = "1" },
@@ -241,11 +250,11 @@ fn allocationScenario(allocator: std.mem.Allocator) !void {
             .{ .return_value = .{ .identifier = "result" } },
         } },
     };
-    const members = [_]zast.StructDeclaration.Member{
+    const members = [_]zast.Container.Member{
         .{ .field = .{ .name = "answer", .type_expression = .{ .identifier = "u32" }, .value = .{ .integer_literal = "65" } } },
         .{ .function = .{ .name = "shift", .declaration = &method, .visibility = .public } },
     };
-    const declaration: zast.StructDeclaration = .{ .members = &members };
+    const declaration: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &members };
     const rendered = try helpers.renderNamedDescription(allocator, &declaration, "Reading", .public);
     defer allocator.free(rendered);
 }
@@ -278,28 +287,31 @@ test "packed structs with explicit backing types match parser and container_decl
     };
 
     const PackedCase = struct {
-        declaration: zast.StructDeclaration,
+        declaration: zast.Container,
         name: []const u8,
         tag: std.zig.Ast.Node.Tag,
         source: [:0]const u8,
     };
     const cases = [_]PackedCase{
         .{
-            .declaration = .{ .layout = .@"packed", .backing_type = word_type },
+            .declaration = .{
+                .kind = .{ .@"struct" = .{ .layout = .@"packed", .backing_type = word_type } },
+            },
             .name = "EmptyWord",
             .tag = .container_decl_arg,
             .source = "pub const EmptyWord = packed struct(u32) {};",
         },
         .{
-            .declaration = .{ .layout = .@"packed", .backing_type = wide_type },
+            .declaration = .{
+                .kind = .{ .@"struct" = .{ .layout = .@"packed", .backing_type = wide_type } },
+            },
             .name = "EmptyWide",
             .tag = .container_decl_arg,
             .source = "pub const EmptyWide = packed struct(u64) {};",
         },
         .{
             .declaration = .{
-                .layout = .@"packed",
-                .backing_type = word_type,
+                .kind = .{ .@"struct" = .{ .layout = .@"packed", .backing_type = word_type } },
                 .members = &.{
                     .{ .field = .{ .name = "version", .type_expression = byte_type } },
                     .{ .field = .{ .name = "flags", .type_expression = byte_type } },
@@ -318,8 +330,7 @@ test "packed structs with explicit backing types match parser and container_decl
         },
         .{
             .declaration = .{
-                .layout = .@"packed",
-                .backing_type = wide_type,
+                .kind = .{ .@"struct" = .{ .layout = .@"packed", .backing_type = wide_type } },
                 .members = &.{
                     .{ .field = .{ .name = "low", .type_expression = word_type } },
                     .{ .field = .{ .name = "high", .type_expression = word_type } },
@@ -344,8 +355,7 @@ test "packed structs with explicit backing types match parser and container_decl
         },
         .{
             .declaration = .{
-                .layout = .@"packed",
-                .backing_type = wide_type,
+                .kind = .{ .@"struct" = .{ .layout = .@"packed", .backing_type = wide_type } },
                 .members = &.{
                     .{ .field = .{ .name = "low", .type_expression = word_type } },
                     .{ .field = .{ .name = "high", .type_expression = word_type } },
@@ -384,9 +394,8 @@ test "packed structs with explicit backing types match parser and container_decl
     }
 
     // Anonymous emitType preserves packed struct(u32) layout as an expression.
-    const anon_packed: zast.StructDeclaration = .{
-        .layout = .@"packed",
-        .backing_type = word_type,
+    const anon_packed: zast.Container = .{
+        .kind = .{ .@"struct" = .{ .layout = .@"packed", .backing_type = word_type } },
         .members = &.{.{ .field = .{ .name = "value", .type_expression = word_type } }},
     };
     var anon_owned = try helpers.emitOwnedDeclaration(
@@ -494,10 +503,9 @@ test "backing_type on automatic or extern structs fails pre-write with Validatio
     const testing = std.testing;
     const word_type: zast.Expression = .{ .identifier = "u32" };
 
-    for ([_]zast.StructDeclaration.Layout{ .automatic, .@"extern" }) |layout| {
-        const invalid: zast.StructDeclaration = .{
-            .layout = layout,
-            .backing_type = word_type,
+    for ([_]zast.Container.Layout{ .automatic, .@"extern" }) |layout| {
+        const invalid: zast.Container = .{
+            .kind = .{ .@"struct" = .{ .layout = layout, .backing_type = word_type } },
             .members = &.{.{ .field = .{ .name = "value", .type_expression = word_type } }},
         };
 

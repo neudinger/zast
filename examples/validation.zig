@@ -95,7 +95,7 @@ pub fn main(init: std.process.Init) !void {
     } };
     const report = try zast.Validation.validate(allocator, &squared, .{}, null);
 
-    const empty_struct: zast.StructDeclaration = .{};
+    const empty_struct: zast.Container = .{ .kind = .{ .@"struct" = .{} } };
     const opaque_alias: zast.Declaration = .{ .value = zast.Expression.fromType(&empty_struct) };
     const opaque_report = try zast.Validation.validate(
         allocator,

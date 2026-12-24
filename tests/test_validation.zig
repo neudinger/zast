@@ -12,8 +12,8 @@
 //! - Token spelling checks across identifiers, bindings, parameters, captures,
 //!   builtins, literals, and `validate_token_spellings = false` opt-out.
 //! - Structural descriptor rules (`UnsupportedPointerQualifier`,
-//!   `UnexpectedEnumFieldType`, `EnumError`, `UnionError`, `StructError`,
-//!   `FunctionError`, `ControlFlowError`).
+//!   `UnexpectedEnumFieldType`, `ContainerError`, `FunctionError`,
+//!   `ControlFlowError`).
 //! - Opaque descriptor handling under `.allow_trusted` vs `.reject`.
 //! - `AstContext.emitChecked` / `emitCheckedWithOptions` untouched-context
 //!   guarantees on preflight failure vs `.failed` poisoning on mid-emission failure.
@@ -30,11 +30,9 @@ const Block = zast.Block;
 const ControlFlow = zast.ControlFlow;
 const Declaration = zast.Declaration;
 const Diagnostics = zast.Diagnostics;
-const EnumDeclaration = zast.EnumDeclaration;
+const Container = zast.Container;
 const Expression = zast.Expression;
 const FunctionDeclaration = zast.FunctionDeclaration;
-const StructDeclaration = zast.StructDeclaration;
-const UnionDeclaration = zast.UnionDeclaration;
 const Validation = zast.Validation;
 const Ast = std.zig.Ast;
 
@@ -481,9 +479,9 @@ test "structural validation covers pointers, enums, unions, structs, functions, 
     }) |ok_ptr| _ = try Validation.validate(allocator, ok_ptr, .{}, null);
 
     try expectValidateFail(
-        EnumDeclaration{
-            .backing_type = "u8",
-            .fields = &.{.{ .name = "bad", .type_expression = byte_type }},
+        Container{
+            .kind = .{ .@"enum" = .{ .backing_type = .{ .identifier = "u8" } } },
+            .members = &.{.{ .field = .{ .name = "bad", .type_expression = byte_type } }},
         },
         .{},
         error.UnexpectedEnumFieldType,
@@ -491,9 +489,9 @@ test "structural validation covers pointers, enums, unions, structs, functions, 
         "fields[0]",
     );
     try expectValidateFail(
-        EnumDeclaration{
-            .backing_type = null,
-            .fields = &.{.{ .name = "ok", .value = .{ .integer_literal = "1" } }},
+        Container{
+            .kind = .{ .@"enum" = .{ .backing_type = null } },
+            .members = &.{.{ .field = .{ .name = "ok", .value = .{ .integer_literal = "1" } } }},
         },
         .{},
         error.MissingBackingType,
@@ -501,21 +499,27 @@ test "structural validation covers pointers, enums, unions, structs, functions, 
         "fields[0]",
     );
     try expectValidateFail(
-        UnionDeclaration{ .tag_type = .untagged, .fields = &.{.{ .name = "empty" }} },
+        Container{
+            .kind = .{ .@"union" = .untagged },
+            .members = &.{.{ .field = .{ .name = "empty" } }},
+        },
         .{},
         error.MissingFieldType,
         .invalid_descriptor,
         "field(\"empty\")",
     );
     try expectValidateFail(
-        StructDeclaration{ .members = &.{
-            .{ .field = .{ .name = "first", .type_expression = byte_type } },
-            .{ .declaration = .{
-                .name = "flag",
-                .declaration = .{ .value = .{ .identifier = "true" } },
-            } },
-            .{ .field = .{ .name = "late", .type_expression = byte_type } },
-        } },
+        Container{
+            .kind = .{ .@"struct" = .{} },
+            .members = &.{
+                .{ .field = .{ .name = "first", .type_expression = byte_type } },
+                .{ .declaration = .{
+                    .name = "flag",
+                    .declaration = .{ .value = .{ .identifier = "true" } },
+                } },
+                .{ .field = .{ .name = "late", .type_expression = byte_type } },
+            },
+        },
         .{},
         error.NonContiguousFields,
         .invalid_descriptor,
@@ -525,10 +529,13 @@ test "structural validation covers pointers, enums, unions, structs, functions, 
     const broken_fn: FunctionDeclaration = .{
         .parameters = &.{.{ .type_spec = .{ .explicit = byte_type } }},
     };
-    const mixed_struct: StructDeclaration = .{ .members = &.{
-        .{ .function = .{ .name = "broken", .declaration = &broken_fn } },
-        .{ .field = .{ .name = "missing" } },
-    } };
+    const mixed_struct: Container = .{
+        .kind = .{ .@"struct" = .{} },
+        .members = &.{
+            .{ .function = .{ .name = "broken", .declaration = &broken_fn } },
+            .{ .field = .{ .name = "missing" } },
+        },
+    };
     var raw_ctx = try AstContext.init(allocator);
     defer raw_ctx.deinit(allocator);
     try testing.expectError(
@@ -581,7 +588,7 @@ test "structural validation covers pointers, enums, unions, structs, functions, 
 
 test "opaque descriptors honor allow_trusted and reject policies" {
     const allocator = testing.allocator;
-    const inner: StructDeclaration = .{};
+    const inner: Container = .{ .kind = .{ .@"struct" = .{} } };
     const opaque_expr = Expression.fromType(&inner);
     const pair: Expression = .{ .array_init = .{ .elements = &.{ opaque_expr, opaque_expr } } };
 

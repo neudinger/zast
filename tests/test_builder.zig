@@ -734,9 +734,9 @@ test "Builder stmtDeclRaw preserves freshName spellings without double-escaping"
 }
 
 fn buildFromMutableStackBuffers(builder: *Builder) !struct {
-    record: *const zast.StructDeclaration,
-    tagged: *const zast.UnionDeclaration,
-    status: *const zast.EnumDeclaration,
+    record: *const zast.Container,
+    tagged: *const zast.Container,
+    status: *const zast.Container,
 } {
     var ident_buf = "alpha".*;
     var field_buf = "value".*;
@@ -782,7 +782,7 @@ fn buildFromMutableStackBuffers(builder: *Builder) !struct {
         .type_expression = stack_type,
         .value = stack_ident,
     };
-    var stack_members = [_]zast.StructDeclaration.Member{
+    var stack_members = [_]zast.Container.Member{
         .{ .field = .{ .name = &field_buf, .type_expression = stack_type, .value = stack_ident } },
         .{ .declaration = .{
             .name = &local_buf,

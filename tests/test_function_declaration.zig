@@ -379,7 +379,9 @@ test "comptime field names determine later parameter types in setters" {
 }
 
 test "try and assignments propagate child emission errors" {
-    const invalid: zast.EnumDeclaration = .{ .backing_type = null, .non_exhaustive = true };
+    const invalid: zast.Container = .{
+        .kind = .{ .@"enum" = .{ .backing_type = null, .non_exhaustive = true } },
+    };
     const invalid_expression = zast.Expression.fromType(&invalid);
     const statements = [_]zast.Block.Statement{
         .{ .expression = .{ .unary = .{ .operator = .@"try", .operand = &invalid_expression } } },
@@ -456,14 +458,17 @@ test "emitNode embeds a method whose prototype and body both use extra data" {
             .{ .return_value = .{ .identifier = "result" } },
         } },
     };
-    const structure: zast.StructDeclaration = .{ .members = &.{
-        .{ .field = .{
-            .name = "answer",
-            .type_expression = .{ .identifier = "u32" },
-            .value = .{ .integer_literal = "65" },
-        } },
-        .{ .function = .{ .name = "read", .declaration = &declaration, .visibility = .public } },
-    } };
+    const structure: zast.Container = .{
+        .kind = .{ .@"struct" = .{} },
+        .members = &.{
+            .{ .field = .{
+                .name = "answer",
+                .type_expression = .{ .identifier = "u32" },
+                .value = .{ .integer_literal = "65" },
+            } },
+            .{ .function = .{ .name = "read", .declaration = &declaration, .visibility = .public } },
+        },
+    };
     try expectRendered(&structure, "Reading",
         \\pub const Reading = struct {
         \\    answer: u32 = 65,
@@ -659,14 +664,14 @@ test "function modifiers emit valid ASTs at root scope and as struct members" {
 
     const struct_cases = [_]struct {
         name: []const u8,
-        declaration: zast.StructDeclaration,
+        declaration: zast.Container,
         tag: std.zig.Ast.Node.Tag,
         extern_members: []const usize = &.{},
         source: [:0]const u8,
     }{
         .{
             .name = "Bridge",
-            .declaration = .{ .members = &.{
+            .declaration = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
                 .{ .field = .{ .name = "seed", .type_expression = word_type } },
                 .{ .function = .{
                     .name = "fast",
@@ -711,7 +716,7 @@ test "function modifiers emit valid ASTs at root scope and as struct members" {
         },
         .{
             .name = "BareBridge",
-            .declaration = .{ .members = &.{
+            .declaration = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
                 .{ .function = .{ .name = "native", .declaration = &bare_extern } },
             } },
             .tag = .container_decl_trailing,
@@ -724,7 +729,7 @@ test "function modifiers emit valid ASTs at root scope and as struct members" {
         },
         .{
             .name = "Mixed",
-            .declaration = .{ .members = &.{
+            .declaration = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
                 .{ .function = .{ .name = "native", .declaration = &bare_extern } },
                 .{ .function = .{
                     .name = "fast",
@@ -1069,7 +1074,8 @@ fn expectNamedHeaderRejected(
 ) !void {
     const allocator = std.testing.allocator;
     const testing = std.testing;
-    const bad_struct: zast.StructDeclaration = .{
+    const bad_struct: zast.Container = .{
+        .kind = .{ .@"struct" = .{} },
         .members = &.{.{ .function = .{ .name = "bad", .declaration = bad_fn } }},
     };
 
@@ -1168,7 +1174,8 @@ test "modifier and parameter errors fail pre-write with Validation and Diagnosti
         const bad_extern: zast.FunctionDeclaration = .{
             .modifier = .{ .@"extern" = bad_lib },
         };
-        const bad_struct: zast.StructDeclaration = .{
+        const bad_struct: zast.Container = .{
+            .kind = .{ .@"struct" = .{} },
             .members = &.{.{ .function = .{ .name = "native", .declaration = &bad_extern } }},
         };
         try helpers.expectValidationRejected(

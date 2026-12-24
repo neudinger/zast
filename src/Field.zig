@@ -25,8 +25,7 @@
 //! ## Usage
 //!
 //! Import this struct with `const Field = @import("zast").Field;`.
-//! The example also uses `EnumDeclaration`, `UnionDeclaration`, and
-//! `StructDeclaration` from `@import("zast")`.
+//! The example also uses `Container` from `@import("zast")`.
 //! Examples assume `AstContext = @import("zast").AstContext`, an `allocator`, and
 //! `var context: AstContext = .{};` with node zero reserved as `.root`.
 //! `AstContext` contains a complete example of finalizing and rendering it.
@@ -34,23 +33,21 @@
 //! ## Example
 //!
 //! ```zig
-//! const status_fields = [_]Field{
-//!     .{ .name = "pending" },
-//!     .{ .name = "ok", .value = .{ .integer_literal = "1" } },
-//! };
-//! const status: EnumDeclaration = .{
-//!     .backing_type = "u8",
-//!     .fields = &status_fields,
+//! const status: Container = .{
+//!     .kind = .{ .@"enum" = .{ .backing_type = .{ .identifier = "u8" } } },
+//!     .members = &.{
+//!         .{ .field = .{ .name = "pending" } },
+//!         .{ .field = .{ .name = "ok", .value = .{ .integer_literal = "1" } } },
+//!     },
 //! };
 //! try status.emit(allocator, &context, "Status", .public);
 //!
-//! const payload_fields = [_]Field{
-//!     .{ .name = "none" },
-//!     .{ .name = "count", .type_expression = .{ .identifier = "u32" } },
-//! };
-//! const payload: UnionDeclaration = .{
-//!     .tag_type = .inferred,
-//!     .fields = &payload_fields,
+//! const payload: Container = .{
+//!     .kind = .{ .@"union" = .inferred },
+//!     .members = &.{
+//!         .{ .field = .{ .name = "none" } },
+//!         .{ .field = .{ .name = "count", .type_expression = .{ .identifier = "u32" } } },
+//!     },
 //! };
 //! try payload.emit(allocator, &context, "Payload", .public);
 //!
@@ -59,7 +56,8 @@
 //!     .type_expression = .{ .identifier = "u32" },
 //!     .value = .{ .integer_literal = "0" },
 //! };
-//! const counter: StructDeclaration = .{
+//! const counter: Container = .{
+//!     .kind = .{ .@"struct" = .{} },
 //!     .members = &.{.{ .field = count }},
 //! };
 //! try counter.emit(allocator, &context, "Counter", .public);

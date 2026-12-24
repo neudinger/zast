@@ -9,14 +9,13 @@ const std = @import("std");
 const errors = @import("errors.zig");
 const token_check = @import("token_check.zig");
 const Block = @import("Block.zig");
+const Container = @import("Container.zig");
 const ControlFlow = @import("ControlFlow.zig");
 const Declaration = @import("Declaration.zig");
 const Expression = @import("Expression.zig").Expression;
 const Field = @import("Field.zig");
 const FunctionDeclaration = @import("FunctionDeclaration.zig");
 const Identifier = @import("Identifier.zig");
-const StructDeclaration = @import("StructDeclaration.zig");
-const UnionDeclaration = @import("UnionDeclaration.zig");
 
 /// One step along a descriptor graph path formatted by `Validation`.
 pub const Segment = union(enum) {
@@ -92,15 +91,14 @@ pub fn stringFieldRole(comptime ParentType: type, comptime field_name: []const u
     if (std.mem.eql(u8, field_name, "else_capture") or std.mem.eql(u8, field_name, "capture")) {
         return .capture;
     }
-    if (std.mem.eql(u8, field_name, "backing_type")) return .identifier;
     if (std.mem.eql(u8, field_name, "name")) return switch (ParentType) {
         ControlFlow.Capture => .capture,
         FunctionDeclaration.Parameter => .parameter,
         Field, Expression.InitializerField, @FieldType(Expression, "field_access") => .identifier,
         @FieldType(Expression, "builtin_call") => .builtin,
         @FieldType(Block.Statement, "declaration"),
-        @FieldType(StructDeclaration.Member, "function"),
-        @FieldType(StructDeclaration.Member, "declaration"),
+        @FieldType(Container.Member, "function"),
+        @FieldType(Container.Member, "declaration"),
         => .binding,
         else => @compileError("unhandled name field on " ++ @typeName(ParentType)),
     };
@@ -185,75 +183,50 @@ pub fn comptimeDeclaration(
     }
 }
 
-/// Reject inferred enums using `non_exhaustive` or explicit field values/`_`.
-pub fn enumBacking(
-    backing_type: ?[]const u8,
-    non_exhaustive: bool,
-    fields: []const Field,
+/// Validate container header rules, field types/contiguity, and member declarations/methods.
+pub fn container(
+    desc: Container,
     sink: anytype,
-) SinkError(@TypeOf(sink), errors.EnumError)!void {
-    if (backing_type != null) return;
-    if (non_exhaustive) return failSlot(sink, "non_exhaustive", error.MissingBackingType);
-    for (fields, 0..) |field, index| {
-        if (field.value != null or std.mem.eql(u8, field.name, "_")) {
-            return sink.fail(&.{.{ .indexed = .{ "fields", index } }}, error.MissingBackingType);
-        }
+) SinkError(@TypeOf(sink), errors.ContainerError)!void {
+    switch (desc.kind) {
+        .@"struct" => |info| if (info.backing_type != null and info.layout != .@"packed") {
+            return failSlot(sink, "backing_type", error.UnexpectedBackingType);
+        },
+        .@"enum" => |info| if (info.backing_type == null and info.non_exhaustive) {
+            return failSlot(sink, "non_exhaustive", error.MissingBackingType);
+        },
+        .@"union" => {},
     }
-}
-
-/// Reject a non-null `type_expression` on an enum field.
-pub fn enumFieldType(
-    field: Field,
-    index: usize,
-    sink: anytype,
-) SinkError(@TypeOf(sink), errors.ValidationError)!void {
-    if (field.type_expression != null) {
-        return sink.fail(&.{.{ .indexed = .{ "fields", index } }}, error.UnexpectedEnumFieldType);
-    }
-}
-
-/// Reject any field missing `type_expression` in an untagged union.
-pub fn untaggedUnionField(
-    tag_type: UnionDeclaration.TagType,
-    fields: []const Field,
-    sink: anytype,
-) SinkError(@TypeOf(sink), errors.UnionError)!void {
-    if (tag_type != .untagged) return;
-    for (fields, 0..) |field, index| {
-        if (field.type_expression == null) {
-            return sink.fail(&.{fieldSegment(field.name, index)}, error.MissingFieldType);
-        }
-    }
-}
-
-/// Reject a struct `backing_type` unless `layout == .@"packed"`.
-pub fn structBacking(
-    layout: StructDeclaration.Layout,
-    has_backing: bool,
-    sink: anytype,
-) SinkError(@TypeOf(sink), errors.StructError)!void {
-    if (has_backing and layout != .@"packed") {
-        return failSlot(sink, "backing_type", error.UnexpectedBackingType);
-    }
-}
-
-/// Check struct field types, field contiguity, and method headers/parameters in order.
-pub fn structMembers(
-    members: []const StructDeclaration.Member,
-    sink: anytype,
-) SinkError(@TypeOf(sink), errors.StructError)!void {
     var fields_seen = false;
     var fields_ended = false;
-    for (members, 0..) |member, index| switch (member) {
+    for (desc.members, 0..) |member, index| switch (member) {
         .field => |field| {
-            if (field.type_expression == null) {
-                return sink.fail(&.{fieldSegment(field.name, index)}, error.MissingFieldType);
-            }
-            if (fields_ended) {
-                return sink.fail(
-                    &.{.{ .indexed = .{ "members", index } }},
-                    error.NonContiguousFields,
-                );
+            switch (desc.kind) {
+                .@"struct" => {
+                    if (field.type_expression == null) {
+                        return sink.fail(
+                            &.{fieldSegment(field.name, index)},
+                            error.MissingFieldType,
+                        );
+                    }
+                    if (fields_ended) {
+                        return sink.fail(
+                            &.{.{ .indexed = .{ "members", index } }},
+                            error.NonContiguousFields,
+                        );
+                    }
+                },
+                .@"union" => |tag| if (tag == .untagged and field.type_expression == null) {
+                    return sink.fail(&.{fieldSegment(field.name, index)}, error.MissingFieldType);
+                },
+                .@"enum" => |info| if (info.backing_type == null and
+                    (field.value != null or std.mem.eql(u8, field.name, "_")))
+                {
+                    return sink.fail(
+                        &.{.{ .indexed = .{ "fields", index } }},
+                        error.MissingBackingType,
+                    );
+                },
             }
             fields_seen = true;
         },
@@ -276,6 +249,17 @@ pub fn structMembers(
             }
         },
     };
+}
+
+/// Reject a non-null `type_expression` on an enum field.
+pub fn enumFieldType(
+    field: Field,
+    index: usize,
+    sink: anytype,
+) SinkError(@TypeOf(sink), errors.ValidationError)!void {
+    if (field.type_expression != null) {
+        return sink.fail(&.{.{ .indexed = .{ "fields", index } }}, error.UnexpectedEnumFieldType);
+    }
 }
 
 /// Validate a function's `modifier`, prototype clauses, and `extern` body compatibility.

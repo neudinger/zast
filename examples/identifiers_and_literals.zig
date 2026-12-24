@@ -33,7 +33,7 @@ fn pubConst(
     name: []const u8,
     type_expression: zast.Expression,
     value: zast.Expression,
-) zast.StructDeclaration.Member {
+) zast.Container.Member {
     return .{ .declaration = .{
         .name = name,
         .visibility = .public,
@@ -97,7 +97,7 @@ pub fn main(init: std.process.Init) !void {
         .child_type = &byte_type,
         .is_const = true,
     } };
-    const token_demo: zast.StructDeclaration = .{ .members = &.{
+    const token_demo: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
         .{ .field = .{
             .name = escaped_const,
             .type_expression = .{ .identifier = "bool" },

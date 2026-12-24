@@ -54,10 +54,13 @@ test "type adapters borrow descriptors and defer emission without root registrat
 
 test "anonymous enum arguments preserve call ranges and register only the enclosing declaration" {
     const allocator = std.testing.allocator;
-    const tags: zast.EnumDeclaration = .{ .backing_type = "u8", .fields = &.{
-        .{ .name = "none", .value = .{ .integer_literal = "0" } },
-        .{ .name = "text", .value = .{ .integer_literal = "1" } },
-    } };
+    const tags: zast.Container = .{
+        .kind = .{ .@"enum" = .{ .backing_type = .{ .identifier = "u8" } } },
+        .members = &.{
+            .{ .field = .{ .name = "none", .value = .{ .integer_literal = "0" } } },
+            .{ .field = .{ .name = "text", .value = .{ .integer_literal = "1" } } },
+        },
+    };
     const standard_library: zast.Expression = .{ .identifier = "std" };
     const array_function: zast.Expression = .{ .field_access = .{ .base = &standard_library, .name = "EnumArray" } };
     const counts: zast.Expression = .{ .call = .{
@@ -101,20 +104,26 @@ test "anonymous enum arguments preserve call ranges and register only the enclos
 
 test "anonymous types compose in union tags, payload fields, pointers and initializers" {
     const allocator = std.testing.allocator;
-    const tags: zast.EnumDeclaration = .{ .backing_type = "u8", .fields = &.{
-        .{ .name = "none", .value = .{ .integer_literal = "0" } },
-        .{ .name = "value", .value = .{ .integer_literal = "1" } },
-    } };
-    const record: zast.StructDeclaration = .{ .members = &.{.{ .field = .{
+    const tags: zast.Container = .{
+        .kind = .{ .@"enum" = .{ .backing_type = .{ .identifier = "u8" } } },
+        .members = &.{
+            .{ .field = .{ .name = "none", .value = .{ .integer_literal = "0" } } },
+            .{ .field = .{ .name = "value", .value = .{ .integer_literal = "1" } } },
+        },
+    };
+    const record: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{.{ .field = .{
         .name = "count",
         .type_expression = .{ .identifier = "u32" },
         .value = .{ .integer_literal = "0" },
     } }} };
     const record_type = zast.Expression.fromType(&record);
-    const payload: zast.UnionDeclaration = .{ .tag_type = .{ .enum_type = zast.Expression.fromType(&tags) }, .fields = &.{
-        .{ .name = "none" },
-        .{ .name = "value", .type_expression = record_type },
-    } };
+    const payload: zast.Container = .{
+        .kind = .{ .@"union" = .{ .enum_type = zast.Expression.fromType(&tags) } },
+        .members = &.{
+            .{ .field = .{ .name = "none" } },
+            .{ .field = .{ .name = "value", .type_expression = record_type } },
+        },
+    };
     const examples = [_]helpers.ExpressionCase{
         .{
             .expression = zast.Expression.fromType(&payload),
@@ -134,7 +143,9 @@ test "anonymous types compose in union tags, payload fields, pointers and initia
 
 test "borrowed function types omit bodies and group before suffix expressions" {
     const allocator = std.testing.allocator;
-    const invalid_body_type: zast.EnumDeclaration = .{ .backing_type = null, .non_exhaustive = true };
+    const invalid_body_type: zast.Container = .{
+        .kind = .{ .@"enum" = .{ .backing_type = null, .non_exhaustive = true } },
+    };
     const callback: zast.FunctionDeclaration = .{
         .parameters = &.{
             .{ .type_spec = .{ .explicit = .{ .identifier = "u32" } } },
@@ -161,7 +172,7 @@ test "borrowed function types omit bodies and group before suffix expressions" {
 
 test "comptime parameters preserve modifiers and nested type nodes in multi-parameter prototypes" {
     const allocator = std.testing.allocator;
-    const options: zast.StructDeclaration = .{ .members = &.{.{ .field = .{
+    const options: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{.{ .field = .{
         .name = "enabled",
         .type_expression = .{ .identifier = "bool" },
     } }} };
@@ -203,9 +214,17 @@ test "comptime parameters preserve modifiers and nested type nodes in multi-para
 
 test "adapted validation and custom child errors propagate through nested declarations" {
     const allocator = std.testing.allocator;
-    const invalid_enum: zast.EnumDeclaration = .{ .backing_type = null, .non_exhaustive = true };
-    const invalid_union: zast.UnionDeclaration = .{ .tag_type = .untagged, .fields = &.{.{ .name = "missing" }} };
-    const invalid_structure: zast.StructDeclaration = .{ .members = &.{.{ .field = .{ .name = "missing" } }} };
+    const invalid_enum: zast.Container = .{
+        .kind = .{ .@"enum" = .{ .backing_type = null, .non_exhaustive = true } },
+    };
+    const invalid_union: zast.Container = .{
+        .kind = .{ .@"union" = .untagged },
+        .members = &.{.{ .field = .{ .name = "missing" } }},
+    };
+    const invalid_structure: zast.Container = .{
+        .kind = .{ .@"struct" = .{} },
+        .members = &.{.{ .field = .{ .name = "missing" } }},
+    };
     const expressions = [_]zast.Expression{
         zast.Expression.fromType(&invalid_enum), zast.Expression.fromType(&invalid_union), zast.Expression.fromType(&invalid_structure),
     };
@@ -231,26 +250,33 @@ test "adapted validation and custom child errors propagate through nested declar
         .return_type = .{ .identifier = "type" },
         .body = .{ .statements = &.{.{ .return_value = zast.Expression.fromType(&rejected) }} },
     };
-    const outer: zast.StructDeclaration = .{ .members = &.{.{ .function = .{ .name = "Factory", .declaration = &factory } }} };
+    const outer: zast.Container = .{
+        .kind = .{ .@"struct" = .{} },
+        .members = &.{.{ .function = .{ .name = "Factory", .declaration = &factory } }},
+    };
     try std.testing.expectError(error.RejectedType, helpers.renderDescription(allocator, &outer));
 }
 
 fn nestedTypeAllocationScenario(allocator: std.mem.Allocator) !void {
-    const options: zast.StructDeclaration = .{ .members = &.{.{ .field = .{
+    const options: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{.{ .field = .{
         .name = "force_defaults",
         .type_expression = .{ .identifier = "bool" },
         .value = .{ .identifier = "false" },
     } }} };
-    const payload: zast.UnionDeclaration = .{ .tag_type = .inferred, .fields = &.{
-        .{ .name = "none" }, .{ .name = "count", .type_expression = .{ .identifier = "u32" } },
-    } };
-    const local: zast.StructDeclaration = .{ .members = &.{.{ .field = .{
+    const payload: zast.Container = .{
+        .kind = .{ .@"union" = .inferred },
+        .members = &.{
+            .{ .field = .{ .name = "none" } },
+            .{ .field = .{ .name = "count", .type_expression = .{ .identifier = "u32" } } },
+        },
+    };
+    const local: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{.{ .field = .{
         .name = "value",
         .type_expression = .{ .identifier = "u32" },
     } }} };
     const capacity: zast.Expression = .{ .identifier = "capacity" };
     const byte_type: zast.Expression = .{ .identifier = "u8" };
-    const storage_type: zast.StructDeclaration = .{ .members = &.{
+    const storage_type: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
         .{ .field = .{ .name = "buffer", .type_expression = .{ .array_type = .{
             .length = &capacity,
             .child_type = &byte_type,
@@ -267,7 +293,7 @@ fn nestedTypeAllocationScenario(allocator: std.mem.Allocator) !void {
             .{ .return_value = zast.Expression.fromType(&storage_type) },
         } },
     };
-    const outer: zast.StructDeclaration = .{ .members = &.{
+    const outer: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
         .{ .declaration = .{ .name = "WriteOptions", .visibility = .public, .declaration = .{ .value = zast.Expression.fromType(&options) } } },
         .{ .declaration = .{ .name = "Payload", .visibility = .public, .declaration = .{ .value = zast.Expression.fromType(&payload) } } },
         .{ .function = .{ .name = "Storage", .visibility = .public, .declaration = &factory } },

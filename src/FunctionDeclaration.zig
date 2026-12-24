@@ -100,10 +100,10 @@
 //! In a fresh context with the imports and allocator described above:
 //!
 //! ```zig
-//! const StructDeclaration = @import("zast").StructDeclaration;
+//! const Container = @import("zast").Container;
 //! const capacity: Expression = .{ .identifier = "capacity" };
 //! const byte_type: Expression = .{ .identifier = "u8" };
-//! const storage_type: StructDeclaration = .{ .members = &.{.{ .field = .{
+//! const storage_type: Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{.{ .field = .{
 //!     .name = "buffer",
 //!     .type_expression = .{ .array_type = .{ .length = &capacity, .child_type = &byte_type } },
 //!     .value = .{ .identifier = "undefined" },
@@ -455,8 +455,7 @@ pub fn emitType(
 /// member. The caller supplies the container header and closing syntax.
 /// Reserve that container's member range before emitting children, since a
 /// prototype or body can append its own data to `context.extra_data`.
-/// `StructDeclaration.Member` and `Container.emitMembers` perform this
-/// attachment; `Container.fields` remains a list of fields only.
+/// `Container.Member` and `Container.emitType` perform this attachment.
 ///
 /// `name` must be a complete Zig identifier spelling; no escaping is performed.
 /// `.public` includes `pub`; `.private` omits it. Pass the context's buffer

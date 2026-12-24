@@ -25,18 +25,21 @@ const zast = @import("zast");
 const printDeclaration = @import("support.zig").printDeclaration;
 
 pub fn main(init: std.process.Init) !void {
-    const tags: zast.EnumDeclaration = .{ .backing_type = "u8", .fields = &.{
-        .{ .name = "none", .value = .{ .integer_literal = "0" } },
-        .{ .name = "text", .value = .{ .integer_literal = "1" } },
-    } };
-    const options: zast.StructDeclaration = .{ .members = &.{.{ .field = .{
+    const tags: zast.Container = .{
+        .kind = .{ .@"enum" = .{ .backing_type = .{ .identifier = "u8" } } },
+        .members = &.{
+            .{ .field = .{ .name = "none", .value = .{ .integer_literal = "0" } } },
+            .{ .field = .{ .name = "text", .value = .{ .integer_literal = "1" } } },
+        },
+    };
+    const options: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{.{ .field = .{
         .name = "enabled",
         .type_expression = .{ .identifier = "bool" },
         .value = .{ .identifier = "false" },
     } }} };
     const capacity: zast.Expression = .{ .identifier = "capacity" };
     const byte_type: zast.Expression = .{ .identifier = "u8" };
-    const storage_type: zast.StructDeclaration = .{ .members = &.{.{ .field = .{
+    const storage_type: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{.{ .field = .{
         .name = "buffer",
         .type_expression = .{ .array_type = .{ .length = &capacity, .child_type = &byte_type } },
         .value = .{ .identifier = "undefined" },
@@ -56,7 +59,7 @@ pub fn main(init: std.process.Init) !void {
         .callee = &array_function,
         .arguments = &.{ zast.Expression.fromType(&tags), .{ .identifier = "u32" } },
     } };
-    const generated: zast.StructDeclaration = .{ .members = &.{
+    const generated: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
         .{ .declaration = .{ .name = "std", .declaration = .{ .value = .{ .builtin_call = .{
             .name = "@import",
             .arguments = &.{.{ .string_literal = "\"std\"" }},

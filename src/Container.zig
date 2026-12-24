@@ -1,186 +1,266 @@
-//! Shared construction of a container body from borrowed member descriptions.
+//! Unified borrowed container description for `struct`, `union`, and `enum` types.
 //!
-//! Prefer `EnumDeclaration`, `UnionDeclaration`, or `StructDeclaration` for validation.
-//! The caller emits the complete header, including any parenthesized argument;
-//! this helper emits `{ members }` and creates the container's node layout.
-//! It does not validate members, emit a semicolon, or register a root declaration.
+//! `Container` models Zig's `container_decl*` and `tagged_union*` AST families
+//! through a single descriptor with `kind` (struct layout/backing type, union
+//! tag form, or enum backing type/exhaustiveness) and an ordered `members` slice
+//! of fields, functions, and `const`/`var` declarations.
 //!
-//! ## Naming and composition
+//! ## Ownership
 //!
-//! `Container` follows Zig's `container_decl*` and `tagged_union*` AST families
-//! for type members. A `Block` belongs to the separate `block*` family and holds
-//! ordered statements and local declarations. Block-structured scoping does not
-//! make these constructs interchangeable; their syntax and node layouts differ.
-//!
-//! A function declaration can be a container member, while its body is a block:
-//!
-//! ```text
-//! Container -> FunctionDeclaration -> Block -> statements
-//! ```
-//!
-//! An if or loop node owns its condition/inputs and branch/body expressions.
-//! Such a body can be a block or a single expression, so it should not use this
-//! member emitter. `Block` handles statements separately.
-//!
-//! `emit` accepts the field list below; `emitMembers` also accepts descriptions
-//! such as `StructDeclaration.Member`, which compose fields and declarations.
-//!
-//! Share node-list allocation and range storage when duplication appears, but
-//! keep each construct's AST tags, punctuation, and validation distinct. Use
-//! `body` as a property name; a universal `Body` builder would still need those
-//! separate rules. This is the project's design choice, not a naming standard.
-//! See [namespaces](https://ziglang.org/documentation/0.17.0/#Namespace)
-//! and [grammar](https://ziglang.org/documentation/0.17.0/#Grammar).
-//!
-//! ## Ownership and errors
-//!
-//! Descriptions borrow their strings and child descriptions until emission ends.
-//! Emission copies spellings into an `AstContext` and allocates its nodes with the
-//! supplied allocator. No description here needs its own `deinit`.
-//!
-//! Allocating emitters may leave partial syntax on failure; discard that output.
-//! Spellings and semantic validity remain the caller's responsibility.
+//! Descriptions borrow their strings, member slices, expressions, and function
+//! descriptions until emission finishes. No per-container `deinit` is needed.
+//! Value literals such as `const status: Container = .{ .kind = .{ .@"enum" = .{} } };`
+//! require no descriptor allocation; arena-backed descriptors can be constructed
+//! via `arena.create(Container)` or `Builder`.
 //!
 //! ## Usage
 //!
-//! Import this struct with `const Container = @import("zast").Container;`.
-//! Examples assume `AstContext = @import("zast").AstContext`, an `allocator`, and
-//! `var context: AstContext = .{};` with node zero reserved as `.root`.
-//! `AstContext` contains a complete example of finalizing and rendering it.
+//! - `emitType` emits an anonymous container type expression without a semicolon
+//!   or root registration.
+//! - `emit` emits `[pub] const name = <type>;` and registers it at the file root.
+//!
+//! Nested types use `Expression.fromType(&nested_container)` inside a `.declaration`
+//! member or field type. Function bodies reuse `Block`, not `Container.members`.
+//!
+//! ## Validation and errors
+//!
+//! `emit` and `emitType` validate the container descriptor via `descriptor_check.container`
+//! before writing any tokens, reporting `ContainerError`:
+//!
+//! - `UnexpectedBackingType`: non-null `backing_type` on a non-`packed` struct.
+//! - `MissingBackingType`: inferred enum with `non_exhaustive = true`, explicit
+//!   field values, or a `_` field.
+//! - `MissingFieldType`: struct or untagged union field with `type_expression == null`.
+//! - `NonContiguousFields`: struct field appearing after a non-field member.
+//! - `InvalidComptimeDeclaration` and `FunctionError`: invalid member declarations
+//!   or method headers/parameters.
 //!
 //! ## Example
 //!
+//! Examples assume imports of `AstContext`, `Container`, and `FunctionDeclaration`,
+//! an `allocator`, and a fresh `context` whose `.root` node is reserved.
+//!
 //! ```zig
-//! const enum_token = try context.token(allocator, .keyword_enum, null);
-//! const enum_body: Container = .{
-//!     .main_token = enum_token,
-//!     .fields = &.{ .{ .name = "unknown" }, .{ .name = "ok" } },
+//! const method: FunctionDeclaration = .{
+//!     .return_type = .{ .identifier = "u32" },
+//!     .body = .{ .statements = &.{.{ .return_value = .{ .integer_literal = "84" } }} },
 //! };
-//! const enum_node = try enum_body.emit(allocator, .plain, &context);
-//! // Attach enum_node to an enclosing construct.
+//! const reading: Container = .{
+//!     .kind = .{ .@"struct" = .{} },
+//!     .members = &.{
+//!         .{ .field = .{
+//!             .name = "answer",
+//!             .type_expression = .{ .identifier = "u32" },
+//!             .value = .{ .integer_literal = "65" },
+//!         } },
+//!         .{ .function = .{
+//!             .name = "answerFunc",
+//!             .declaration = &method,
+//!             .visibility = .public,
+//!         } },
+//!     },
+//! };
+//! try reading.emit(allocator, &context, "Reading", .public);
 //! ```
 //!
 //! ## Expected output
 //!
-//! Formatted expression inside a completed AST (no semicolon):
-//!
 //! ```zig
-//! enum {
-//!     unknown,
-//!     ok,
-//! }
+//! pub const Reading = struct {
+//!     answer: u32 = 65,
+//!     pub fn answerFunc() u32 {
+//!         return 84;
+//!     }
+//! };
 //! ```
 
 const std = @import("std");
+const descriptor_check = @import("descriptor_check.zig");
+const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
 const ChildNodes = @import("ChildNodes.zig");
+const Declaration = @import("Declaration.zig");
+const Expression = @import("Expression.zig").Expression;
 const Field = @import("Field.zig");
-/// Standard AST node and token definitions used by this emitter.
+const FunctionDeclaration = @import("FunctionDeclaration.zig");
+const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
-/// This file is the component struct; descriptions own no allocations.
+const Visibility = Declaration.Visibility;
 const Self = @This();
 
-/// Compile-time selection of the standard AST's container node family.
-pub const Kind = enum {
-    /// An enum, struct, untagged union, or union with a named enum tag.
-    plain,
-    /// A union whose header explicitly uses `enum` to generate its tag type.
-    tagged_union,
+/// Container descriptor validation error set (`errors.ContainerError`).
+pub const Error = errors.ContainerError;
+
+/// Struct header layout. Zig checks whether the selected layout permits each field type.
+pub const Layout = enum {
+    /// `struct { ... }`, using Zig's automatic layout.
+    automatic,
+    /// `extern struct { ... }`, using the target's C ABI layout rules.
+    @"extern",
+    /// `packed struct { ... }` or `packed struct(T) { ... }` when `backing_type` is set.
+    @"packed",
 };
 
-/// Token of the container keyword (`enum`, `union`, or `struct`).
-main_token: Ast.TokenIndex,
-/// Node in this context for a header argument such as `u8` in `enum(u8)` or
-/// `union(enum(u8))`, or `Tag` in `union(Tag)`. Null means no argument node.
-argument_node: ?Ast.Node.Index = null,
-/// Fields emitted by `emit`, in order. `emitMembers` uses its supplied list instead.
-fields: []const Field = &.{},
-/// Optional final field, commonly the non-exhaustive enum catch-all `_`.
-trailing_field: ?Field = null,
+/// Header syntax for a `union` container.
+pub const UnionTag = union(enum) {
+    /// `union { ... }`, without a generated tag enum; every field requires `type_expression`.
+    untagged,
+    /// `union(enum) { ... }`, generating an enum tag with an inferred backing integer.
+    inferred,
+    /// `union(enum(T)) { ... }`, generating an enum tag with explicit integer backing `T`.
+    backing_type: Expression,
+    /// `union(Tag) { ... }`, using an existing enum type expression.
+    enum_type: Expression,
+};
 
-/// Emit braces and fields, returning an unregistered container expression.
-///
-/// - `.plain` covers ordinary containers, including `enum(T)` and `union(Tag)`.
-/// - `.tagged_union` covers `union(enum)` and `union(enum(T))`.
-///
-/// `kind` is comptime-known and must match the already emitted header.
-/// Member slots are reserved before children can grow `extra_data`; node
-/// layouts and trailing-comma variants are selected for the resulting body.
-///
-/// ### Errors
-///
-/// Uses the context's allocator; allocation and child type errors propagate
-/// and may leave partial output.
-pub fn emit(
-    container: Self,
-    allocator: std.mem.Allocator,
-    kind: Kind,
-    context: *AstContext,
-) anyerror!Ast.Node.Index {
-    return container.emitMembers(allocator, kind, container.fields, true, context);
+/// Container kind and header configuration.
+pub const Kind = union(enum) {
+    /// `[extern|packed] struct[(T)] { ... }`.
+    @"struct": struct {
+        /// Struct memory layout, defaulting to `.automatic`.
+        layout: Layout = .automatic,
+        /// Optional backing integer type expression for `packed struct(T)`.
+        backing_type: ?Expression = null,
+    },
+    /// `union`, `union(enum)`, `union(enum(T))`, or `union(Tag)`.
+    @"union": UnionTag,
+    /// `enum[(T)] { ... }`, with optional non-exhaustive `_,` catch-all.
+    @"enum": struct {
+        /// Optional explicit integer backing type expression (`enum(T)`).
+        backing_type: ?Expression = null,
+        /// Append a final `_,` catch-all; requires a non-null `backing_type`.
+        non_exhaustive: bool = false,
+    },
+};
+
+/// Named container member binding a declaration descriptor with its own visibility.
+pub fn Named(comptime Decl: type) type {
+    return struct {
+        /// Complete identifier spelling; not escaped by the emitter.
+        name: []const u8,
+        /// Borrowed declaration description.
+        declaration: Decl,
+        /// Whether to prefix this member with `pub`, independently of the container.
+        visibility: Visibility = .private,
+    };
 }
 
-/// Emit a mixed member list using each description's `emit(allocator, context)`
-/// method, which returns an unregistered node. No runtime type erasure is used.
+/// One borrowed member of a container namespace, emitted in source order.
+pub const Member = union(enum) {
+    /// A container field (struct field, union payload field, or enum tag).
+    field: Field,
+    /// A function in this namespace; an explicit self parameter makes a method.
+    function: Named(*const FunctionDeclaration),
+    /// A namespace `const`/`var` declaration, including nested type aliases.
+    declaration: Named(Declaration),
+
+    /// Emit a member and return its node without root registration.
+    pub fn emit(member: Member, allocator: Allocator, context: *AstContext) !Ast.Node.Index {
+        return switch (member) {
+            .field => |field| field.emit(allocator, context),
+            inline .function, .declaration => |binding| binding.declaration.emitNode(
+                allocator,
+                context,
+                binding.name,
+                binding.visibility,
+            ),
+        };
+    }
+};
+
+/// Container kind (`struct`, `union`, or `enum`) and header options.
+kind: Kind,
+/// Borrowed ordered members. For structs, all `.field` members must be contiguous.
+members: []const Member = &.{},
+
+/// Emit the anonymous container type expression and return its node index.
 ///
-/// The caller emits the header and validates membership/order before calling.
-/// `members` must be an array, array pointer, or slice with elements implementing
-/// `emit(allocator, context) !Ast.Node.Index`. Pass an `ArrayList`'s `.items` slice.
-/// `container.fields` is ignored here; `container.trailing_field` is still appended.
-///
-/// - `trailing_separator` is true when the last member ends in a comma or
-///   semicolon, and false for a function body ending in `}`.
-/// - A `trailing_field` always ends with a comma.
-/// - Empty lists select the empty container layout.
-///
-/// Slots are reserved before child emission, so nested `extra_data` stays out
-/// of the member range.
-///
-/// ### Errors
-///
-/// Allocation and child errors propagate and may leave partial output.
-///
-/// ### Example
-///
-/// With the module's allocator and fresh-context setup, these members are valid
-/// for a struct; this helper does not perform `StructDeclaration`'s validation:
-///
-/// ```zig
-/// const StructDeclaration = @import("zast").StructDeclaration;
-/// const members = [_]StructDeclaration.Member{
-///     .{ .declaration = .{
-///         .name = "default_count",
-///         .declaration = .{ .value = .{ .integer_literal = "0" } },
-///     } },
-///     .{ .field = .{
-///         .name = "count", .type_expression = .{ .identifier = "u32" },
-///         .value = .{ .identifier = "default_count" },
-///     } },
-/// };
-/// const struct_token = try context.token(allocator, .keyword_struct, null);
-/// const container: Container = .{ .main_token = struct_token };
-/// const struct_node = try container.emitMembers(allocator, .plain, &members, true, &context);
-/// // Attach struct_node to an enclosing declaration or type expression.
-/// ```
-///
-/// ### Expected output
-///
-/// Formatted type expression inside a completed AST, without a semicolon:
-///
-/// ```zig
-/// struct {
-///     const default_count = 0;
-///     count: u32 = default_count,
-/// }
-/// ```
-pub fn emitMembers(
-    container: Self,
-    allocator: std.mem.Allocator,
-    kind: Kind,
-    members: anytype,
-    trailing_separator: bool,
-    context: *AstContext,
-) !Ast.Node.Index {
+/// Validates the container descriptor via `descriptor_check.container` before
+/// writing any tokens. No `const Name =`, semicolon, or root registration is emitted.
+/// Allocation or child emission errors may leave partial output.
+pub fn emitType(self: *const Self, allocator: Allocator, context: *AstContext) !Ast.Node.Index {
+    try descriptor_check.container(self.*, descriptor_check.fast_sink);
+    const emit_ctx = context.emitter(allocator);
+    var argument_node: ?Ast.Node.Index = null;
+    var is_tagged_union = false;
+    var non_exhaustive = false;
+
+    const main_token = switch (self.kind) {
+        .@"struct" => |info| struct_blk: {
+            switch (info.layout) {
+                .automatic => {},
+                inline .@"extern", .@"packed" => |layout| try emit_ctx.syntax(
+                    @field(std.zig.Token.Tag, "keyword_" ++ @tagName(layout)),
+                ),
+            }
+            const struct_token = try emit_ctx.token(.keyword_struct, null);
+            argument_node = (try Expression.emitOptionalType(
+                info.backing_type,
+                allocator,
+                context,
+                &.{.l_paren},
+                &.{.r_paren},
+            )).unwrap();
+            break :struct_blk struct_token;
+        },
+        .@"union" => |tag| union_blk: {
+            const union_token = try emit_ctx.token(.keyword_union, null);
+            switch (tag) {
+                .untagged => {},
+                .inferred => {
+                    try emit_ctx.syntaxList(&.{ .l_paren, .keyword_enum, .r_paren });
+                    is_tagged_union = true;
+                },
+                .backing_type => |type_expr| {
+                    try emit_ctx.syntaxList(&.{ .l_paren, .keyword_enum, .l_paren });
+                    argument_node = try type_expr.emit(allocator, context);
+                    try emit_ctx.syntaxList(&.{ .r_paren, .r_paren });
+                    is_tagged_union = true;
+                },
+                .enum_type => |type_expr| {
+                    try emit_ctx.syntax(.l_paren);
+                    const argument = if (type_expr == .type_description)
+                        Expression{ .grouped = &type_expr }
+                    else
+                        type_expr;
+                    argument_node = try argument.emit(allocator, context);
+                    try emit_ctx.syntax(.r_paren);
+                },
+            }
+            break :union_blk union_token;
+        },
+        .@"enum" => |info| enum_blk: {
+            const enum_token = try emit_ctx.token(.keyword_enum, null);
+            argument_node = (try Expression.emitOptionalType(
+                info.backing_type,
+                allocator,
+                context,
+                &.{.l_paren},
+                &.{.r_paren},
+            )).unwrap();
+            non_exhaustive = info.non_exhaustive;
+            break :enum_blk enum_token;
+        },
+    };
+
+    const member_count = self.members.len + @intFromBool(non_exhaustive);
+    const trailing_separator = non_exhaustive or (self.members.len != 0 and
+        switch (self.members[self.members.len - 1]) {
+            .field, .declaration => true,
+            .function => |func| func.declaration.modifier == .@"extern",
+        });
+    const trailing_offset: usize = @intFromBool(trailing_separator);
+    var children = try ChildNodes.init(allocator, context, member_count, 0);
+
+    try emit_ctx.syntax(.l_brace);
+    for (self.members) |member| {
+        children.appendAssumeCapacity(context, try member.emit(allocator, context));
+    }
+    if (non_exhaustive) {
+        children.appendAssumeCapacity(context, try (Field{ .name = "_" }).emit(allocator, context));
+    }
+    try emit_ctx.syntax(.r_brace);
+
     const family = ([2][5]Ast.Node.Tag{
         .{
             .container_decl,              .container_decl_trailing, .container_decl_arg,
@@ -190,35 +270,35 @@ pub fn emitMembers(
             .tagged_union,                   .tagged_union_trailing, .tagged_union_enum_tag,
             .tagged_union_enum_tag_trailing, .tagged_union_two,
         },
-    })[@backingInt(kind)];
-    const emit_ctx = context.emitter(allocator);
-    const member_count = members.len + @intFromBool(container.trailing_field != null);
-    const trailing_offset: usize = @intFromBool(
-        container.trailing_field != null or (members.len != 0 and trailing_separator),
-    );
-    var children = try ChildNodes.init(allocator, context, member_count, 0);
+    })[@intFromBool(is_tagged_union)];
 
-    try emit_ctx.syntax(.l_brace);
-    for (members) |member_description| {
-        children.appendAssumeCapacity(context, try member_description.emit(allocator, context));
-    }
-    if (container.trailing_field) |field_description| {
-        children.appendAssumeCapacity(context, try field_description.emit(allocator, context));
-    }
-    try emit_ctx.syntax(.r_brace);
-
-    if (container.argument_node == null and member_count == 0) {
-        return emit_ctx.addNode(family[4], container.main_token, .{
+    if (argument_node == null and member_count == 0) {
+        return emit_ctx.addNode(family[4], main_token, .{
             .opt_node_and_opt_node = .{ .none, .none },
         });
     }
-    if (container.argument_node) |argument_node| {
+    if (argument_node) |arg| {
         const range_index = try children.appendRange(allocator, context);
-        return emit_ctx.addNode(family[2 + trailing_offset], container.main_token, .{
-            .node_and_extra = .{ argument_node, range_index },
+        return emit_ctx.addNode(family[2 + trailing_offset], main_token, .{
+            .node_and_extra = .{ arg, range_index },
         });
     }
-    return emit_ctx.addNode(family[trailing_offset], container.main_token, .{
+    return emit_ctx.addNode(family[trailing_offset], main_token, .{
         .extra_range = children.range,
     });
+}
+
+/// Emit `[pub] const name = <container>;` and register its root declaration.
+///
+/// Validates the container descriptor before writing the declaration prefix.
+/// `name` must be a complete Zig identifier spelling; reserve `.root` before use.
+pub fn emit(
+    self: *const Self,
+    allocator: Allocator,
+    context: *AstContext,
+    name: []const u8,
+    visibility: Visibility,
+) !void {
+    try descriptor_check.container(self.*, descriptor_check.fast_sink);
+    return Declaration.emitRootType(allocator, context, self, name, visibility);
 }

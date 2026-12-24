@@ -2,15 +2,16 @@
 //!
 //! Define all library error sets here and reference them at each failure site.
 //! The `zast` root module re-exports `IndexError`, `ContextError`, `DeclarationError`,
-//! `EnumError`, `UnionError`, `FunctionError`, `StructError`, `ControlFlowError`,
-//! `IdentifierError`, `LiteralError`, `ValidationError`, `DescriptorError`, and
-//! `Error`, while `AstContext.Error` aliases `ContextError`, `Declaration.Error`
-//! aliases `DeclarationError`, `ControlFlow.Error` aliases `ControlFlowError`,
-//! `Identifier.Error` aliases `IdentifierError`, `Literal.Error` aliases
-//! `LiteralError`, and `Validation.Error` aliases `ValidationError`.
+//! `ContainerError`, `FunctionError`, `ControlFlowError`, `IdentifierError`,
+//! `LiteralError`, `ValidationError`, `DescriptorError`, and `Error`, while
+//! `AstContext.Error` aliases `ContextError`, `Container.Error` aliases
+//! `ContainerError`, `Declaration.Error` aliases `DeclarationError`,
+//! `ControlFlow.Error` aliases `ControlFlowError`, `Identifier.Error` aliases
+//! `IdentifierError`, `Literal.Error` aliases `LiteralError`, and
+//! `Validation.Error` aliases `ValidationError`.
 //!
-//! Descriptor validation errors (`DeclarationError`, `EnumError`, `UnionError`,
-//! `FunctionError`, `StructError`, `ControlFlowError`) are checked before a
+//! Descriptor validation errors (`DeclarationError`, `ContainerError`,
+//! `FunctionError`, `ControlFlowError`) are checked before a
 //! component writes its own syntax, except `FunctionError.ParameterCountMismatch`,
 //! which is reported during emission if the number of emitted typed parameters
 //! differs from the reserved count (leaving partial output).
@@ -50,18 +51,6 @@ pub const DeclarationError = error{
     InvalidComptimeDeclaration,
 };
 
-/// Enum descriptor validation failures reported before enum syntax is emitted.
-pub const EnumError = error{
-    /// Explicit enum values or a non-exhaustive `_` require an explicit backing type.
-    MissingBackingType,
-};
-
-/// Union descriptor validation failures reported before union syntax is emitted.
-pub const UnionError = error{
-    /// An untagged union field has `type_expression == null`.
-    MissingFieldType,
-};
-
 /// Function descriptor validation and parameter-count consistency errors.
 pub const FunctionError = error{
     /// A named function or method definition contains a parameter with `name == null`.
@@ -77,9 +66,11 @@ pub const FunctionError = error{
     ParameterCountMismatch,
 };
 
-/// Struct descriptor validation failures reported before struct syntax is emitted.
-pub const StructError = DeclarationError || FunctionError || error{
-    /// A struct field has `type_expression == null`.
+/// Container descriptor validation failures reported before container syntax is emitted.
+pub const ContainerError = DeclarationError || FunctionError || error{
+    /// Explicit enum values or a non-exhaustive `_` require an explicit backing type.
+    MissingBackingType,
+    /// A struct field or untagged union field has `type_expression == null`.
     MissingFieldType,
     /// A struct field appeared after a non-field member (declaration or function).
     NonContiguousFields,
@@ -136,10 +127,9 @@ pub const ValidationError = error{
     UnexpectedEnumFieldType,
 };
 
-/// Combined descriptor validation errors across declaration, enum, union, function,
-/// struct, and control flow.
-pub const DescriptorError =
-    DeclarationError || EnumError || UnionError || FunctionError || StructError || ControlFlowError;
+/// Combined descriptor validation errors across declaration, container, function,
+/// and control flow.
+pub const DescriptorError = ContainerError || ControlFlowError;
 
 /// Combined non-allocation errors reported across `zast` context, descriptor,
 /// identifier, literal, and validation operations.

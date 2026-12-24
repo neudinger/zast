@@ -22,18 +22,20 @@ pub fn toAst(allocator: std.mem.Allocator, schema: Schema) !std.zig.Ast {
     for (schema.enums) |schema_enum| {
         if (schema_enum.is_union or schema_enum.underlying_type.base_type != .UByte)
             return error.UnsupportedEnumBacking;
-        const fields = try descriptions.alloc(zast.Field, schema_enum.values.len);
-        for (schema_enum.values, fields) |enum_value, *field| {
+        const members = try descriptions.alloc(zast.Container.Member, schema_enum.values.len);
+        for (schema_enum.values, members) |enum_value, *member| {
             const value = std.math.cast(u8, enum_value.value) orelse return error.InvalidEnumValue;
-            field.* = .{
+            member.* = .{ .field = .{
                 .name = try zast.Identifier.escape(descriptions, enum_value.name),
                 .value = try zast.Literal.uint(descriptions, value),
-            };
+            } };
         }
-        const declaration: zast.EnumDeclaration = .{
-            .backing_type = "u8",
-            .non_exhaustive = fields.len < 256,
-            .fields = fields,
+        const declaration: zast.Container = .{
+            .kind = .{ .@"enum" = .{
+                .backing_type = .{ .identifier = "u8" },
+                .non_exhaustive = members.len < 256,
+            } },
+            .members = members,
         };
         const enum_name = try zast.Identifier.escape(descriptions, schema_enum.name);
         try context.emitChecked(allocator, declaration, enum_name, .public);
@@ -41,7 +43,7 @@ pub fn toAst(allocator: std.mem.Allocator, schema: Schema) !std.zig.Ast {
 
     for (schema.objects) |object| {
         if (object.is_struct) return error.UnsupportedObject;
-        const members = try descriptions.alloc(zast.StructDeclaration.Member, object.fields.len);
+        const members = try descriptions.alloc(zast.Container.Member, object.fields.len);
         for (object.fields, members) |field, *member| {
             if (field.type.base_type != .UInt or field.type.index != -1 or
                 field.optional or field.deprecated or field.required or field.offset64)
@@ -54,7 +56,7 @@ pub fn toAst(allocator: std.mem.Allocator, schema: Schema) !std.zig.Ast {
                 .value = try zast.Literal.uint(descriptions, default_value),
             } };
         }
-        const declaration: zast.StructDeclaration = .{ .members = members };
+        const declaration: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = members };
         const object_name = try zast.Identifier.escape(descriptions, object.name);
         try context.emitChecked(allocator, declaration, object_name, .public);
     }
