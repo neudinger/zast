@@ -198,7 +198,7 @@ type, set `non_exhaustive` to false, and omit explicit field values.
 
 ```zig
 const declaration: zast.Container = .{
-    .kind = .{ .@"union" = .{ .tag = .inferred } },
+    .kind = .{ .@"union" = .inferred },
     .members = &.{
         .{ .field = .{ .name = "none" } },
         .{ .field = .{ .name = "number", .type_expression = .{ .identifier = "u32" } } },
@@ -465,7 +465,7 @@ use tokens. Every comment ends with a newline.
 ```zig
 const scalar: zast.Expression = .{ .identifier = "u32" };
 const signature: zast.FunctionDeclaration = .{
-    .parameters = &.{.{ .type_expression = scalar }},
+    .parameters = &.{.{ .type_spec = .{ .explicit = scalar } }},
     .return_type = scalar,
 };
 const prototype = zast.Expression.fromType(&signature);
@@ -575,7 +575,7 @@ const function: zast.FunctionDeclaration = .{
         } },
         .{ .assignment = .{
             .target = .{ .identifier = "result" },
-            .value = .{ .@"try" = &value },
+            .value = .{ .unary = .{ .operator = .@"try", .operand = &value } },
         } },
         .{ .return_value = .{ .identifier = "result" } },
     } },
@@ -821,9 +821,9 @@ pub fn copyTagged(comptime label: anytype, noalias target: anytype, source: anyt
 }
 ```
 
-Run with `zig build run-generics`. Demonstrates `.is_anytype = true` alone and
-combined with `.is_comptime = true` and `.is_noalias = true`, alongside
-`comptime` type parameters and dependent parameter and return types.
+Run with `zig build run-generics`. Demonstrates `.type_spec = .@"anytype"` alone
+and combined with `.qualifier = .@"comptime"` and `.qualifier = .@"noalias"`,
+alongside `comptime` type parameters and dependent parameter and return types.
 
 ## 21. Computational evaluator
 
@@ -904,7 +904,7 @@ pub fn inspectSlots(_: u8, @"error": u8) u8 {
 Run with `zig build run-identifiers-and-literals`. Calls `Identifier`
 (`escape`, `escapeCapture`, `decode`, `validate`, `validateBuiltin`),
 `NameScope` (`reserve`, `reserveRaw`, `contains`, `fresh`), and `Literal`
-(`boolean`, `nullValue`, `undefinedValue`, `uint`, `uintHex`, `int`,
+(`boolean`, `null_value`, `undefined_value`, `uint`, `uintHex`, `int`,
 `bigUintDecimal`, `bigUintHex`, `string`, `char`, and `validate*`) directly
 with a caller-managed arena and borrowed descriptors, without `Builder`.
 
@@ -951,7 +951,7 @@ shared DAG expression reuse (`values[0]`) inside a dynamic loop.
 ```zig
 // report: unique=3 max_depth=2 estimated_nodes=7 opaque=0
 // opaque_trusted: opaque_nodes_seen=1
-// [cycle_detected] declaration("loop") -> value -> negate -> negate
+// [cycle_detected] declaration("loop") -> value -> unary.operand -> unary.operand
 //   detail: cycle detected in descriptor graph
 // [invalid_identifier] declaration("eval") -> body -> statements[0] -> return -> binary.right
 //   detail: invalid Zig identifier or builtin spelling
@@ -967,9 +967,10 @@ pub fn evaluate(wire: u32) u32 {
 }
 ```
 
-Run with `zig build run-validation`. `Validation.validate` and
-`Validation.validateDeclaration` walk borrowed descriptor graphs in
-`O(|V| + |E|)` time and report unique, depth, expanded-node, and opaque-node
+Run with `zig build run-validation`. `Validation.validate` (with optional
+`Options.declaration_name` for named root declarations) walks borrowed
+descriptor graphs in `O(|V| + |E|)` time and reports unique, depth,
+expanded-node, and opaque-node
 metrics. `AstContext.emitCheckedWithOptions` rejects cyclic, malformed,
 depth-limited, node-budget-limited, and `.reject`-policy opaque descriptors
 with owned `Diagnostics.Diagnostic` paths (and `Diagnostics.codeFromError`)

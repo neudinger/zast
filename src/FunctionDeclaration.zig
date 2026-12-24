@@ -2,18 +2,16 @@
 //!
 //! ## Ownership
 //!
-//! `init` allocates only the descriptor; parameter and statement slices are not
-//! copied or owned by it. Use a parent arena, then release the arena after
-//! emission. Parameter names, expression spellings, statements, and recursive
-//! children must remain valid, and borrowed parameter descriptors must remain
-//! unchanged during emission. `ParameterCountMismatch` is reported during
-//! emission if the number of emitted typed parameters differs from the reserved
-//! count; partial output may remain. There is no per-function `deinit`. The
-//! allocator passed to emitters owns the AST buffers and may differ from the
-//! arena allocator used by `init`.
-//! A value literal such as `const function: FunctionDeclaration = .{};` needs no
-//! descriptor allocation. If `init` uses a non-arena allocator, release its
-//! descriptor with that allocator's `destroy` after emission.
+//! Descriptions borrow their strings, parameter slices, return type, and body
+//! until emission finishes; no per-function `deinit` is needed. Parameter names,
+//! expression spellings, statements, and recursive children must remain valid,
+//! and borrowed parameter descriptors must remain unchanged during emission.
+//! `ParameterCountMismatch` is reported during emission if the number of emitted
+//! typed parameters differs from the reserved count; partial output may remain.
+//! Value literals such as `const function: FunctionDeclaration = .{};` need no
+//! descriptor allocation; arena-backed descriptors can be created with
+//! `arena.create(FunctionDeclaration)` or `Builder`. The allocator passed to
+//! emitters owns the AST buffers and may differ from any descriptor arena.
 //!
 //! ## Usage
 //!
@@ -38,27 +36,22 @@
 //! `const FunctionDeclaration = @import("zast").FunctionDeclaration;`.
 //! Import `Expression` as `@import("zast").Expression`; `Block` is
 //! `@import("zast").Block` and exposes the `Statement` union as `Block.Statement`.
-//! Later examples also assume a parent arena's `builder_allocator`. Emission
-//! examples are alternatives in fresh contexts; references to `function_decl`
-//! reuse the descriptor setup below, before its first emission. `AstContext`
-//! shows the complete initialization, rendering, and cleanup.
+//! Emission examples are alternatives in fresh contexts; references to
+//! `function_decl` reuse the descriptor setup below, before its first emission.
+//! `AstContext` shows the complete initialization, rendering, and cleanup.
 //!
 //! ```zig
-//! var arena = std.heap.ArenaAllocator.init(allocator);
-//! defer arena.deinit();
-//! const builder_allocator = arena.allocator();
 //! const parameters = [_]FunctionDeclaration.Parameter{
-//!     .{ .name = "value", .type_expression = .{ .identifier = "u32" } },
+//!     .{ .name = "value", .type_spec = .{ .explicit = .{ .identifier = "u32" } } },
 //! };
 //! const statements = [_]Block.Statement{
 //!     .{ .return_value = .{ .identifier = "value" } },
 //! };
-//! const function_decl = try FunctionDeclaration.init(
-//!     builder_allocator,
-//!     &parameters,
-//!     .{ .identifier = "u32" },
-//!     .{ .statements = &statements },
-//! );
+//! const function_decl: FunctionDeclaration = .{
+//!     .parameters = &parameters,
+//!     .return_type = .{ .identifier = "u32" },
+//!     .body = .{ .statements = &statements },
+//! };
 //! try function_decl.emit(allocator, &context, "identity", .public);
 //! ```
 //!
@@ -78,7 +71,7 @@
 //! ```zig
 //! const Declaration = @import("zast").Declaration;
 //! const signature: FunctionDeclaration = .{
-//!     .parameters = &.{.{ .type_expression = .{ .identifier = "u32" } }},
+//!     .parameters = &.{.{ .type_spec = .{ .explicit = .{ .identifier = "u32" } } }},
 //!     .return_type = .{ .identifier = "u32" },
 //! };
 //! const function_type = Expression.fromType(&signature);
@@ -109,8 +102,11 @@
 //!     .value = .{ .identifier = "undefined" },
 //! } }} };
 //! const storage: FunctionDeclaration = .{
-//!     .parameters = &.{.{ .name = "capacity", .is_comptime = true,
-//!         .type_expression = .{ .identifier = "usize" } }},
+//!     .parameters = &.{.{
+//!         .name = "capacity",
+//!         .qualifier = .@"comptime",
+//!         .type_spec = .{ .explicit = .{ .identifier = "usize" } },
+//!     }},
 //!     .return_type = .{ .identifier = "type" },
 //!     .body = .{ .statements = &.{.{ .return_value = Expression.fromType(&storage_type) }} },
 //! };
@@ -143,8 +139,11 @@
 //!     .callee = &decode_function, .arguments = &.{value_type},
 //! } };
 //! const reader: FunctionDeclaration = .{
-//!     .parameters = &.{.{ .name = "Value", .is_comptime = true,
-//!         .type_expression = .{ .identifier = "type" } }},
+//!     .parameters = &.{.{
+//!         .name = "Value",
+//!         .qualifier = .@"comptime",
+//!         .type_spec = .{ .explicit = .{ .identifier = "type" } },
+//!     }},
 //!     .return_type = .{ .error_union_type = .{
 //!         .error_set = &error_type, .payload_type = &value_type,
 //!     } },
@@ -153,8 +152,10 @@
 //!             .kind = .variable, .type_expression = value_type,
 //!             .value = .{ .identifier = "undefined" },
 //!         } } },
-//!         .{ .assignment = .{ .target = .{ .identifier = "result" },
-//!             .value = .{ .@"try" = &decode_call } } },
+//!         .{ .assignment = .{
+//!             .target = .{ .identifier = "result" },
+//!             .value = .{ .unary = .{ .operator = .@"try", .operand = &decode_call } },
+//!         } },
 //!         .{ .return_value = .{ .identifier = "result" } },
 //!     } },
 //! };
@@ -180,14 +181,18 @@
 //!
 //! ## Generic `anytype` parameters
 //!
-//! Set `.is_anytype = true` with `.type_expression = null` to emit `anytype`
-//! parameters, optionally combined with `.is_comptime = true`. In a fresh context:
+//! Set `.type_spec = .@"anytype"` to emit `anytype` parameters, optionally
+//! combined with `.qualifier = .@"comptime"` or `.@"noalias"`. In a fresh context:
 //!
 //! ```zig
 //! const generic_fn: FunctionDeclaration = .{
 //!     .parameters = &.{
-//!         .{ .name = "T", .is_comptime = true, .type_expression = .{ .identifier = "type" } },
-//!         .{ .name = "value", .is_anytype = true },
+//!         .{
+//!             .name = "T",
+//!             .qualifier = .@"comptime",
+//!             .type_spec = .{ .explicit = .{ .identifier = "type" } },
+//!         },
+//!         .{ .name = "value", .type_spec = .@"anytype" },
 //!     },
 //!     .return_type = .{ .identifier = "T" },
 //!     .body = .{ .statements = &.{.{ .return_value = .{ .identifier = "value" } }} },
@@ -205,10 +210,10 @@
 //!
 //! ## Modifiers, calling conventions, and inferred errors
 //!
-//! Combine `Modifier`, `Parameter.is_noalias`, `alignment`, `calling_convention`,
-//! and `inferred_error_set` on named declarations. `extern` functions emit a
-//! prototype terminated by `;` and require an empty, unlabeled `body`. In a fresh
-//! context:
+//! Combine `Modifier`, `Parameter.qualifier` (`.@"noalias"`), `alignment`,
+//! `calling_convention`, and `inferred_error_set` on named declarations.
+//! `extern` functions emit a prototype terminated by `;` and require an empty,
+//! unlabeled `body`. In a fresh context:
 //!
 //! ```zig
 //! const byte_type: Expression = .{ .identifier = "u8" };
@@ -217,20 +222,20 @@
 //!     .parameters = &.{
 //!         .{
 //!             .name = "dest",
-//!             .is_noalias = true,
-//!             .type_expression = .{ .pointer_type = .{
+//!             .qualifier = .@"noalias",
+//!             .type_spec = .{ .explicit = .{ .pointer_type = .{
 //!                 .child_type = &byte_type,
 //!                 .kind = .{ .many = null },
-//!             } },
+//!             } } },
 //!         },
 //!         .{
 //!             .name = "src",
-//!             .is_noalias = true,
-//!             .type_expression = .{ .pointer_type = .{
+//!             .qualifier = .@"noalias",
+//!             .type_spec = .{ .explicit = .{ .pointer_type = .{
 //!                 .child_type = &byte_type,
 //!                 .kind = .{ .many = null },
 //!                 .is_const = true,
-//!             } },
+//!             } } },
 //!         },
 //!     },
 //!     .calling_convention = .{ .enum_literal = "c" },
@@ -349,8 +354,8 @@ pub const Parameter = struct {
 };
 
 /// Borrowed parameters in source order, defaulting to an empty list.
-/// Reassignable through a mutable descriptor; `init` neither copies nor owns the
-/// slice. Every named definition parameter needs a name, including unused `_`.
+/// The slice is borrowed until emission finishes. Every named definition
+/// parameter needs a name, including unused `_`.
 parameters: []const Parameter = &.{},
 /// Return type description, defaulting to `void`; not inferred from the body.
 /// Child expressions and spellings are borrowed. Zig checks return compatibility.
@@ -377,11 +382,10 @@ calling_convention: ?Expression = null,
 
 /// Validate every parameter in a named definition before writing tokens.
 ///
-/// Checks `MissingParameterName`, `ConflictingParameterModifier`,
-/// `MissingParameterType`, and `ConflictingParameterType` in parameter order.
-/// Repeat this check at emission because a mutable descriptor or borrowed alias
-/// can change parameters after `init`. Unnamed parameters remain valid for
-/// `emitType`, which still validates parameter modifiers and type specifications.
+/// Checks `MissingParameterName` in parameter order (`qualifier` and `type_spec`
+/// validity is enforced statically by Zig's type system). Repeated at emission
+/// because a mutable descriptor or borrowed alias can change parameters between
+/// construction and emission. Unnamed parameters remain valid for `emitType`.
 /// Enclosing containers call this before writing headers.
 pub fn validateParameters(self: *const Self) errors.FunctionError!void {
     for (self.parameters) |param| {
@@ -400,14 +404,12 @@ pub fn validateParameters(self: *const Self) errors.FunctionError!void {
 /// definition or `extern` declaration.
 ///
 /// Pass the context's buffer allocator. Parameter names may be omitted, while
-/// `InvalidFunctionModifier`, `ConflictingParameterModifier`,
-/// `MissingParameterType`, and `ConflictingParameterType` are checked before writes.
+/// `InvalidFunctionModifier` is checked before writes.
 ///
 /// ### Errors
 ///
 /// Reports `InvalidFunctionModifier` when `modifier != .none`, `alignment != null`,
-/// or `inferred_error_set` is `true`, and `ConflictingParameterModifier`,
-/// `MissingParameterType`, or `ConflictingParameterType` before writing tokens.
+/// or `inferred_error_set` is `true` before writing tokens.
 /// `ParameterCountMismatch` is reported during emission if the number of emitted
 /// typed parameters differs from the reserved count; partial output may remain.
 /// Allocation and child type errors propagate and may leave partial output.
@@ -417,7 +419,7 @@ pub fn validateParameters(self: *const Self) errors.FunctionError!void {
 ///
 /// ```zig
 /// const parameters = [_]FunctionDeclaration.Parameter{
-///     .{ .type_expression = .{ .identifier = "u32" } },
+///     .{ .type_spec = .{ .explicit = .{ .identifier = "u32" } } },
 /// };
 /// const function_type: FunctionDeclaration = .{
 ///     .parameters = &parameters,
@@ -458,8 +460,7 @@ pub fn emitType(self: *const Self, allocator: Allocator, context: *AstContext) !
 /// ### Errors
 ///
 /// Header and parameter specifications are checked before AST writes
-/// (`InvalidFunctionModifier`, `UnexpectedFunctionBody`, `MissingParameterName`,
-/// `ConflictingParameterModifier`, `MissingParameterType`, `ConflictingParameterType`);
+/// (`InvalidFunctionModifier`, `UnexpectedFunctionBody`, `MissingParameterName`);
 /// `ParameterCountMismatch` is reported during emission if the number of emitted typed
 /// parameters differs from the reserved count. Mid-emission, allocation, or child type
 /// errors may leave partial output, with no rollback.
@@ -519,8 +520,7 @@ pub fn emitNode(
 /// ### Errors
 ///
 /// Header and parameter specifications are checked before AST writes
-/// (`InvalidFunctionModifier`, `UnexpectedFunctionBody`, `MissingParameterName`,
-/// `ConflictingParameterModifier`, `MissingParameterType`, `ConflictingParameterType`).
+/// (`InvalidFunctionModifier`, `UnexpectedFunctionBody`, `MissingParameterName`).
 /// `ParameterCountMismatch` is reported during emission if the number of emitted typed
 /// parameters differs from the reserved count; mid-emission, allocation, or child type
 /// errors may leave partial output.

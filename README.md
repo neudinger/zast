@@ -329,7 +329,8 @@ deterministic collision-free names via `NameScope` (`reserveName`, `freshName`,
 [Runnable example](examples/validation.zig) · [Related tests](tests/test_validation.zig)
 
 Inspect shared expression DAGs and opaque `Expression.fromType` descriptors with
-`Validation.validate` and `Validation.validateDeclaration`, reject cycles,
+`Validation.validate` (passing `Options.declaration_name` for named root
+declarations), reject cycles,
 malformed spellings, custom `max_depth` / `max_emitted_nodes` limits, and
 `.reject` opaque policies through `AstContext.emitCheckedWithOptions` with
 structured `Diagnostics.Diagnostic` paths and `Diagnostics.codeFromError`
@@ -355,7 +356,7 @@ captureless and capturing `catch`, single-statement `defer`, and block-bodied
 Emit labeled `switch` expressions with multi-item prongs, inclusive ranges,
 value captures, and `continue :label value`, `switch` statements with `inline`
 multi-item prongs and pointer captures (`|*amount|`), labeled `for` and `while`
-loops, labeled block statements, `labeled_continue`, `labeled_break`, and
+loops, labeled block statements, labeled `continue`/`break` statements, and
 `orelse break :label` via `Builder`.
 
 ## 27. Function modifiers and packed struct backing
@@ -379,10 +380,10 @@ Replace its `generate` body with one of the copyable Zig snippets.
 
 ## Ownership and formatting
 
-The Zig snippets use stack descriptions and need no descriptor cleanup. Components
-also provide `init` for descriptions allocated in a parent arena; their fields,
-names, and child expressions remain borrowed. Keep all borrowed data alive
-until emission completes, and release the arena afterwards.
+The Zig snippets use stack descriptions and need no descriptor cleanup.
+Arena-allocated descriptions can be created with `arena.create(T)` or through
+`Builder`; borrowed fields, names, and child expressions remain borrowed until
+emission completes, and the arena can be released afterwards.
 
 AST buffers use the allocator passed to `emit`. Token spelling is copied into
 the context. The renderer formats the finished AST; it does not type-check the

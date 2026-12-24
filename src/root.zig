@@ -72,9 +72,11 @@
 //! | `Declaration` | `InvalidComptimeDeclaration` for invalid `comptime var`/`const` |
 //! | `Container` | Struct/union/enum backing types, field types/contiguity, decls, and methods |
 //! | `FunctionDeclaration` | Modifiers, clauses, `extern` bodies, `noalias`/`comptime`, params |
-//! | `ControlFlow` | `for` counts, stray `else_capture`, invalid branches, and `switch` prongs |
+//! | `ControlFlow` | `for` counts, invalid branches, and `switch` prongs |
 //!
-//! Constructors allocate without validating. All public non-allocation error sets
+//! Borrowed descriptor literals neither allocate nor validate on construction;
+//! `Builder` validates token spellings (and function headers in `Builder.func`)
+//! while cloning into its arena. All public non-allocation error sets
 //! live in `errors.zig` and are re-exported here (`IndexError`, `ContextError`,
 //! `DeclarationError`, `ContainerError`, `FunctionError`, `ControlFlowError`,
 //! `IdentifierError`, `LiteralError`, `ValidationError`, `DescriptorError`,
@@ -82,7 +84,7 @@
 //! inputs without walking the full child graph first, so allocation, child
 //! validation, and mid-emission `ParameterCountMismatch` errors can leave partial
 //! output. `AstContext.emitChecked` and `emitCheckedWithOptions` run preflight
-//! `Validation.validateDeclaration` before mutating the context (leaving `state`
+//! `Validation.validate` before mutating the context (leaving `state`
 //! and buffers untouched on preflight failure) and poison `state` to `.failed`
 //! on mid-emission failure. `finishOwned` and `finish` run zero-allocation
 //! `Validation.validateAstInvariants` before transferring buffers. `Field`

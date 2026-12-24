@@ -37,7 +37,8 @@
 //!
 //! const byte_type: Expression = .{ .identifier = "u8" };
 //! const bytes_alias: Declaration = .{
-//!     .value = .{ .slice_type = .{
+//!     .value = .{ .pointer_type = .{
+//!         .kind = .{ .slice = null },
 //!         .child_type = &byte_type,
 //!         .is_const = true,
 //!     } },

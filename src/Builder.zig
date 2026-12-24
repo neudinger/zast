@@ -32,9 +32,12 @@
 //!   anonymous structs into tagged unions, and reject unknown or missing required fields at
 //!   compile time.
 //! - Universal constructors validate all identifier, builtin, literal, and `extern` library
-//!   spellings before mutating the arena and never auto-escape or double-escape strings. Use
-//!   `escape` / `escapeCapture` for raw names, or `(try builder.string(raw)).string_literal`
-//!   for `extern` library names.
+//!   spellings in one pass while cloning into the arena and never auto-escape or double-escape
+//!   strings. On a validation or allocation failure, the failing descriptor is never registered
+//!   in `owned_ptrs` and no memory leaks, though valid sibling fields cloned earlier in the same
+//!   call remain in the arena until `reset` or `deinit` (avoid looping over invalid external
+//!   inputs on one `Builder` without calling `reset`). Use `escape` / `escapeCapture` for raw
+//!   names, or `(try builder.string(raw)).string_literal` for `extern` library names.
 //! - Ergonomic shorthands (`ident`, `enumLit`, `field`, `stmtDecl`, `param`) escape raw names
 //!   explicitly; `identRaw` and `stmtDeclRaw` validate pre-formatted spellings verbatim.
 //!

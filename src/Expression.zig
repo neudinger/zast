@@ -492,10 +492,15 @@ pub fn emitJump(
 /// ```zig
 /// const literal_one: Expression = .{ .integer_literal = "1" };
 /// const shift_amount: Expression = .{ .integer_literal = "4" };
-/// const shifted_value: Expression = .{
-///     .shift_left = .{ .left = &literal_one, .right = &shift_amount },
-/// };
-/// const negative_flag: Expression = .{ .negate = &shifted_value };
+/// const shifted_value: Expression = .{ .binary = .{
+///     .operator = .shl,
+///     .left = &literal_one,
+///     .right = &shift_amount,
+/// } };
+/// const negative_flag: Expression = .{ .unary = .{
+///     .operator = .negation,
+///     .operand = &shifted_value,
+/// } };
 /// const expression_node = try negative_flag.emit(allocator, &context);
 /// // Attach expression_node to an enclosing construct.
 /// ```
@@ -511,8 +516,9 @@ pub fn emitJump(
 /// ## Binary and unary operators
 ///
 /// General `.binary` and `.unary` expressions cover the operators listed in
-/// `BinaryOperator` and `UnaryOperator` (excluding `orelse`, `catch`, and
-/// `try`, which uses `.@"try"`), inserting parentheses when needed to preserve
+/// `BinaryOperator` and `UnaryOperator` (excluding `catch`, which uses
+/// `.@"catch"`; `orelse` is in `BinaryOperator` and `try` is in `UnaryOperator`),
+/// inserting parentheses when needed to preserve
 /// precedence, associativity, non-chainable comparisons, and mixed bitwise
 /// chains. With the context setup above:
 ///
@@ -566,8 +572,7 @@ pub fn emitJump(
 /// ```
 ///
 /// `.mod` always emits Zig's `%` remainder operator verbatim rather than
-/// rewriting to `@mod` or `@rem`. Legacy `.shift_left`, `.negate`, and
-/// `.address_of` remain equivalent shorthands.
+/// rewriting to `@mod` or `@rem`.
 ///
 /// ## Indexing, slicing, dereference, and unwrap
 ///
@@ -635,8 +640,8 @@ pub fn emitJump(
 /// const c_bytes: Expression = .{ .pointer_type = .{
 ///     .child_type = &byte_type, .kind = .c,
 /// } };
-/// const text: Expression = .{ .slice_type = .{
-///     .child_type = &byte_type, .sentinel = &zero, .is_const = true,
+/// const text: Expression = .{ .pointer_type = .{
+///     .kind = .{ .slice = &zero }, .child_type = &byte_type, .is_const = true,
 /// } };
 /// const failures: Expression = .{ .error_set_type = &.{"Invalid"} };
 /// const result: Expression = .{ .error_union_type = .{
@@ -769,7 +774,8 @@ pub fn emitJump(
 /// ```
 pub const Expression = union(enum) {
     /// One nonnegative Zig integer numeral, such as `42` or `0xff`.
-    /// For `-1`, use `.negate` around `.integer_literal = "1"`.
+    /// For `-1`, use `.unary = .{ .operator = .negation, .operand = ... }`
+    /// around `.integer_literal = "1"`.
     integer_literal: []const u8,
     /// Complete quoted Zig string spelling, e.g. `.string_literal = "\"hello\""`.
     /// Contents are copied verbatim; this does not quote or escape raw text.
@@ -985,9 +991,10 @@ pub const Expression = union(enum) {
 
     /// Zig binary operator connecting two expressions in `Expression.binary`.
     ///
-    /// Variant names match `std.zig.Ast.Node.Tag` one-to-one for the 27
-    /// supported `.node_and_node` binary operators (excluding `orelse` and
-    /// `catch`). Use `precedence` to inspect grouping strength.
+    /// Variant names match `std.zig.Ast.Node.Tag` one-to-one for the 28
+    /// supported `.node_and_node` binary operators (including `orelse`;
+    /// excluding `catch`, which uses `Expression.@"catch"`). Use `precedence`
+    /// to inspect grouping strength.
     pub const BinaryOperator = enum {
         /// Logical OR (`left or right`).
         bool_or,
@@ -1059,8 +1066,8 @@ pub const Expression = union(enum) {
 
     /// Zig value prefix unary operator applied to one expression in `Expression.unary`.
     ///
-    /// Variant names match `std.zig.Ast.Node.Tag` one-to-one for the five
-    /// supported value prefix unary operators; use `.@"try"` for `try`.
+    /// Variant names match `std.zig.Ast.Node.Tag` one-to-one for the six
+    /// supported value prefix unary operators, including `.@"try"` for `try`.
     pub const UnaryOperator = enum {
         /// Arithmetic negation (`-operand`).
         negation,
@@ -1186,7 +1193,7 @@ pub const Expression = union(enum) {
         comparison,
         /// Bitwise operators `&`, `^`, and `|`; mixed left chains are grouped.
         bitwise,
-        /// Bit shifts: `<<`, `<<|`, and `>>` (including legacy `.shift_left`).
+        /// Bit shifts: `<<`, `<<|`, and `>>`.
         shift,
         /// Additive operators `+`, `-`, `+%`, `-%`, `+|`, `-|`, and `++`.
         addition,

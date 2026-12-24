@@ -107,15 +107,16 @@ pub const Capture = struct {
 /// Local `.declaration`, `.@"defer"`, and `.@"errdefer"` statements are rejected
 /// in all branches (forbidden by Zig; wrap them in `.block`). Unbraced `.@"if"`,
 /// `.@"for"`, `.@"while"`, `.@"switch"`, and `.@"comptime"` statements are
-/// permitted in `else_body` (supporting `else if` / `else switch` chains), while
-/// `zast` deliberately rejects them directly in `then_body`, loop `body`,
-/// `comptime`/`defer`/`errdefer`, or `switch` prong bodies (wrap them in `.block`,
-/// or use an expression such as `Expression.@"switch"`).
+/// permitted in `else` branches (`ElseBranch.body` and `For.else_body`,
+/// supporting `else if` / `else switch` chains), while `zast` deliberately
+/// rejects them directly in `then_body`, loop `body`, `comptime`/`defer`/
+/// `errdefer`, or `switch` prong bodies (wrap them in `.block`, or use an
+/// expression such as `Expression.@"switch"`).
 pub const Body = union(enum) {
     /// A braced `{ ... }` statement block; never terminated by a trailing `;`.
     block: Block,
     /// A single borrowed statement (expression, assignment, `return`, `break`,
-    /// `continue`, nested block, or—in `else_body` only—nested control flow).
+    /// `continue`, nested block, or—in `else` branches only—nested control flow).
     statement: *const Block.Statement,
 };
 
