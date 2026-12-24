@@ -195,9 +195,8 @@ pub fn init(
 /// fields may change through a mutable descriptor or through a borrowed alias.
 /// Does not check names, duplicate fields, value expressions, or tag-type validity.
 fn validateFields(self: *const Self) errors.UnionError!void {
-    if (descriptor_check.untaggedUnionField(self.tag_type, self.fields) != null) {
-        return error.MissingFieldType;
-    }
+    const fast = descriptor_check.fast_sink;
+    return descriptor_check.untaggedUnionField(self.tag_type, self.fields, fast);
 }
 
 /// Emit the anonymous union type expression and return its node index.

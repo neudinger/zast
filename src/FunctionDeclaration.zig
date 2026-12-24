@@ -331,7 +331,7 @@ pub const Parameter = struct {
 
     /// Check that this parameter's modifiers and type specification are consistent.
     fn validate(parameter: Parameter) errors.FunctionError!void {
-        return descriptor_check.parameter(parameter, false);
+        return descriptor_check.parameter(parameter, false, descriptor_check.fast_sink);
     }
 
     /// Emit optional `comptime`/`noalias`, `name:`, and `anytype` or the type expression.
@@ -501,7 +501,9 @@ pub fn init(
 /// `emitType`, which still validates parameter modifiers and type specifications.
 /// Enclosing containers call this before writing headers.
 pub fn validateParameters(self: *const Self) errors.FunctionError!void {
-    for (self.parameters) |parameter| try descriptor_check.parameter(parameter, true);
+    for (self.parameters) |param| {
+        try descriptor_check.parameter(param, true, descriptor_check.fast_sink);
+    }
 }
 
 /// Emit `fn (parameters) [callconv(expr)] ReturnType` and return its node.
@@ -687,10 +689,10 @@ fn emitPrototype(
     visibility: Declaration.Visibility,
 ) !Ast.Node.Index {
     const is_named = name != null;
-    try descriptor_check.functionHeader(self, is_named);
+    try descriptor_check.functionHeader(self, is_named, descriptor_check.fast_sink);
     var typed_count: usize = 0;
     for (self.parameters) |parameter| {
-        try descriptor_check.parameter(parameter, is_named);
+        try descriptor_check.parameter(parameter, is_named, descriptor_check.fast_sink);
         if (!parameter.is_anytype) typed_count += 1;
     }
     const emit_ctx = context.emitter(allocator);

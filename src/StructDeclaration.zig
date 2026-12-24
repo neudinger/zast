@@ -261,14 +261,9 @@ pub fn init(
 /// `ConflictingParameterModifier`, `MissingParameterType`, `ConflictingParameterType`;
 /// `ParameterCountMismatch` can occur mid-emission).
 fn validateMembers(self: *const Self) errors.StructError!void {
-    try descriptor_check.structBacking(self.layout, self.backing_type != null);
-    if (descriptor_check.structMembers(self.members)) |issue| return switch (issue) {
-        .missing_field_type => error.MissingFieldType,
-        .non_contiguous_field => error.NonContiguousFields,
-        .comptime_declaration => error.InvalidComptimeDeclaration,
-        .function_header => |info| info.issue.toError(),
-        .function_parameter => |info| info.err,
-    };
+    const fast = descriptor_check.fast_sink;
+    try descriptor_check.structBacking(self.layout, self.backing_type != null, fast);
+    try descriptor_check.structMembers(self.members, fast);
 }
 
 /// Emit `[extern|packed] struct[(T)] { ... }` and return its type node.

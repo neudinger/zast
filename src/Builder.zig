@@ -79,18 +79,15 @@ const LitError = AllocError || Literal.Error;
 const BuildError = AllocError || Identifier.Error || Literal.Error;
 const FreshError = IdentError || errors.IndexError;
 
-const OwnedKey = struct {
-    type_key: usize,
-    addr: usize,
-    len: usize,
-};
-const VisitedMap = std.AutoHashMapUnmanaged(OwnedKey, void);
-const CloneMemo = std.AutoHashMapUnmanaged(OwnedKey, usize);
+const NodeKey = descriptor_check.NodeKey;
+const VisitedMap = std.AutoHashMapUnmanaged(NodeKey, void);
+const CloneMemo = std.AutoHashMapUnmanaged(NodeKey, usize);
 
 const true_expr: Expression = Literal.boolean(true);
 const false_expr: Expression = Literal.boolean(false);
 const null_expr: Expression = Literal.nullValue();
 const undef_expr: Expression = Literal.undefinedValue();
+const void_expr: Expression = .{ .identifier = "void" };
 
 /// Pointer kind selector reused from `Expression.pointer_type`.
 pub const PointerKind = @FieldType(@FieldType(Expression, "pointer_type"), "kind");
@@ -324,7 +321,7 @@ pub fn uintHex(self: *Self, value: anytype) AllocError!*const Expression {
 pub fn int(self: *Self, value: anytype) AllocError!*const Expression {
     const expr = try Literal.int(self.allocator(), value);
     if (expr == .unary) {
-        try self.owned_ptrs.put(self.allocator(), ptrKey(expr.unary.operand), {});
+        try self.owned_ptrs.put(self.allocator(), NodeKey.of(expr.unary.operand), {});
     }
     return self.box(expr);
 }
@@ -371,11 +368,11 @@ pub fn arrayType(
     child_type: *const Expression,
     sentinel: ?*const Expression,
 ) BuildError!*const Expression {
-    return self.box(try self.importOwned(Expression{ .array_type = .{
+    return self.boxExpr(.array_type, .{
         .length = length,
         .child_type = child_type,
         .sentinel = sentinel,
-    } }));
+    });
 }
 
 /// Allocate a pointer type (`*T`, `*const T`, `[*]T`, `[*:s]T`, `[*c]T`, with optional qualifiers).
@@ -384,14 +381,7 @@ pub fn ptrType(
     child_type: *const Expression,
     options: PointerTypeOptions,
 ) BuildError!*const Expression {
-    return self.box(try self.importOwned(Expression{ .pointer_type = .{
-        .child_type = child_type,
-        .kind = options.kind,
-        .is_const = options.is_const,
-        .is_volatile = options.is_volatile,
-        .is_allowzero = options.is_allowzero,
-        .alignment = options.alignment,
-    } }));
+    return self.boxExpr(.pointer_type, merge(.{ .child_type = child_type }, options));
 }
 
 /// Allocate a slice type (`[]T`, `[]const T`, `[:sentinel]T`, with optional qualifiers).
@@ -400,24 +390,17 @@ pub fn sliceType(
     child_type: *const Expression,
     options: SliceTypeOptions,
 ) BuildError!*const Expression {
-    return self.box(try self.importOwned(Expression{ .slice_type = .{
-        .child_type = child_type,
-        .sentinel = options.sentinel,
-        .is_const = options.is_const,
-        .is_volatile = options.is_volatile,
-        .is_allowzero = options.is_allowzero,
-        .alignment = options.alignment,
-    } }));
+    return self.boxExpr(.slice_type, merge(.{ .child_type = child_type }, options));
 }
 
 /// Allocate an optional type `?child_type`.
 pub fn optType(self: *Self, child_type: *const Expression) BuildError!*const Expression {
-    return self.box(try self.importOwned(Expression{ .optional_type = child_type }));
+    return self.boxExpr(.optional_type, child_type);
 }
 
 /// Allocate an inline error set `error{ ... }`, escaping each raw name into the arena.
 pub fn errorSetType(self: *Self, raw_names: []const []const u8) IdentError!*const Expression {
-    for (raw_names) |raw_name| try validateRawName(raw_name);
+    for (raw_names) |raw_name| try descriptor_check.validateRawName(raw_name);
     const names = try self.allocator().alloc([]const u8, raw_names.len);
     for (raw_names, names) |raw_name, *slot| {
         slot.* = try Identifier.escape(self.allocator(), raw_name);
@@ -432,10 +415,10 @@ pub fn errorUnionType(
     error_set: *const Expression,
     payload_type: *const Expression,
 ) BuildError!*const Expression {
-    return self.box(try self.importOwned(Expression{ .error_union_type = .{
+    return self.boxExpr(.error_union_type, .{
         .error_set = error_set,
         .payload_type = payload_type,
-    } }));
+    });
 }
 
 /// Wrap an arena-backed descriptor pointer (`*const StructDeclaration`, etc.) as a type expression.
@@ -453,11 +436,7 @@ pub fn binary(
     left: *const Expression,
     right: *const Expression,
 ) BuildError!*const Expression {
-    return self.box(try self.importOwned(Expression{ .binary = .{
-        .operator = operator,
-        .left = left,
-        .right = right,
-    } }));
+    return self.boxExpr(.binary, .{ .operator = operator, .left = left, .right = right });
 }
 
 /// Allocate a prefix unary expression `op operand` (including `.address_of` for `&operand`).
@@ -466,15 +445,12 @@ pub fn unary(
     operator: Expression.UnaryOperator,
     operand: *const Expression,
 ) BuildError!*const Expression {
-    return self.box(try self.importOwned(Expression{ .unary = .{
-        .operator = operator,
-        .operand = operand,
-    } }));
+    return self.boxExpr(.unary, .{ .operator = operator, .operand = operand });
 }
 
 /// Allocate an explicitly parenthesized `(inner)` expression.
 pub fn grouped(self: *Self, inner: *const Expression) BuildError!*const Expression {
-    return self.box(try self.importOwned(Expression{ .grouped = inner }));
+    return self.boxExpr(.grouped, inner);
 }
 
 /// Allocate a field access `base.name`, escaping `raw_name` into the arena.
@@ -483,12 +459,7 @@ pub fn field(
     base: *const Expression,
     raw_name: []const u8,
 ) BuildError!*const Expression {
-    try self.validateSingle(base);
-    const escaped = try Identifier.escape(self.allocator(), raw_name);
-    return self.box(Expression{ .field_access = .{
-        .base = try self.cloneSingle(base),
-        .name = escaped,
-    } });
+    return self.boxExpr(.field_access, .{ .base = base, .name = raw(.ident, raw_name) });
 }
 
 /// Allocate an array or slice index expression `base[index_expr]`.
@@ -497,10 +468,7 @@ pub fn index(
     base: *const Expression,
     index_expr: *const Expression,
 ) BuildError!*const Expression {
-    return self.box(try self.importOwned(Expression{ .array_access = .{
-        .base = base,
-        .index = index_expr,
-    } }));
+    return self.boxExpr(.array_access, .{ .base = base, .index = index_expr });
 }
 
 /// Allocate a sub-slice expression `base[start..]`, `base[start..end]`, or `base[start..end :s]`.
@@ -510,27 +478,22 @@ pub fn slice(
     start: *const Expression,
     options: SliceOptions,
 ) BuildError!*const Expression {
-    return self.box(try self.importOwned(Expression{ .slice = .{
-        .base = base,
-        .start = start,
-        .end = options.end,
-        .sentinel = options.sentinel,
-    } }));
+    return self.boxExpr(.slice, merge(.{ .base = base, .start = start }, options));
 }
 
 /// Allocate a pointer dereference `base.*`.
 pub fn deref(self: *Self, base: *const Expression) BuildError!*const Expression {
-    return self.box(try self.importOwned(Expression{ .deref = base }));
+    return self.boxExpr(.deref, base);
 }
 
 /// Allocate an optional unwrap `base.?`.
 pub fn unwrap(self: *Self, base: *const Expression) BuildError!*const Expression {
-    return self.box(try self.importOwned(Expression{ .unwrap_optional = base }));
+    return self.boxExpr(.unwrap_optional, base);
 }
 
 /// Allocate an error propagation expression `try operand`.
 pub fn tryExpr(self: *Self, operand: *const Expression) BuildError!*const Expression {
-    return self.box(try self.importOwned(Expression{ .@"try" = operand }));
+    return self.boxExpr(.@"try", operand);
 }
 
 /// Allocate a function or method call `callee(arguments...)`, deep-copying `arguments`.
@@ -539,13 +502,7 @@ pub fn call(
     callee: *const Expression,
     arguments: []const *const Expression,
 ) BuildError!*const Expression {
-    try self.validateSingle(.{ callee, arguments });
-    var memo: CloneMemo = .empty;
-    defer memo.deinit(self.arena.child_allocator);
-    return self.box(Expression{ .call = .{
-        .callee = try self.cloneValue(callee, &memo),
-        .arguments = try self.copyExprsWithMemo(arguments, &memo),
-    } });
+    return self.boxExpr(.call, .{ .callee = callee, .arguments = arguments });
 }
 
 /// Validate `builtin_name` via `Identifier.validateBuiltin` and allocate `@builtin(args...)`.
@@ -554,14 +511,10 @@ pub fn builtinCall(
     builtin_name: []const u8,
     arguments: []const *const Expression,
 ) BuildError!*const Expression {
-    try Identifier.validateBuiltin(builtin_name);
-    try self.validateSingle(arguments);
-    var memo: CloneMemo = .empty;
-    defer memo.deinit(self.arena.child_allocator);
-    return self.box(Expression{ .builtin_call = .{
-        .name = try self.dupeOwned(builtin_name),
-        .arguments = try self.copyExprsWithMemo(arguments, &memo),
-    } });
+    return self.boxExpr(.builtin_call, .{
+        .name = raw(.builtin, builtin_name),
+        .arguments = arguments,
+    });
 }
 
 /// Allocate a named struct initializer `.{ .field = value }` or `Type{ ... }`.
@@ -572,29 +525,7 @@ pub fn structInit(
     fields: []const StructInitField,
     options: InitOptions,
 ) BuildError!*const Expression {
-    var seen: VisitedMap = .empty;
-    defer seen.deinit(self.arena.child_allocator);
-    try self.validateValue(options.type_expression, &seen);
-    for (fields) |entry| {
-        try validateRawName(entry.name);
-        try self.validateValue(entry.value, &seen);
-    }
-
-    var memo: CloneMemo = .empty;
-    defer memo.deinit(self.arena.child_allocator);
-    const copied = try self.allocator().alloc(Expression.InitializerField, fields.len);
-    for (fields, copied) |entry, *slot| {
-        slot.* = .{
-            .name = try Identifier.escape(self.allocator(), entry.name),
-            .value = try self.cloneExprValueWithMemo(entry.value, &memo),
-        };
-    }
-    try self.markOwnedSlice(copied);
-    return self.box(Expression{ .struct_init = .{
-        .type_expression = try self.cloneValue(options.type_expression, &memo),
-        .fields = copied,
-        .trailing_comma = options.trailing_comma,
-    } });
+    return self.boxExpr(.struct_init, merge(.{ .fields = fields }, options));
 }
 
 /// Allocate a positional array/tuple initializer `.{ a, b }` or `[2]u8{ a, b }`.
@@ -605,14 +536,7 @@ pub fn arrayInit(
     elements: []const *const Expression,
     options: InitOptions,
 ) BuildError!*const Expression {
-    try self.validateSingle(.{ options.type_expression, elements });
-    var memo: CloneMemo = .empty;
-    defer memo.deinit(self.arena.child_allocator);
-    return self.box(Expression{ .array_init = .{
-        .type_expression = try self.cloneValue(options.type_expression, &memo),
-        .elements = try self.copyExprsWithMemo(elements, &memo),
-        .trailing_comma = options.trailing_comma,
-    } });
+    return self.boxExpr(.array_init, merge(.{ .elements = elements }, options));
 }
 
 /// Allocate a value-producing conditional `if (cond) then_expr else else_expr`.
@@ -623,17 +547,13 @@ pub fn ifExpr(
     else_expression: *const Expression,
     options: IfExprOptions,
 ) BuildError!*const Expression {
-    if (options.payload_capture) |cap| try validateRawName(cap.name);
-    if (options.else_capture) |name| try validateRawName(name);
-    try self.validateSingle(.{ condition, then_expression, else_expression });
-    const node = try self.box(try self.cloneSingle(ControlFlow.IfExpression{
+    return self.boxExpr(.@"if", .{
         .condition = condition,
-        .payload_capture = try self.escapeOptCapture(options.payload_capture),
+        .payload_capture = rawCap(options.payload_capture),
         .then_expression = then_expression,
-        .else_capture = try self.escapeOptName(options.else_capture, true),
+        .else_capture = rawOpt(.capture, options.else_capture),
         .else_expression = else_expression,
-    }));
-    return self.box(Expression{ .@"if" = node });
+    });
 }
 
 /// Allocate `left orelse right`, deep-copying operands into the arena.
@@ -642,10 +562,7 @@ pub fn orelseExpr(
     left: *const Expression,
     right: *const Expression,
 ) BuildError!*const Expression {
-    return self.box(try self.importOwned(Expression{ .@"orelse" = .{
-        .left = left,
-        .right = right,
-    } }));
+    return self.boxExpr(.@"orelse", .{ .left = left, .right = right });
 }
 
 /// Allocate `left catch [|capture|] right`, escaping `raw_capture` when non-null.
@@ -655,28 +572,26 @@ pub fn catchExpr(
     raw_capture: ?[]const u8,
     right: *const Expression,
 ) BuildError!*const Expression {
-    if (raw_capture) |name| try validateRawName(name);
-    try self.validateSingle(.{ left, right });
-    return self.box(try self.cloneSingle(Expression{ .@"catch" = .{
+    return self.boxExpr(.@"catch", .{
         .left = left,
-        .capture = try self.escapeOptName(raw_capture, true),
+        .capture = rawOpt(.capture, raw_capture),
         .right = right,
-    } }));
+    });
 }
 
 /// Allocate `comptime operand`, deep-copying `operand` into the arena.
 pub fn comptimeExpr(self: *Self, operand: *const Expression) BuildError!*const Expression {
-    return self.box(Expression{ .@"comptime" = try self.importOwned(operand) });
+    return self.boxExpr(.@"comptime", operand);
 }
 
 /// Allocate a block expression `[label:] { ... }` from `body`, deep-copying into the arena.
 pub fn blockExpr(self: *Self, body: *const Block) BuildError!*const Expression {
-    return self.box(Expression{ .block = try self.importOwned(body) });
+    return self.boxExpr(.block, body);
 }
 
 /// Allocate `return [value]` as a `noreturn` expression, deep-copying `value` into the arena.
 pub fn returnExpr(self: *Self, value: ?*const Expression) BuildError!*const Expression {
-    return self.box(Expression{ .@"return" = try self.importOwned(value) });
+    return self.boxExpr(.@"return", value);
 }
 
 /// Allocate `break [:label] [value]` as a `noreturn` expression, escaping `raw_label`.
@@ -685,7 +600,7 @@ pub fn breakExpr(
     raw_label: ?[]const u8,
     value: ?*const Expression,
 ) BuildError!*const Expression {
-    return self.jumpExpr(.@"break", raw_label, value);
+    return self.boxExpr(.@"break", .{ .label = rawOpt(.ident, raw_label), .value = value });
 }
 
 /// Allocate `continue [:label] [value]` as a `noreturn` expression, escaping `raw_label`.
@@ -694,22 +609,7 @@ pub fn continueExpr(
     raw_label: ?[]const u8,
     value: ?*const Expression,
 ) BuildError!*const Expression {
-    return self.jumpExpr(.@"continue", raw_label, value);
-}
-
-fn jumpExpr(
-    self: *Self,
-    comptime tag: std.meta.Tag(Expression),
-    raw_label: ?[]const u8,
-    value: ?*const Expression,
-) BuildError!*const Expression {
-    if (raw_label) |name| try validateRawName(name);
-    const copied_val = try self.importOptExprValue(value);
-    const jmp = try self.box(Block.Jump{
-        .label = try self.escapeOptName(raw_label, false),
-        .value = copied_val,
-    });
-    return self.box(@unionInit(Expression, @tagName(tag), jmp));
+    return self.boxExpr(.@"continue", .{ .label = rawOpt(.ident, raw_label), .value = value });
 }
 
 /// Build a `ControlFlow.SwitchCaseItem.expression` item, deep-copying into the arena.
@@ -717,7 +617,7 @@ pub fn switchItemExpr(
     self: *Self,
     expression: *const Expression,
 ) BuildError!ControlFlow.SwitchCaseItem {
-    return .{ .expression = try self.importExprValue(expression) };
+    return .{ .expression = try self.importAs(Expression, expression) };
 }
 
 /// Build a `ControlFlow.SwitchCaseItem.range` (`start...end`), deep-copying bounds.
@@ -726,8 +626,12 @@ pub fn switchItemRange(
     start: *const Expression,
     end: *const Expression,
 ) BuildError!ControlFlow.SwitchCaseItem {
-    const first, const second = try self.importExprPair(start, end);
-    return .{ .range = .{ .start = first, .end = second } };
+    return .{
+        .range = try self.importAs(@FieldType(ControlFlow.SwitchCaseItem, "range"), .{
+            .start = start,
+            .end = end,
+        }),
+    };
 }
 
 /// Build a match `ControlFlow.SwitchProng`, deep-copying items/body and escaping capture.
@@ -737,7 +641,11 @@ pub fn switchProng(
     body: ControlFlow.Body,
     options: SwitchProngOptions,
 ) BuildError!ControlFlow.SwitchProng {
-    return self.buildSwitchProng(false, items, body, options);
+    return self.importAs(ControlFlow.SwitchProng, merge(.{
+        .items = items,
+        .capture = rawCap(options.capture),
+        .body = body,
+    }, options));
 }
 
 /// Build an `else` `ControlFlow.SwitchProng`, deep-copying `body` and escaping capture.
@@ -746,25 +654,11 @@ pub fn switchElse(
     body: ControlFlow.Body,
     options: SwitchProngOptions,
 ) BuildError!ControlFlow.SwitchProng {
-    return self.buildSwitchProng(true, &.{}, body, options);
-}
-
-fn buildSwitchProng(
-    self: *Self,
-    is_else: bool,
-    items: []const ControlFlow.SwitchCaseItem,
-    body: ControlFlow.Body,
-    options: SwitchProngOptions,
-) BuildError!ControlFlow.SwitchProng {
-    if (options.capture) |cap| try validateRawName(cap.name);
-    try self.validateSingle(.{ items, body });
-    return self.cloneSingle(ControlFlow.SwitchProng{
-        .is_inline = options.is_inline,
-        .items = items,
-        .is_else = is_else,
-        .capture = try self.escapeOptCapture(options.capture),
+    return self.importAs(ControlFlow.SwitchProng, merge(.{
+        .is_else = true,
+        .capture = rawCap(options.capture),
         .body = body,
-    });
+    }, options));
 }
 
 /// Allocate a `switch` expression `[label:] switch (cond) { prongs... }`.
@@ -774,8 +668,11 @@ pub fn switchExpr(
     prongs: []const ControlFlow.SwitchProng,
     options: SwitchOptions,
 ) BuildError!*const Expression {
-    const switch_node = try self.buildSwitch(condition, prongs, options);
-    return self.box(Expression{ .@"switch" = try self.box(switch_node) });
+    return self.boxExpr(.@"switch", merge(.{
+        .label = rawOpt(.ident, options.label),
+        .condition = condition,
+        .prongs = prongs,
+    }, options));
 }
 
 /// Build a `switch` statement `[label:] switch (cond) { prongs... }`.
@@ -785,28 +682,16 @@ pub fn stmtSwitch(
     prongs: []const ControlFlow.SwitchProng,
     options: SwitchOptions,
 ) BuildError!Block.Statement {
-    return .{ .@"switch" = try self.buildSwitch(condition, prongs, options) };
-}
-
-fn buildSwitch(
-    self: *Self,
-    condition: *const Expression,
-    prongs: []const ControlFlow.SwitchProng,
-    options: SwitchOptions,
-) BuildError!ControlFlow.Switch {
-    if (options.label) |name| try validateRawName(name);
-    try self.validateSingle(.{ condition, prongs });
-    return self.cloneSingle(ControlFlow.Switch{
-        .label = try self.escapeOptName(options.label, false),
+    return self.stmt(.@"switch", merge(.{
+        .label = rawOpt(.ident, options.label),
         .condition = condition,
         .prongs = prongs,
-        .trailing_comma = options.trailing_comma,
-    });
+    }, options));
 }
 
 /// Wrap an expression as an expression statement (`expr;`), deep-copying into the arena.
 pub fn stmtExpr(self: *Self, expression: *const Expression) BuildError!Block.Statement {
-    return .{ .expression = try self.importExprValue(expression) };
+    return self.stmt(.expression, expression);
 }
 
 /// Build a local `const`/`var` statement (`const|var name[: type] = value;`), escaping `raw_name`.
@@ -819,7 +704,10 @@ pub fn stmtDecl(
     type_expression: ?*const Expression,
     value: *const Expression,
 ) BuildError!Block.Statement {
-    return self.stmtBinding(kind, false, raw_name, type_expression, value, false);
+    return self.stmt(.declaration, .{
+        .name = raw(.ident, raw_name),
+        .declaration = .{ .kind = kind, .type_expression = type_expression, .value = value },
+    });
 }
 
 /// Build a local `const`/`var` statement from a pre-formatted spelling (for example `freshName`).
@@ -833,7 +721,10 @@ pub fn stmtDeclRaw(
     type_expression: ?*const Expression,
     value: *const Expression,
 ) BuildError!Block.Statement {
-    return self.stmtBinding(kind, false, spelling, type_expression, value, true);
+    return self.stmt(.declaration, .{
+        .name = raw(.binding, spelling),
+        .declaration = .{ .kind = kind, .type_expression = type_expression, .value = value },
+    });
 }
 
 /// Build a local `comptime var name[: type] = value;` statement, escaping `raw_name`.
@@ -843,7 +734,15 @@ pub fn stmtComptimeVar(
     type_expression: ?*const Expression,
     value: *const Expression,
 ) BuildError!Block.Statement {
-    return self.stmtBinding(.variable, true, raw_name, type_expression, value, false);
+    return self.stmt(.declaration, .{
+        .name = raw(.ident, raw_name),
+        .declaration = .{
+            .kind = .variable,
+            .is_comptime = true,
+            .type_expression = type_expression,
+            .value = value,
+        },
+    });
 }
 
 /// Build a local `comptime var` statement from a pre-formatted spelling (for example `freshName`).
@@ -853,27 +752,15 @@ pub fn stmtComptimeVarRaw(
     type_expression: ?*const Expression,
     value: *const Expression,
 ) BuildError!Block.Statement {
-    return self.stmtBinding(.variable, true, spelling, type_expression, value, true);
-}
-
-fn stmtBinding(
-    self: *Self,
-    kind: BindingKind,
-    is_comptime: bool,
-    name: []const u8,
-    type_expression: ?*const Expression,
-    value: *const Expression,
-    raw_spelling: bool,
-) BuildError!Block.Statement {
-    if (raw_spelling) try validateBindingSpelling(name) else try validateRawName(name);
-    try self.validateSingle(.{ type_expression, value });
-    const owned_name = if (raw_spelling)
-        try self.dupeOwned(name)
-    else
-        try self.escapeName(name, false);
-    var decl_val = try self.cloneDeclValue(kind, type_expression, value);
-    decl_val.is_comptime = is_comptime;
-    return .{ .declaration = .{ .name = owned_name, .declaration = decl_val } };
+    return self.stmt(.declaration, .{
+        .name = raw(.binding, spelling),
+        .declaration = .{
+            .kind = .variable,
+            .is_comptime = true,
+            .type_expression = type_expression,
+            .value = value,
+        },
+    });
 }
 
 /// Build an assignment statement (`target = value;`), deep-copying into the arena.
@@ -882,7 +769,7 @@ pub fn stmtAssign(
     target: *const Expression,
     value: *const Expression,
 ) BuildError!Block.Statement {
-    return self.stmtAssignOp(null, target, value);
+    return self.stmt(.assignment, .{ .target = target, .value = value });
 }
 
 /// Build a compound assignment statement (`target op= value;`), deep-copying into the arena.
@@ -892,42 +779,32 @@ pub fn stmtCompoundAssign(
     target: *const Expression,
     value: *const Expression,
 ) BuildError!Block.Statement {
-    return self.stmtAssignOp(operator, target, value);
-}
-
-fn stmtAssignOp(
-    self: *Self,
-    operator: ?Block.CompoundAssignOperator,
-    target: *const Expression,
-    value: *const Expression,
-) BuildError!Block.Statement {
-    const lhs, const rhs = try self.importExprPair(target, value);
-    return .{ .assignment = .{ .operator = operator, .target = lhs, .value = rhs } };
+    return self.stmt(.assignment, .{ .operator = operator, .target = target, .value = value });
 }
 
 /// Build a `comptime { ... }` or `comptime stmt;` statement, deep-copying `body`.
 pub fn stmtComptime(self: *Self, body: ControlFlow.Body) BuildError!Block.Statement {
-    return .{ .@"comptime" = try self.importOwned(body) };
+    return self.stmt(.@"comptime", body);
 }
 
 /// Build a `defer { ... }` or `defer stmt;` statement, deep-copying `body`.
 pub fn stmtDefer(self: *Self, body: ControlFlow.Body) BuildError!Block.Statement {
-    return .{ .@"defer" = try self.importOwned(body) };
+    return self.stmt(.@"defer", body);
 }
 
 /// Build an `errdefer { ... }` or `errdefer stmt;` statement, deep-copying `body`.
 pub fn stmtErrdefer(self: *Self, body: ControlFlow.Body) BuildError!Block.Statement {
-    return .{ .@"errdefer" = try self.importOwned(body) };
+    return self.stmt(.@"errdefer", body);
 }
 
 /// Build a `return;` (`value == null`) or `return value;` statement, deep-copying into the arena.
 pub fn stmtReturn(self: *Self, value: ?*const Expression) BuildError!Block.Statement {
-    return .{ .return_value = try self.importOptExprValue(value) };
+    return self.stmt(.return_value, value);
 }
 
 /// Build a `break;` (`value == null`) or `break value;` statement, deep-copying into the arena.
 pub fn stmtBreak(self: *Self, value: ?*const Expression) BuildError!Block.Statement {
-    return .{ .@"break" = try self.importOptExprValue(value) };
+    return self.stmt(.@"break", value);
 }
 
 /// Build a `continue;` statement.
@@ -941,7 +818,7 @@ pub fn stmtLabeledBreak(
     raw_label: []const u8,
     value: ?*const Expression,
 ) BuildError!Block.Statement {
-    return self.stmtLabeledJump(.labeled_break, raw_label, value);
+    return self.stmt(.labeled_break, .{ .label = raw(.ident, raw_label), .value = value });
 }
 
 /// Build a `continue :label [value];` statement, escaping `raw_label` and deep-copying `value`.
@@ -950,24 +827,12 @@ pub fn stmtLabeledContinue(
     raw_label: []const u8,
     value: ?*const Expression,
 ) BuildError!Block.Statement {
-    return self.stmtLabeledJump(.labeled_continue, raw_label, value);
-}
-
-fn stmtLabeledJump(
-    self: *Self,
-    comptime tag: std.meta.Tag(Block.Statement),
-    raw_label: []const u8,
-    value: ?*const Expression,
-) BuildError!Block.Statement {
-    try validateRawName(raw_label);
-    const copied_val = try self.importOptExprValue(value);
-    const label = try self.escapeName(raw_label, false);
-    return @unionInit(Block.Statement, @tagName(tag), .{ .label = label, .value = copied_val });
+    return self.stmt(.labeled_continue, .{ .label = raw(.ident, raw_label), .value = value });
 }
 
 /// Allocate a statement `Block`, validating embedded names and deep-copying `statements`.
 pub fn block(self: *Self, statements: []const Block.Statement) BuildError!*const Block {
-    return self.box(Block{ .statements = try self.importOwned(statements) });
+    return self.box(try self.importAs(Block, .{ .statements = statements }));
 }
 
 /// Allocate a labeled `Block` (`label: { ... }`), escaping `raw_label` and deep-copying statements.
@@ -976,12 +841,10 @@ pub fn labeledBlock(
     raw_label: []const u8,
     statements: []const Block.Statement,
 ) BuildError!*const Block {
-    try validateRawName(raw_label);
-    const copied_stmts = try self.importOwned(statements);
-    return self.box(Block{
-        .label = try self.escapeName(raw_label, false),
-        .statements = copied_stmts,
-    });
+    return self.box(try self.importAs(Block, .{
+        .label = rawOpt(.ident, raw_label),
+        .statements = statements,
+    }));
 }
 
 /// Wrap `statements` as a nested `{ ... }` statement, validating and deep-copying them.
@@ -996,7 +859,7 @@ pub fn bodyBlock(self: *Self, statements: []const Block.Statement) BuildError!Co
 
 /// Validate and deep-copy a single `statement` in the arena as `ControlFlow.Body.statement`.
 pub fn bodyStmt(self: *Self, statement: Block.Statement) BuildError!ControlFlow.Body {
-    return .{ .statement = try self.box(try self.importOwned(statement)) };
+    return .{ .statement = try self.box(try self.importAs(Block.Statement, statement)) };
 }
 
 /// Wrap an expression as a `ControlFlow.Body.statement` (handy for `switch` prong targets).
@@ -1006,7 +869,7 @@ pub fn bodyExpr(self: *Self, expression: *const Expression) BuildError!ControlFl
 
 /// Build a `ControlFlow.ForInput.expression` operand, deep-copying into the arena.
 pub fn forInputExpr(self: *Self, expression: *const Expression) BuildError!ControlFlow.ForInput {
-    return .{ .expression = try self.importExprValue(expression) };
+    return .{ .expression = try self.importAs(Expression, expression) };
 }
 
 /// Build a `ControlFlow.ForInput.range` operand (`start..` or `start..end`), deep-copying inputs.
@@ -1015,8 +878,12 @@ pub fn forInputRange(
     start: *const Expression,
     end: ?*const Expression,
 ) BuildError!ControlFlow.ForInput {
-    const first, const second = try self.importExprPair(start, end);
-    return .{ .range = .{ .start = first, .end = second } };
+    return .{
+        .range = try self.importAs(@FieldType(ControlFlow.ForInput, "range"), .{
+            .start = start,
+            .end = end,
+        }),
+    };
 }
 
 /// Build a statement conditional `if (cond) then_body [else else_body]`, deep-copying into arena.
@@ -1026,16 +893,12 @@ pub fn stmtIf(
     then_body: ControlFlow.Body,
     options: IfOptions,
 ) BuildError!Block.Statement {
-    if (options.payload_capture) |cap| try validateRawName(cap.name);
-    if (options.else_capture) |name| try validateRawName(name);
-    try self.validateSingle(.{ condition, then_body, options.else_body });
-    return self.cloneSingle(Block.Statement{ .@"if" = .{
+    return self.stmt(.@"if", merge(.{
         .condition = condition,
-        .payload_capture = try self.escapeOptCapture(options.payload_capture),
+        .payload_capture = rawCap(options.payload_capture),
         .then_body = then_body,
-        .else_capture = try self.escapeOptName(options.else_capture, true),
-        .else_body = options.else_body,
-    } });
+        .else_capture = rawOpt(.capture, options.else_capture),
+    }, options));
 }
 
 /// Build a `for` (or `inline for` via `.{ .is_inline = true }`) statement.
@@ -1048,20 +911,12 @@ pub fn stmtFor(
     body: ControlFlow.Body,
     options: ForOptions,
 ) BuildError!Block.Statement {
-    if (options.label) |name| try validateRawName(name);
-    try self.validateSingle(.{ inputs, body, options.else_body });
-    for (captures) |capture| try validateRawName(capture.name);
-    const copied_captures = try self.allocator().alloc(ControlFlow.Capture, captures.len);
-    for (captures, copied_captures) |capture, *slot| slot.* = try self.escapeCapture(capture);
-    try self.markOwnedSlice(copied_captures);
-    return self.cloneSingle(Block.Statement{ .@"for" = .{
-        .label = try self.escapeOptName(options.label, false),
-        .is_inline = options.is_inline,
+    return self.stmt(.@"for", merge(.{
+        .label = rawOpt(.ident, options.label),
         .inputs = inputs,
-        .captures = copied_captures,
+        .captures = RawCaptureSlice{ .captures = captures },
         .body = body,
-        .else_body = options.else_body,
-    } });
+    }, options));
 }
 
 /// Build a `while` (or `inline while`) statement, deep-copying bodies and escaping captures.
@@ -1071,22 +926,13 @@ pub fn stmtWhile(
     body: ControlFlow.Body,
     options: WhileOptions,
 ) BuildError!Block.Statement {
-    if (options.label) |name| try validateRawName(name);
-    if (options.payload_capture) |cap| try validateRawName(cap.name);
-    if (options.else_capture) |name| try validateRawName(name);
-    try self.validateSingle(.{ condition, options.continue_expression, body, options.else_body });
-    const cont_ptr: ?*const ControlFlow.ContinueExpression =
-        if (options.continue_expression) |*clause| clause else null;
-    return self.cloneSingle(Block.Statement{ .@"while" = .{
-        .label = try self.escapeOptName(options.label, false),
-        .is_inline = options.is_inline,
+    return self.stmt(.@"while", merge(.{
+        .label = rawOpt(.ident, options.label),
         .condition = condition,
-        .payload_capture = try self.escapeOptCapture(options.payload_capture),
-        .continue_expression = cont_ptr,
+        .payload_capture = rawCap(options.payload_capture),
+        .else_capture = rawOpt(.capture, options.else_capture),
         .body = body,
-        .else_capture = try self.escapeOptName(options.else_capture, true),
-        .else_body = options.else_body,
-    } });
+    }, options));
 }
 
 /// Build a `FunctionDeclaration.Parameter`, escaping non-null `raw_name` via `escapeCapture`.
@@ -1100,15 +946,10 @@ pub fn param(
     type_expression: ?*const Expression,
     options: ParamOptions,
 ) BuildError!FunctionDeclaration.Parameter {
-    if (raw_name) |name| try validateRawName(name);
-    const copied_type = try self.importOptExprValue(type_expression);
-    return .{
-        .name = try self.escapeOptName(raw_name, true),
-        .type_expression = copied_type,
-        .is_comptime = options.is_comptime,
-        .is_noalias = options.is_noalias,
-        .is_anytype = options.is_anytype,
-    };
+    return self.importAs(FunctionDeclaration.Parameter, merge(.{
+        .name = rawOpt(.capture, raw_name),
+        .type_expression = type_expression,
+    }, options));
 }
 
 /// Build a `Field` descriptor, escaping `raw_name` and deep-copying expressions into the arena.
@@ -1118,15 +959,11 @@ pub fn fieldDesc(
     type_expression: ?*const Expression,
     value: ?*const Expression,
 ) BuildError!Field {
-    try self.validateSingle(.{ type_expression, value });
-    const escaped = try Identifier.escape(self.allocator(), raw_name);
-    var memo: CloneMemo = .empty;
-    defer memo.deinit(self.arena.child_allocator);
-    return .{
-        .name = escaped,
-        .type_expression = try self.cloneOptExprValueWithMemo(type_expression, &memo),
-        .value = try self.cloneOptExprValueWithMemo(value, &memo),
-    };
+    return self.importAs(Field, .{
+        .name = raw(.ident, raw_name),
+        .type_expression = type_expression,
+        .value = value,
+    });
 }
 
 /// Build a struct field member, escaping `raw_name` and deep-copying expressions into the arena.
@@ -1146,13 +983,13 @@ pub fn memberFn(
     declaration: *const FunctionDeclaration,
     visibility: Declaration.Visibility,
 ) BuildError!StructDeclaration.Member {
-    try self.validateSingle(declaration);
-    const escaped = try Identifier.escape(self.allocator(), raw_name);
-    return .{ .function = .{
-        .name = escaped,
-        .declaration = try self.cloneSingle(declaration),
-        .visibility = visibility,
-    } };
+    return .{
+        .function = try self.importAs(@FieldType(StructDeclaration.Member, "function"), .{
+            .name = raw(.ident, raw_name),
+            .declaration = declaration,
+            .visibility = visibility,
+        }),
+    };
 }
 
 /// Build a struct `const`/`var` member, escaping `raw_name` and deep-copying expressions.
@@ -1164,13 +1001,13 @@ pub fn memberDecl(
     value: *const Expression,
     visibility: Declaration.Visibility,
 ) BuildError!StructDeclaration.Member {
-    try validateRawName(raw_name);
-    try self.validateSingle(.{ type_expression, value });
-    return .{ .declaration = .{
-        .name = try Identifier.escape(self.allocator(), raw_name),
-        .declaration = try self.cloneDeclValue(kind, type_expression, value),
-        .visibility = visibility,
-    } };
+    return .{
+        .declaration = try self.importAs(@FieldType(StructDeclaration.Member, "declaration"), .{
+            .name = raw(.ident, raw_name),
+            .declaration = .{ .kind = kind, .type_expression = type_expression, .value = value },
+            .visibility = visibility,
+        }),
+    };
 }
 
 /// Allocate a `FunctionDeclaration`, validating parameter/statement names and deep-copying inputs.
@@ -1185,7 +1022,11 @@ pub fn func(
     return_type: ?*const Expression,
     body_statements: []const Block.Statement,
 ) BuildError!*const FunctionDeclaration {
-    return self.buildFunc(parameters, return_type, body_statements, .{});
+    return self.box(try self.importAs(FunctionDeclaration, .{
+        .parameters = parameters,
+        .return_type = return_type orelse &void_expr,
+        .body = .{ .statements = body_statements },
+    }));
 }
 
 /// Allocate a `FunctionDeclaration` with optional modifier, inferred error set, alignment,
@@ -1215,52 +1056,14 @@ pub fn funcWithOptions(
         .calling_convention = if (options.calling_convention != null) true_expr else null,
         .inferred_error_set = options.inferred_error_set,
         .body = .{ .statements = body_statements },
-    }, true);
+    }, true, descriptor_check.FastSink{});
     try descriptor_check.externLibrary(options.modifier, false);
-    return self.buildFunc(parameters, return_type, body_statements, options);
-}
-
-fn buildFunc(
-    self: *Self,
-    parameters: []const FunctionDeclaration.Parameter,
-    return_type: ?*const Expression,
-    body_statements: []const Block.Statement,
-    options: FuncOptions,
-) BuildError!*const FunctionDeclaration {
-    try self.validateSingle(.{
-        parameters,
-        return_type,
-        body_statements,
-        options.alignment,
-        options.calling_convention,
-    });
-    const modifier: FunctionDeclaration.Modifier = switch (options.modifier) {
-        .@"extern" => |maybe_raw| .{
-            .@"extern" = if (maybe_raw) |raw_lib| extern_lib_blk: {
-                const literal = (try Literal.string(self.allocator(), raw_lib)).string_literal;
-                try self.markOwnedSlice(literal);
-                break :extern_lib_blk literal;
-            } else null,
-        },
-        .none, .@"inline", .@"noinline", .@"export" => options.modifier,
-    };
-    var memo: CloneMemo = .empty;
-    defer memo.deinit(self.arena.child_allocator);
-    return self.box(FunctionDeclaration{
-        .modifier = modifier,
-        .parameters = try self.cloneValue(parameters, &memo),
-        .alignment = try self.cloneOptExprValueWithMemo(options.alignment, &memo),
-        .calling_convention = try self.cloneOptExprValueWithMemo(
-            options.calling_convention,
-            &memo,
-        ),
-        .inferred_error_set = options.inferred_error_set,
-        .return_type = if (return_type) |ret_expr|
-            try self.cloneExprValueWithMemo(ret_expr, &memo)
-        else
-            .{ .identifier = "void" },
-        .body = .{ .statements = try self.cloneValue(body_statements, &memo) },
-    });
+    return self.box(try self.importAs(FunctionDeclaration, merge(.{
+        .modifier = RawModifier{ .modifier = options.modifier },
+        .parameters = parameters,
+        .return_type = return_type orelse &void_expr,
+        .body = .{ .statements = body_statements },
+    }, options)));
 }
 
 /// Allocate a `Declaration` (`const` or `var` binding), deep-copying expressions into the arena.
@@ -1270,8 +1073,11 @@ pub fn decl(
     type_expression: ?*const Expression,
     value: *const Expression,
 ) BuildError!*const Declaration {
-    try self.validateSingle(.{ type_expression, value });
-    return self.box(try self.cloneDeclValue(kind, type_expression, value));
+    return self.box(try self.importAs(Declaration, .{
+        .kind = kind,
+        .type_expression = type_expression,
+        .value = value,
+    }));
 }
 
 /// Allocate a `StructDeclaration`, validating all member names and deep-copying every member.
@@ -1282,10 +1088,10 @@ pub fn structDecl(
     members: []const StructDeclaration.Member,
     layout: StructDeclaration.Layout,
 ) BuildError!*const StructDeclaration {
-    return self.box(StructDeclaration{
-        .layout = layout,
-        .members = try self.importOwned(members),
-    });
+    return self.box(try self.importAs(
+        StructDeclaration,
+        .{ .layout = layout, .members = members },
+    ));
 }
 
 /// Allocate a `packed struct(backing_type)` `StructDeclaration`, validating spellings and
@@ -1298,14 +1104,11 @@ pub fn packedStructDecl(
     members: []const StructDeclaration.Member,
     backing_type: *const Expression,
 ) BuildError!*const StructDeclaration {
-    try self.validateSingle(.{ backing_type, members });
-    var memo: CloneMemo = .empty;
-    defer memo.deinit(self.arena.child_allocator);
-    return self.box(StructDeclaration{
+    return self.box(try self.importAs(StructDeclaration, .{
         .layout = .@"packed",
-        .backing_type = try self.cloneExprValueWithMemo(backing_type, &memo),
-        .members = try self.cloneValue(members, &memo),
-    });
+        .backing_type = backing_type,
+        .members = members,
+    }));
 }
 
 /// Allocate an `EnumDeclaration`, validating `backing_type`/field names and deep-copying fields.
@@ -1319,7 +1122,7 @@ pub fn enumDecl(
         try Identifier.validate(spelling);
         if (std.zig.isUnderscore(spelling)) return error.InvalidIdentifier;
     }
-    const copied_fields = try self.importOwned(fields);
+    const copied_fields = try self.importAs([]const Field, fields);
     const copied_backing = if (backing_type) |spelling| try self.dupeOwned(spelling) else null;
     return self.box(EnumDeclaration{
         .backing_type = copied_backing,
@@ -1334,168 +1137,241 @@ pub fn unionDecl(
     tag_type: UnionDeclaration.TagType,
     fields: []const Field,
 ) BuildError!*const UnionDeclaration {
-    return self.box(try self.importOwned(UnionDeclaration{
+    return self.box(try self.importAs(UnionDeclaration, .{
         .tag_type = tag_type,
         .fields = fields,
     }));
 }
 
-fn typeKey(comptime Target: type) usize {
-    const Marker = struct {
-        comptime {
-            _ = Target;
-        }
-        var byte: u8 = 0;
+const RawKind = enum { ident, capture, binding, builtin };
+
+fn Raw(comptime kind: RawKind) type {
+    return struct {
+        pub const raw_kind = kind;
+        bytes: []const u8,
     };
-    return @intFromPtr(&Marker.byte);
 }
 
-fn ptrKey(ptr: anytype) OwnedKey {
-    const PtrType = @TypeOf(ptr);
-    const info = @typeInfo(PtrType).pointer;
-    return switch (info.size) {
-        .one => .{ .type_key = typeKey(info.child), .addr = @intFromPtr(ptr), .len = 0 },
-        .slice => .{
-            .type_key = typeKey(info.child),
-            .addr = @intFromPtr(ptr.ptr),
-            .len = ptr.len,
-        },
-        else => @compileError("ptrKey unsupported pointer: " ++ @typeName(PtrType)),
+fn raw(comptime kind: RawKind, bytes: []const u8) Raw(kind) {
+    return .{ .bytes = bytes };
+}
+
+fn rawOpt(comptime kind: RawKind, bytes: ?[]const u8) ?Raw(kind) {
+    return if (bytes) |val| .{ .bytes = val } else null;
+}
+
+const RawCapture = struct { capture: ControlFlow.Capture };
+const RawCaptureSlice = struct { captures: []const ControlFlow.Capture };
+const RawModifier = struct { modifier: FunctionDeclaration.Modifier };
+
+fn rawCap(capture: ?ControlFlow.Capture) ?RawCapture {
+    return if (capture) |val| .{ .capture = val } else null;
+}
+
+fn Merged(comptime Primary: type, comptime Options: type) type {
+    return struct {
+        pub const is_merged = true;
+        primary: Primary,
+        options: Options,
     };
+}
+
+fn merge(primary: anytype, options: anytype) Merged(@TypeOf(primary), @TypeOf(options)) {
+    return .{ .primary = primary, .options = options };
+}
+
+fn isRawType(comptime Candidate: type) bool {
+    return @typeInfo(Candidate) == .@"struct" and @hasDecl(Candidate, "raw_kind");
+}
+
+fn isMergedType(comptime Candidate: type) bool {
+    return @typeInfo(Candidate) == .@"struct" and @hasDecl(Candidate, "is_merged");
 }
 
 fn markOwnedSlice(self: *Self, slice_val: anytype) AllocError!void {
     if (slice_val.len == 0) return;
-    try self.owned_ptrs.put(self.allocator(), ptrKey(slice_val), {});
+    try self.owned_ptrs.put(self.allocator(), NodeKey.of(slice_val), {});
 }
 
 fn dupeOwned(self: *Self, bytes: []const u8) AllocError![]const u8 {
     if (bytes.len == 0) return "";
-    if (self.owned_ptrs.contains(ptrKey(bytes))) return bytes;
+    if (self.owned_ptrs.contains(NodeKey.of(bytes))) return bytes;
     const copied = try self.allocator().dupe(u8, bytes);
     try self.markOwnedSlice(copied);
     return copied;
 }
 
-fn validateRawName(raw_name: []const u8) Identifier.Error!void {
-    if (raw_name.len == 0) return error.EmptyIdentifier;
-    if (std.mem.indexOfScalar(u8, raw_name, 0) != null) return error.InvalidIdentifier;
+fn escapeName(self: *Self, raw_bytes: []const u8, comptime is_capture: bool) IdentError![]const u8 {
+    const escaped = if (is_capture)
+        try Identifier.escapeCapture(self.allocator(), raw_bytes)
+    else
+        try Identifier.escape(self.allocator(), raw_bytes);
+    try self.markOwnedSlice(escaped);
+    return escaped;
 }
 
-fn validateBindingSpelling(spelling: []const u8) Identifier.Error!void {
-    try Identifier.validate(spelling);
-    if (std.zig.isUnderscore(spelling) or std.zig.isPrimitive(spelling)) {
-        return error.InvalidIdentifier;
-    }
+fn escapeCapture(self: *Self, capture: ControlFlow.Capture) IdentError!ControlFlow.Capture {
+    return .{
+        .name = try self.escapeName(capture.name, true),
+        .by_pointer = capture.by_pointer,
+    };
 }
 
-fn validateCaptureSpelling(spelling: []const u8) Identifier.Error!void {
-    try Identifier.validate(spelling);
-    if (std.zig.isPrimitive(spelling)) return error.InvalidIdentifier;
+fn box(self: *Self, value: anytype) AllocError!*const @TypeOf(value) {
+    comptime std.debug.assert(@sizeOf(@TypeOf(value)) > 0);
+    const ptr = try self.allocator().create(@TypeOf(value));
+    ptr.* = value;
+    try self.owned_ptrs.put(self.allocator(), NodeKey.of(@as(*const @TypeOf(value), ptr)), {});
+    return ptr;
 }
 
-fn validateSingle(self: *const Self, value: anytype) BuildError!void {
+fn isStaticExpr(ptr: anytype) bool {
+    if (@TypeOf(ptr) != *const Expression) return false;
+    return ptr == &true_expr or ptr == &false_expr or ptr == &null_expr or
+        ptr == &undef_expr or ptr == &void_expr;
+}
+
+fn boxExpr(
+    self: *Self,
+    comptime tag: std.meta.Tag(Expression),
+    payload: anytype,
+) BuildError!*const Expression {
+    const imported = try self.importAs(@FieldType(Expression, @tagName(tag)), payload);
+    return self.box(@unionInit(Expression, @tagName(tag), imported));
+}
+
+fn stmt(
+    self: *Self,
+    comptime tag: std.meta.Tag(Block.Statement),
+    payload: anytype,
+) BuildError!Block.Statement {
+    const imported = try self.importAs(@FieldType(Block.Statement, @tagName(tag)), payload);
+    return @unionInit(Block.Statement, @tagName(tag), imported);
+}
+
+fn importAs(self: *Self, comptime Target: type, value: anytype) BuildError!Target {
     var seen: VisitedMap = .empty;
     defer seen.deinit(self.arena.child_allocator);
-    try self.validateValue(value, &seen);
+    try self.validateAs(Target, value, &seen);
+    var memo: CloneMemo = .empty;
+    defer memo.deinit(self.arena.child_allocator);
+    return self.cloneAs(Target, value, &memo);
 }
 
-fn validateStructSkipping(
+fn validateField(
     self: *const Self,
-    value: anytype,
-    comptime skipped_fields: []const []const u8,
+    comptime ParentType: type,
+    comptime field_name: []const u8,
+    comptime FieldType: type,
+    field_value: anytype,
     seen: *VisitedMap,
 ) BuildError!void {
-    inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |field_name| {
-        const skip = comptime skip_blk: {
-            for (skipped_fields) |name| {
-                if (std.mem.eql(u8, field_name, name)) break :skip_blk true;
-            }
-            break :skip_blk false;
-        };
-        if (!skip) try self.validateValue(@field(value, field_name), seen);
+    const ValueType = @TypeOf(field_value);
+    if (FieldType == []const u8 and ValueType == []const u8) {
+        const role = comptime descriptor_check.stringFieldRole(ParentType, field_name);
+        return descriptor_check.validateNameRole(role, field_value);
     }
+    if (FieldType == ?[]const u8 and ValueType == ?[]const u8) {
+        const role = comptime descriptor_check.stringFieldRole(ParentType, field_name);
+        if (field_value) |spelling| return descriptor_check.validateNameRole(role, spelling);
+        return;
+    }
+    return self.validateAs(FieldType, field_value, seen);
 }
 
-fn validateValue(self: *const Self, value: anytype, seen: *VisitedMap) BuildError!void {
+fn validateAs(
+    self: *const Self,
+    comptime Target: type,
+    value: anytype,
+    seen: *VisitedMap,
+) BuildError!void {
     const ValueType = @TypeOf(value);
-    if (ValueType == @FieldType(Expression, "type_description")) return;
-    if (ValueType == Expression) return self.validateExpr(value, seen);
-    if (ValueType == FunctionDeclaration.Modifier) {
+    if (Target == @FieldType(Expression, "type_description")) return;
+    if (comptime isRawType(ValueType)) {
+        return switch (ValueType.raw_kind) {
+            .ident, .capture => descriptor_check.validateRawName(value.bytes),
+            .binding => descriptor_check.validateNameRole(.binding, value.bytes),
+            .builtin => Identifier.validateBuiltin(value.bytes),
+        };
+    }
+    if (ValueType == RawCapture) return descriptor_check.validateRawName(value.capture.name);
+    if (ValueType == RawCaptureSlice) {
+        for (value.captures) |cap| try descriptor_check.validateRawName(cap.name);
+        return;
+    }
+    if (ValueType == RawModifier) return;
+    if (ValueType == StructInitField) {
+        try descriptor_check.validateRawName(value.name);
+        return self.validateAs(Expression, value.value, seen);
+    }
+    if (comptime @typeInfo(Target) == .pointer and
+        @typeInfo(Target).pointer.size == .one and @typeInfo(ValueType) != .pointer)
+    {
+        return self.validateAs(@typeInfo(Target).pointer.child, value, seen);
+    }
+    if (comptime isMergedType(ValueType)) {
+        const info = @typeInfo(Target).@"struct";
+        inline for (info.field_names, info.field_types) |name, FieldType| {
+            if (@hasField(@TypeOf(value.primary), name)) {
+                try self.validateField(Target, name, FieldType, @field(value.primary, name), seen);
+            } else if (@hasField(@TypeOf(value.options), name)) {
+                try self.validateField(Target, name, FieldType, @field(value.options, name), seen);
+            }
+        }
+        return;
+    }
+    if (comptime @typeInfo(ValueType) == .pointer and
+        @typeInfo(ValueType).pointer.size == .one and @typeInfo(Target) != .pointer)
+    {
+        if (isStaticExpr(value)) return;
+        const key = NodeKey.of(value);
+        if (self.owned_ptrs.contains(key) or seen.contains(key)) return;
+        try self.validateAs(Target, value.*, seen);
+        try seen.put(self.arena.child_allocator, key, {});
+        return;
+    }
+    if (Target == Expression) return self.validateExpr(value, seen);
+    if (Target == FunctionDeclaration.Modifier) {
         return descriptor_check.externLibrary(value, true);
     }
-    if (ValueType == ControlFlow.Capture) return validateCaptureSpelling(value.name);
-    if (ValueType == Field or ValueType == Expression.InitializerField) {
-        try Identifier.validate(value.name);
-        return self.validateStructSkipping(value, &.{"name"}, seen);
-    }
-    if (ValueType == FunctionDeclaration.Parameter) {
-        if (value.name) |name| try validateCaptureSpelling(name);
-        return self.validateStructSkipping(value, &.{"name"}, seen);
-    }
-    if (ValueType == Block or ValueType == Block.Jump or ValueType == Block.LabeledJump or
-        ValueType == ControlFlow.For or ValueType == ControlFlow.Switch or
-        ValueType == ControlFlow.IfExpression or ValueType == ControlFlow.If or
-        ValueType == ControlFlow.While)
-    {
-        if (@hasField(ValueType, "label")) {
-            const label: ?[]const u8 = value.label;
-            if (label) |name| try validateBindingSpelling(name);
-        }
-        if (@hasField(ValueType, "else_capture")) {
-            if (value.else_capture) |name| try validateCaptureSpelling(name);
-        }
-        return self.validateStructSkipping(value, &.{ "label", "else_capture" }, seen);
-    }
-    if (ValueType == Block.Statement) {
-        return switch (value) {
-            .declaration => |binding| {
-                try validateBindingSpelling(binding.name);
-                try self.validateValue(binding.declaration, seen);
-            },
-            inline else => |payload| self.validateValue(payload, seen),
-        };
-    }
-    if (ValueType == StructDeclaration.Member) {
-        return switch (value) {
-            .field => |entry| self.validateValue(entry, seen),
-            inline .function, .declaration => |entry| {
-                try validateBindingSpelling(entry.name);
-                try self.validateValue(entry.declaration, seen);
-            },
-        };
-    }
-    switch (@typeInfo(ValueType)) {
+    switch (@typeInfo(Target)) {
         .void, .bool, .int, .float, .@"enum" => {},
-        .optional => if (value) |inner| try self.validateValue(inner, seen),
+        .optional => |info| if (comptime @typeInfo(ValueType) == .optional) {
+            if (value) |inner| try self.validateAs(info.child, inner, seen);
+        } else try self.validateAs(info.child, value, seen),
         .pointer => |info| switch (info.size) {
             .one => {
                 if (isStaticExpr(value)) return;
-                const key = ptrKey(value);
+                const key = NodeKey.of(value);
                 if (self.owned_ptrs.contains(key) or seen.contains(key)) return;
-                try self.validateValue(value.*, seen);
+                try self.validateAs(info.child, value.*, seen);
                 try seen.put(self.arena.child_allocator, key, {});
             },
             .slice => {
                 if (info.child == u8) {
-                    @compileError("Builder.validateValue encountered unhandled string slice");
+                    @compileError("Builder.validateAs encountered unhandled string slice");
                 }
                 if (value.len == 0) return;
-                const key = ptrKey(value);
+                const key = NodeKey.of(value);
                 if (self.owned_ptrs.contains(key) or seen.contains(key)) return;
-                for (value) |item| try self.validateValue(item, seen);
+                for (value) |item| try self.validateAs(info.child, item, seen);
                 try seen.put(self.arena.child_allocator, key, {});
             },
-            else => @compileError("Builder.validateValue unsupported pointer: " ++
-                @typeName(ValueType)),
+            else => @compileError("Builder.validateAs unsupported pointer: " ++ @typeName(Target)),
         },
-        .@"struct" => |info| inline for (info.field_names) |field_name| {
-            try self.validateValue(@field(value, field_name), seen);
+        .@"struct" => |info| inline for (info.field_names, info.field_types) |name, FieldType| {
+            if (@hasField(ValueType, name)) {
+                try self.validateField(Target, name, FieldType, @field(value, name), seen);
+            }
         },
         .@"union" => switch (value) {
-            inline else => |payload| try self.validateValue(payload, seen),
+            inline else => |payload, tag| try self.validateAs(
+                @FieldType(Target, @tagName(tag)),
+                payload,
+                seen,
+            ),
         },
-        else => @compileError("Builder.validateValue unsupported type: " ++ @typeName(ValueType)),
+        else => @compileError("Builder.validateAs unsupported type: " ++ @typeName(Target)),
     }
 }
 
@@ -1507,140 +1383,118 @@ fn validateExpr(self: *const Self, expr: Expression, seen: *VisitedMap) BuildErr
         .identifier, .enum_literal => |spelling| try Identifier.validate(spelling),
         .error_set_type => |names| {
             if (names.len == 0) return;
-            const key = ptrKey(names);
+            const key = NodeKey.of(names);
             if (self.owned_ptrs.contains(key) or seen.contains(key)) return;
             for (names) |name| try Identifier.validate(name);
             try seen.put(self.arena.child_allocator, key, {});
         },
-        .field_access => |acc| {
-            try Identifier.validate(acc.name);
-            try self.validateValue(acc.base, seen);
-        },
-        .builtin_call => |inv| {
-            try Identifier.validateBuiltin(inv.name);
-            try self.validateValue(inv.arguments, seen);
-        },
-        .@"catch" => |catch_expr| {
-            if (catch_expr.capture) |name| try validateCaptureSpelling(name);
-            try self.validateValue(catch_expr.left, seen);
-            try self.validateValue(catch_expr.right, seen);
-        },
-        inline else => |payload| try self.validateValue(payload, seen),
+        inline else => |payload| try self.validateAs(@TypeOf(payload), payload, seen),
     }
 }
 
-fn box(self: *Self, value: anytype) AllocError!*const @TypeOf(value) {
-    comptime std.debug.assert(@sizeOf(@TypeOf(value)) > 0);
-    const ptr = try self.allocator().create(@TypeOf(value));
-    ptr.* = value;
-    try self.owned_ptrs.put(self.allocator(), ptrKey(@as(*const @TypeOf(value), ptr)), {});
-    return ptr;
-}
-
-fn isStaticExpr(ptr: anytype) bool {
-    if (@TypeOf(ptr) != *const Expression) return false;
-    return ptr == &true_expr or ptr == &false_expr or ptr == &null_expr or ptr == &undef_expr;
-}
-
-fn importOwned(self: *Self, value: anytype) BuildError!@TypeOf(value) {
-    try self.validateSingle(value);
-    return self.cloneSingle(value);
-}
-
-fn cloneDeclValue(
+fn cloneAs(
     self: *Self,
-    kind: BindingKind,
-    type_expression: ?*const Expression,
-    value: *const Expression,
-) AllocError!Declaration {
-    var memo: CloneMemo = .empty;
-    defer memo.deinit(self.arena.child_allocator);
-    return .{
-        .kind = kind,
-        .type_expression = try self.cloneOptExprValueWithMemo(type_expression, &memo),
-        .value = try self.cloneExprValueWithMemo(value, &memo),
-    };
-}
-
-fn cloneSingle(self: *Self, value: anytype) AllocError!@TypeOf(value) {
-    var memo: CloneMemo = .empty;
-    defer memo.deinit(self.arena.child_allocator);
-    return self.cloneValue(value, &memo);
-}
-
-fn importExprValue(self: *Self, expr: *const Expression) BuildError!Expression {
-    if (isStaticExpr(expr) or self.owned_ptrs.contains(ptrKey(expr))) return expr.*;
-    return self.importOwned(expr.*);
-}
-
-fn importOptExprValue(self: *Self, expr: ?*const Expression) BuildError!?Expression {
-    return if (expr) |item| try self.importExprValue(item) else null;
-}
-
-fn importExprPair(
-    self: *Self,
-    first: *const Expression,
-    second: anytype,
-) BuildError!struct {
-    Expression,
-    if (@typeInfo(@TypeOf(second)) == .optional) ?Expression else Expression,
-} {
-    try self.validateSingle(.{ first, second });
-    var memo: CloneMemo = .empty;
-    defer memo.deinit(self.arena.child_allocator);
-    return .{
-        try self.cloneExprValueWithMemo(first, &memo),
-        if (@typeInfo(@TypeOf(second)) == .optional)
-            try self.cloneOptExprValueWithMemo(second, &memo)
-        else
-            try self.cloneExprValueWithMemo(second, &memo),
-    };
-}
-
-fn cloneExprValueWithMemo(
-    self: *Self,
-    expr: *const Expression,
+    comptime Target: type,
+    value: anytype,
     memo: *CloneMemo,
-) AllocError!Expression {
-    if (isStaticExpr(expr) or self.owned_ptrs.contains(ptrKey(expr))) return expr.*;
-    return self.cloneValue(expr.*, memo);
-}
-
-fn cloneOptExprValueWithMemo(
-    self: *Self,
-    expr: ?*const Expression,
-    memo: *CloneMemo,
-) AllocError!?Expression {
-    return if (expr) |item| try self.cloneExprValueWithMemo(item, memo) else null;
-}
-
-fn cloneValue(self: *Self, value: anytype, memo: *CloneMemo) AllocError!@TypeOf(value) {
+) BuildError!Target {
     const ValueType = @TypeOf(value);
-    if (ValueType == @FieldType(Expression, "type_description")) return value;
-    return switch (@typeInfo(ValueType)) {
+    if (Target == @FieldType(Expression, "type_description")) return value;
+    if (comptime isRawType(ValueType)) {
+        return switch (ValueType.raw_kind) {
+            .ident => self.escapeName(value.bytes, false),
+            .capture => self.escapeName(value.bytes, true),
+            .binding, .builtin => self.dupeOwned(value.bytes),
+        };
+    }
+    if (ValueType == RawCapture) return self.escapeCapture(value.capture);
+    if (ValueType == RawCaptureSlice) {
+        const copied = try self.allocator().alloc(ControlFlow.Capture, value.captures.len);
+        for (value.captures, copied) |cap, *slot| slot.* = try self.escapeCapture(cap);
+        try self.markOwnedSlice(copied);
+        return copied;
+    }
+    if (ValueType == RawModifier) {
+        return switch (value.modifier) {
+            .@"extern" => |maybe_raw| .{
+                .@"extern" = if (maybe_raw) |raw_lib| extern_lib_blk: {
+                    const literal = (try Literal.string(self.allocator(), raw_lib)).string_literal;
+                    try self.markOwnedSlice(literal);
+                    break :extern_lib_blk literal;
+                } else null,
+            },
+            else => value.modifier,
+        };
+    }
+    if (ValueType == StructInitField) {
+        return .{
+            .name = try self.escapeName(value.name, false),
+            .value = try self.cloneAs(Expression, value.value, memo),
+        };
+    }
+    if (comptime @typeInfo(Target) == .pointer and
+        @typeInfo(Target).pointer.size == .one and @typeInfo(ValueType) != .pointer)
+    {
+        return self.box(try self.cloneAs(@typeInfo(Target).pointer.child, value, memo));
+    }
+    if (comptime isMergedType(ValueType)) {
+        const info = @typeInfo(Target).@"struct";
+        var copied: Target = undefined;
+        inline for (
+            info.field_names,
+            info.field_types,
+            info.field_attrs,
+        ) |field_name, FieldType, attrs| {
+            @field(copied, field_name) = if (@hasField(@TypeOf(value.primary), field_name))
+                try self.cloneAs(FieldType, @field(value.primary, field_name), memo)
+            else if (@hasField(@TypeOf(value.options), field_name))
+                try self.cloneAs(FieldType, @field(value.options, field_name), memo)
+            else
+                comptime attrs.defaultValue(FieldType).?;
+        }
+        return copied;
+    }
+    if (comptime @typeInfo(ValueType) == .pointer and
+        @typeInfo(ValueType).pointer.size == .one and @typeInfo(Target) != .pointer)
+    {
+        if (isStaticExpr(value) or self.owned_ptrs.contains(NodeKey.of(value))) return value.*;
+        return self.cloneAs(Target, value.*, memo);
+    }
+    return switch (@typeInfo(Target)) {
         .void, .bool, .int, .float, .@"enum" => value,
-        .optional => if (value) |inner| try self.cloneValue(inner, memo) else null,
+        .optional => |info| if (comptime @typeInfo(ValueType) == .optional)
+            (if (value) |inner| try self.cloneAs(info.child, inner, memo) else null)
+        else
+            try self.cloneAs(info.child, value, memo),
         .pointer => |info| switch (info.size) {
             .one => ptr_blk: {
                 if (comptime !info.attrs.@"const") {
-                    @compileError("Builder.cloneValue expects const pointer, found " ++
-                        @typeName(ValueType));
+                    @compileError("Builder.cloneAs expects const pointer, found " ++
+                        @typeName(Target));
                 }
                 if (isStaticExpr(value)) break :ptr_blk value;
-                const key = ptrKey(value);
+                const key = NodeKey.of(value);
                 if (self.owned_ptrs.contains(key)) break :ptr_blk value;
                 if (memo.get(key)) |cached_addr| break :ptr_blk @ptrFromInt(cached_addr);
-                const boxed = try self.box(try self.cloneValue(value.*, memo));
+                const boxed = try self.box(try self.cloneAs(info.child, value.*, memo));
                 try memo.put(self.arena.child_allocator, key, @intFromPtr(boxed));
                 break :ptr_blk boxed;
             },
             .slice => slice_blk: {
                 if (comptime info.sentinel_ptr != null) {
-                    @compileError("Builder.cloneValue unsupported sentinel slice: " ++
-                        @typeName(ValueType));
+                    @compileError("Builder.cloneAs unsupported sentinel slice: " ++
+                        @typeName(Target));
                 }
                 if (value.len == 0) break :slice_blk &.{};
-                const key = ptrKey(value);
+                if (comptime @typeInfo(ValueType).pointer.child != info.child) {
+                    const items = try self.allocator().alloc(info.child, value.len);
+                    for (value, items) |item, *slot| {
+                        slot.* = try self.cloneAs(info.child, item, memo);
+                    }
+                    try self.markOwnedSlice(items);
+                    break :slice_blk items;
+                }
+                const key = NodeKey.of(value);
                 if (self.owned_ptrs.contains(key)) break :slice_blk value;
                 if (memo.get(key)) |cached_addr| {
                     const ptr: [*]const info.child = @ptrFromInt(cached_addr);
@@ -1650,71 +1504,43 @@ fn cloneValue(self: *Self, value: anytype, memo: *CloneMemo) AllocError!@TypeOf(
                     try self.allocator().dupe(u8, value)
                 else elem_blk: {
                     const items = try self.allocator().alloc(info.child, value.len);
-                    for (value, items) |item, *slot| slot.* = try self.cloneValue(item, memo);
+                    for (value, items) |item, *slot| {
+                        slot.* = try self.cloneAs(info.child, item, memo);
+                    }
                     break :elem_blk items;
                 };
                 try self.markOwnedSlice(copied);
                 try memo.put(self.arena.child_allocator, key, @intFromPtr(copied.ptr));
                 break :slice_blk copied;
             },
-            else => @compileError("Builder.cloneValue unsupported pointer: " ++
-                @typeName(ValueType)),
+            else => @compileError("Builder.cloneAs unsupported pointer: " ++ @typeName(Target)),
         },
         .@"struct" => |info| struct_blk: {
-            var copied: ValueType = undefined;
-            inline for (info.field_names) |field_name| {
-                @field(copied, field_name) = try self.cloneValue(@field(value, field_name), memo);
+            var copied: Target = undefined;
+            inline for (
+                info.field_names,
+                info.field_types,
+                info.field_attrs,
+            ) |field_name, FieldType, attrs| {
+                @field(copied, field_name) = if (@hasField(ValueType, field_name))
+                    try self.cloneAs(FieldType, @field(value, field_name), memo)
+                else
+                    comptime attrs.defaultValue(FieldType).?;
             }
             break :struct_blk copied;
         },
         .@"union" => |info| union_blk: {
             if (info.tag_type == null) {
-                @compileError("Builder.cloneValue requires tagged union, found " ++
-                    @typeName(ValueType));
+                @compileError("Builder.cloneAs requires tagged union, found " ++ @typeName(Target));
             }
             break :union_blk switch (value) {
                 inline else => |payload, tag| @unionInit(
-                    ValueType,
+                    Target,
                     @tagName(tag),
-                    try self.cloneValue(payload, memo),
+                    try self.cloneAs(@FieldType(Target, @tagName(tag)), payload, memo),
                 ),
             };
         },
-        else => @compileError("Builder.cloneValue unsupported type: " ++ @typeName(ValueType)),
+        else => @compileError("Builder.cloneAs unsupported type: " ++ @typeName(Target)),
     };
-}
-
-fn copyExprsWithMemo(
-    self: *Self,
-    expressions: []const *const Expression,
-    memo: *CloneMemo,
-) AllocError![]const Expression {
-    if (expressions.len == 0) return &.{};
-    const copied = try self.allocator().alloc(Expression, expressions.len);
-    for (expressions, copied) |expr, *slot| {
-        slot.* = try self.cloneExprValueWithMemo(expr, memo);
-    }
-    try self.markOwnedSlice(copied);
-    return copied;
-}
-
-fn escapeName(self: *Self, raw: []const u8, comptime is_capture: bool) IdentError![]const u8 {
-    const escaped = if (is_capture)
-        try Identifier.escapeCapture(self.allocator(), raw)
-    else
-        try Identifier.escape(self.allocator(), raw);
-    try self.markOwnedSlice(escaped);
-    return escaped;
-}
-
-fn escapeOptName(self: *Self, name: ?[]const u8, comptime is_capture: bool) IdentError!?[]const u8 {
-    return if (name) |raw| try self.escapeName(raw, is_capture) else null;
-}
-
-fn escapeCapture(self: *Self, capture: ControlFlow.Capture) IdentError!ControlFlow.Capture {
-    return .{ .name = try self.escapeName(capture.name, true), .by_pointer = capture.by_pointer };
-}
-
-fn escapeOptCapture(self: *Self, capture: ?ControlFlow.Capture) IdentError!?ControlFlow.Capture {
-    return if (capture) |item| try self.escapeCapture(item) else null;
 }

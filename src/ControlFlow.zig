@@ -114,10 +114,6 @@ pub const Body = union(enum) {
     /// `continue`, nested block, or—in `else_body` only—nested control flow).
     statement: *const Block.Statement,
 
-    fn validate(body: Body, allow_control_flow: bool) Error!void {
-        return descriptor_check.branchStatement(body, allow_control_flow);
-    }
-
     /// Emit this branch body under `mode` and report whether its final token is `;`.
     pub fn emitBranch(
         body: Body,
@@ -297,8 +293,9 @@ pub const For = struct {
         allocator: std.mem.Allocator,
         context: *AstContext,
     ) anyerror!Block.StatementEmitResult {
-        try descriptor_check.forHeader(self.inputs.len, self.captures.len);
-        try validateBranches(self.body, self.else_body, null);
+        const fast = descriptor_check.fast_sink;
+        try descriptor_check.forHeader(self.inputs.len, self.captures.len, fast);
+        try descriptor_check.controlBranches("for", "body", self.body, self.else_body, null, fast);
 
         const emitter = context.emitter(allocator);
         const has_else = self.else_body != null;
@@ -475,7 +472,9 @@ pub const Switch = struct {
         allocator: std.mem.Allocator,
         context: *AstContext,
     ) anyerror!Ast.Node.Index {
-        for (self.prongs) |prong| try descriptor_check.switchProng(prong);
+        for (self.prongs) |prong| {
+            try descriptor_check.switchProng(prong, descriptor_check.fast_sink);
+        }
         const emitter = context.emitter(allocator);
         var prong_nodes = try ChildNodes.init(allocator, context, self.prongs.len, 0);
         const label_token = try emitter.optLabel(self.label);
@@ -516,7 +515,14 @@ fn emitConditional(
     const is_while = @TypeOf(stmt) == While;
     if (!is_expr) {
         const body = if (is_while) stmt.body else stmt.then_body;
-        try validateBranches(body, stmt.else_body, stmt.else_capture);
+        try descriptor_check.controlBranches(
+            if (is_while) "while" else "if",
+            if (is_while) "body" else "then_body",
+            body,
+            stmt.else_body,
+            stmt.else_capture,
+            descriptor_check.fast_sink,
+        );
         if (is_while) try emitLoopPrefix(out, stmt.label, stmt.is_inline);
     }
     const keyword, const cond = try emitConditionHeader(
@@ -648,12 +654,6 @@ fn emitBranches(
         .else_node = null,
         .ends_with_semicolon = body_res.ends_with_semicolon,
     };
-}
-
-fn validateBranches(body: Body, else_body: ?Body, else_capture: ?[]const u8) Error!void {
-    if (else_capture != null and else_body == null) return error.UnexpectedElseCapture;
-    try body.validate(false);
-    if (else_body) |fallback| try fallback.validate(true);
 }
 
 fn emitConditionHeader(

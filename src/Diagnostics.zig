@@ -128,19 +128,25 @@ pub const PathSegment = union(enum) {
                 @tagName(tag) ++ "(\"{f}\")",
                 .{std.zig.fmtString(name)},
             ),
-            .member_index => |index| try writer.print("members[{d}]", .{index}),
-            .field_index => |index| try writer.print("fields[{d}]", .{index}),
-            .parameter => |index| try writer.print("parameters[{d}]", .{index}),
-            .statement => |index| try writer.print("statements[{d}]", .{index}),
-            .argument => |index| try writer.print("arguments[{d}]", .{index}),
-            .element => |index| try writer.print("elements[{d}]", .{index}),
-            .for_input => |index| try writer.print("inputs[{d}]", .{index}),
-            .for_capture => |index| try writer.print("captures[{d}]", .{index}),
-            .error_name => |index| try writer.print("error_set[{d}]", .{index}),
-            .switch_prong => |index| try writer.print("prongs[{d}]", .{index}),
-            .switch_item => |index| try writer.print("items[{d}]", .{index}),
             .slot => |name| try writer.writeAll(name),
+            inline else => |index, tag| try writer.print(
+                comptime indexPrefix(tag) ++ "[{d}]",
+                .{index},
+            ),
         }
+    }
+
+    fn indexPrefix(comptime tag: std.meta.Tag(PathSegment)) []const u8 {
+        return switch (tag) {
+            .member_index => "members",
+            .field_index => "fields",
+            .for_input => "inputs",
+            .for_capture => "captures",
+            .error_name => "error_set",
+            .switch_prong => "prongs",
+            .switch_item => "items",
+            else => @tagName(tag) ++ "s",
+        };
     }
 
     fn clone(self: PathSegment, allocator: Allocator) Allocator.Error!PathSegment {
@@ -194,12 +200,7 @@ pub const Diagnostic = struct {
             slot.* = try segment.clone(allocator);
             cloned_count += 1;
         }
-        const owned_detail = try allocator.dupe(u8, detail);
-        return .{
-            .code = code,
-            .path = owned_path,
-            .detail = owned_detail,
-        };
+        return .{ .code = code, .path = owned_path, .detail = try allocator.dupe(u8, detail) };
     }
 
     /// Release all path segments, cloned strings, and `detail` with `allocator`.
@@ -233,10 +234,7 @@ pub const Diagnostic = struct {
 
     /// Allocate and return the formatted path string owned by the caller.
     pub fn formatPathAlloc(self: Diagnostic, allocator: Allocator) Allocator.Error![]u8 {
-        var buffer: std.Io.Writer.Allocating = .init(allocator);
-        errdefer buffer.deinit();
-        self.formatPath(&buffer.writer) catch return error.OutOfMemory;
-        return buffer.toOwnedSlice();
+        return std.fmt.allocPrint(allocator, "{f}", .{std.fmt.alt(self, .formatPath)});
     }
 
     /// Allocate and return the complete formatted diagnostic (`[code] path: detail`).
@@ -257,32 +255,13 @@ pub fn codeFromError(err: errors.Error) Code {
         error.DepthLimitExceeded => .depth_limit_exceeded,
         error.NodeBudgetExceeded => .node_budget_exceeded,
         error.IndexOverflow => .index_overflow,
-        error.InvalidLifecycle,
-        error.MissingRootNode,
-        error.InvalidRootNode,
-        => .invalid_lifecycle,
+        error.InvalidLifecycle, error.MissingRootNode, error.InvalidRootNode => .invalid_lifecycle,
         error.OpaqueDescriptorUnchecked => .opaque_descriptor_unchecked,
         error.InvalidAstInvariant => .invalid_ast_invariant,
         error.UnsupportedPointerQualifier => .unsupported_descriptor,
-        error.InvalidComptimeDeclaration,
-        error.MissingBackingType,
-        error.MissingFieldType,
-        error.NonContiguousFields,
-        error.UnexpectedBackingType,
-        error.MissingParameterName,
-        error.MissingParameterType,
-        error.ConflictingParameterType,
-        error.ConflictingParameterModifier,
-        error.InvalidFunctionModifier,
-        error.UnexpectedFunctionBody,
-        error.ParameterCountMismatch,
-        error.EmptyForInputs,
-        error.CaptureCountMismatch,
-        error.UnexpectedElseCapture,
-        error.InvalidBranchStatement,
-        error.InvalidSwitchProng,
-        error.UnexpectedEnumFieldType,
-        error.MissingTokenSpelling,
-        => .invalid_descriptor,
+        error.UnexpectedEnumFieldType, error.MissingTokenSpelling => .invalid_descriptor,
+        else => |desc_err| switch (@as(errors.DescriptorError, desc_err)) {
+            else => .invalid_descriptor,
+        },
     };
 }

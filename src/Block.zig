@@ -266,7 +266,8 @@ pub const Statement = union(enum) {
         mode: StatementMode,
     ) anyerror!StatementEmitResult {
         if (mode != .block_statement) {
-            try descriptor_check.branchStatement(.{ .statement = &statement }, false);
+            const fast = descriptor_check.fast_sink;
+            try descriptor_check.branchStatement(.{ .statement = &statement }, false, fast);
         }
         const emitter = context.emitter(allocator);
         const node = switch (statement) {
@@ -288,7 +289,7 @@ pub const Statement = union(enum) {
                 context,
             ),
             inline .@"comptime", .@"defer", .@"errdefer" => |body, kind| {
-                try descriptor_check.branchStatement(body, false);
+                try descriptor_check.branchStatement(body, false, descriptor_check.fast_sink);
                 const keyword_token = try emitter.token(
                     @field(std.zig.Token.Tag, "keyword_" ++ @tagName(kind)),
                     null,

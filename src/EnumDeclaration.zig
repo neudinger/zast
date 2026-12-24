@@ -149,11 +149,12 @@ pub fn init(
 /// after init, either through a mutable descriptor or through a borrowed alias.
 /// It does not validate field type annotations, names, duplicates, or value ranges.
 fn validateBackingType(self: *const Self) errors.EnumError!void {
-    if (descriptor_check.enumBacking(
+    return descriptor_check.enumBacking(
         self.backing_type,
         self.non_exhaustive,
         self.fields,
-    ) != null) return error.MissingBackingType;
+        descriptor_check.fast_sink,
+    );
 }
 
 /// Emit `enum(backing_type) { ... }` or `enum { ... }` and return its node.

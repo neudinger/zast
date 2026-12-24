@@ -109,7 +109,8 @@ pub fn emit(
     name: []const u8,
     visibility: Visibility,
 ) !void {
-    try descriptor_check.comptimeDeclaration(declaration, false, visibility);
+    const fast = descriptor_check.fast_sink;
+    try descriptor_check.comptimeDeclaration(declaration, false, visibility, fast);
     const declaration_node = try declaration.emitNode(allocator, context, name, visibility);
     try context.addDeclaration(allocator, declaration_node);
 }
@@ -142,7 +143,8 @@ pub fn emitNode(
     name: []const u8,
     visibility: Visibility,
 ) !Ast.Node.Index {
-    try descriptor_check.comptimeDeclaration(declaration, true, visibility);
+    const fast = descriptor_check.fast_sink;
+    try descriptor_check.comptimeDeclaration(declaration, true, visibility, fast);
     return emitBinding(context.emitter(allocator), name, visibility, .{
         .is_var = declaration.kind == .variable,
         .is_comptime = declaration.is_comptime,
