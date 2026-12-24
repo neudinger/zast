@@ -87,6 +87,8 @@
 const std = @import("std");
 const AstContext = @import("AstContext.zig");
 const Expression = @import("Expression.zig").Expression;
+const Allocator = std.mem.Allocator;
+const Ast = std.zig.Ast;
 /// This file is the component struct; descriptions own no allocations.
 const Self = @This();
 
@@ -106,18 +108,23 @@ value: ?Expression = null,
 ///
 /// Uses the context's allocator; allocation and child type errors propagate
 /// and may leave partial output on failure.
-pub fn emit(field_description: Self, allocator: std.mem.Allocator, context: *AstContext) anyerror!std.zig.Ast.Node.Index {
-    const field_token = try context.token(allocator, .identifier, field_description.name);
-    const type_node = if (field_description.type_expression) |type_expression| field_type_blk: {
-        _ = try context.token(allocator, .colon, null);
-        break :field_type_blk try type_expression.emitTypeExpression(allocator, context);
-    } else try context.addNode(allocator, .identifier, field_token, undefined);
-
-    const value_node = try Expression.emitOptional(field_description.value, allocator, context, &.{.equal}, &.{});
-
-    const field_node = try context.addNode(allocator, .container_field_init, field_token, .{
+pub fn emit(field: Self, allocator: Allocator, context: *AstContext) anyerror!Ast.Node.Index {
+    const out = context.emitter(allocator);
+    const field_token = try out.token(.identifier, field.name);
+    const type_node = if (field.type_expression) |type_expr| type_blk: {
+        try out.syntax(.colon);
+        break :type_blk try type_expr.emitTypeExpression(allocator, context);
+    } else try out.addNode(.identifier, field_token, undefined);
+    const value_node = try Expression.emitOptional(
+        field.value,
+        allocator,
+        context,
+        &.{.equal},
+        &.{},
+    );
+    const node = try out.addNode(.container_field_init, field_token, .{
         .node_and_opt_node = .{ type_node, value_node },
     });
-    _ = try context.token(allocator, .comma, null);
-    return field_node;
+    try out.syntax(.comma);
+    return node;
 }

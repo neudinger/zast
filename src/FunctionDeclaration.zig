@@ -260,7 +260,7 @@ const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
 const ChildNodes = @import("ChildNodes.zig");
-const InitResult = @import("InitResult.zig").InitResult;
+const InitResult = @import("InitResult.zig");
 const Expression = @import("Expression.zig").Expression;
 const Block = @import("Block.zig");
 const Declaration = @import("Declaration.zig");
@@ -380,17 +380,18 @@ pub const Parameter = struct {
         allocator: std.mem.Allocator,
         context: *AstContext,
     ) anyerror!Ast.Node.OptionalIndex {
+        const emit_ctx = context.emitter(allocator);
         try parameter.validate();
-        if (parameter.is_comptime) _ = try context.token(allocator, .keyword_comptime, null);
-        if (parameter.is_noalias) _ = try context.token(allocator, .keyword_noalias, null);
+        if (parameter.is_comptime) try emit_ctx.syntax(.keyword_comptime);
+        if (parameter.is_noalias) try emit_ctx.syntax(.keyword_noalias);
         if (parameter.name) |name| {
-            _ = try context.token(allocator, .identifier, name);
-            _ = try context.token(allocator, .colon, null);
+            _ = try emit_ctx.token(.identifier, name);
+            try emit_ctx.syntax(.colon);
         }
         if (parameter.type_expression) |type_expr| {
             return (try type_expr.emitTypeExpression(allocator, context)).toOptional();
         }
-        _ = try context.token(allocator, .keyword_anytype, null);
+        try emit_ctx.syntax(.keyword_anytype);
         return .none;
     }
 };
@@ -483,14 +484,12 @@ pub fn init(
     parameters: anytype,
     return_type: Expression,
     body: Block,
-) !InitResult(Self, @TypeOf(parameters)) {
-    const declaration = try allocator.create(Self);
-    declaration.* = .{
+) !InitResult.InitResult(Self, @TypeOf(parameters)) {
+    return InitResult.create(allocator, @TypeOf(parameters), Self{
         .return_type = return_type,
         .body = body,
-        .parameters = if (@TypeOf(parameters) == @TypeOf(null)) &.{} else parameters,
-    };
-    return declaration;
+        .parameters = InitResult.sliceOrEmpty(Parameter, parameters),
+    });
 }
 
 /// Validate every parameter in a named definition before writing tokens.
@@ -555,7 +554,6 @@ pub fn emitType(
     allocator: std.mem.Allocator,
     context: *AstContext,
 ) !Ast.Node.Index {
-    try descriptor_check.functionHeader(self, false);
     return self.emitPrototype(allocator, context, null, .private);
 }
 
@@ -614,16 +612,14 @@ pub fn emitNode(
     name: []const u8,
     visibility: Declaration.Visibility,
 ) !Ast.Node.Index {
-    try descriptor_check.functionHeader(self, true);
-    try self.validateParameters();
+    const emit_ctx = context.emitter(allocator);
     const prototype_node = try self.emitPrototype(allocator, context, name, visibility);
     if (self.modifier == .@"extern") {
-        _ = try context.token(allocator, .semicolon, null);
+        try emit_ctx.syntax(.semicolon);
         return prototype_node;
     }
     const body_node = try self.body.emit(allocator, context);
-    return context.addNode(
-        allocator,
+    return emit_ctx.addNode(
         .fn_decl,
         context.nodes.items(.main_token)[@backingInt(prototype_node)],
         .{ .node_and_node = .{ prototype_node, body_node } },
@@ -690,87 +686,77 @@ fn emitPrototype(
     name: ?[]const u8,
     visibility: Declaration.Visibility,
 ) !Ast.Node.Index {
+    const is_named = name != null;
+    try descriptor_check.functionHeader(self, is_named);
     var typed_count: usize = 0;
     for (self.parameters) |parameter| {
-        try parameter.validate();
+        try descriptor_check.parameter(parameter, is_named);
         if (!parameter.is_anytype) typed_count += 1;
     }
+    const emit_ctx = context.emitter(allocator);
     var children = try ChildNodes.init(allocator, context, typed_count, 1);
 
-    if (visibility == .public) _ = try context.token(allocator, .keyword_pub, null);
+    if (visibility == .public) try emit_ctx.syntax(.keyword_pub);
     switch (self.modifier) {
         .none => {},
-        inline .@"inline", .@"noinline", .@"export" => |_, tag| _ = try context.token(
-            allocator,
-            @field(std.zig.Token.Tag, "keyword_" ++ @tagName(tag)),
-            null,
-        ),
-        .@"extern" => |library_name| {
-            _ = try context.token(allocator, .keyword_extern, null);
-            if (library_name) |spelling| {
-                _ = try context.token(allocator, .string_literal, spelling);
+        inline else => |payload, tag| {
+            try emit_ctx.syntax(@field(std.zig.Token.Tag, "keyword_" ++ @tagName(tag)));
+            if (tag == .@"extern") {
+                if (payload) |spelling| _ = try emit_ctx.token(.string_literal, spelling);
             }
         },
     }
-    const function_token = try context.token(allocator, .keyword_fn, null);
-    if (name) |function_name| _ = try context.token(allocator, .identifier, function_name);
-    _ = try context.token(allocator, .l_paren, null);
+    const function_token = try emit_ctx.token(.keyword_fn, null);
+    if (name) |function_name| _ = try emit_ctx.token(.identifier, function_name);
+    try emit_ctx.syntax(.l_paren);
     for (self.parameters, 0..) |parameter, parameter_index| {
-        if (parameter_index != 0) _ = try context.token(allocator, .comma, null);
+        if (parameter_index != 0) try emit_ctx.syntax(.comma);
         if ((try parameter.emit(allocator, context)).unwrap()) |type_node| {
             if (children.len >= children.count) return error.ParameterCountMismatch;
             children.appendAssumeCapacity(context, type_node);
         }
     }
     if (children.len != children.count) return error.ParameterCountMismatch;
-    _ = try context.token(allocator, .r_paren, null);
-    const align_node = try Expression.emitOptional(
-        self.alignment,
-        allocator,
-        context,
-        &.{ .keyword_align, .l_paren },
-        &.{.r_paren},
-    );
-    const callconv_node = try Expression.emitOptional(
-        self.calling_convention,
-        allocator,
-        context,
-        &.{ .keyword_callconv, .l_paren },
-        &.{.r_paren},
-    );
-    if (self.inferred_error_set) _ = try context.token(allocator, .bang, null);
-    const return_node = try self.return_type.emitTypeExpression(allocator, context);
-    if (align_node == .none and callconv_node == .none) {
-        if (!children.uses_extra) {
-            return context.addNode(allocator, .fn_proto_simple, function_token, .{
-                .opt_node_and_opt_node = .{ children.inline_nodes[0], return_node.toOptional() },
-            });
-        }
-        const range_index = try children.appendRange(allocator, context);
-        return context.addNode(allocator, .fn_proto_multi, function_token, .{
-            .extra_and_opt_node = .{ range_index, return_node.toOptional() },
-        });
-    }
+    try emit_ctx.syntax(.r_paren);
+
     const none_word = @backingInt(Ast.Node.OptionalIndex.none);
-    const extra_words = [6]u32{
+    var extra_words = [6]u32{
         @backingInt(children.range.start),
         if (children.uses_extra)
             @backingInt(children.range.end)
         else
             @backingInt(children.inline_nodes[0]),
-        @backingInt(align_node),
         none_word,
         none_word,
-        @backingInt(callconv_node),
+        none_word,
+        none_word,
     };
+    inline for (.{
+        .{ self.alignment, std.zig.Token.Tag.keyword_align, 2 },
+        .{ self.calling_convention, std.zig.Token.Tag.keyword_callconv, 5 },
+    }) |clause| {
+        extra_words[clause[2]] = @backingInt(
+            try Expression.emitClause(clause[0], allocator, context, clause[1]),
+        );
+    }
+    if (self.inferred_error_set) try emit_ctx.syntax(.bang);
+    const return_node = try self.return_type.emitTypeExpression(allocator, context);
+
+    const has_clauses = extra_words[2] != none_word or extra_words[5] != none_word;
+    if (!has_clauses and !children.uses_extra) {
+        return emit_ctx.addNode(.fn_proto_simple, function_token, .{
+            .opt_node_and_opt_node = .{ children.inline_nodes[0], return_node.toOptional() },
+        });
+    }
     const extra_index = try context.addExtra(
         allocator,
-        if (children.uses_extra) &extra_words else extra_words[1..],
+        extra_words[@intFromBool(!children.uses_extra)..if (has_clauses) 6 else 2],
     );
-    return context.addNode(
-        allocator,
-        if (children.uses_extra) .fn_proto else .fn_proto_one,
-        function_token,
-        .{ .extra_and_opt_node = .{ extra_index, return_node.toOptional() } },
-    );
+    const proto_tag: Ast.Node.Tag = if (has_clauses)
+        (if (children.uses_extra) .fn_proto else .fn_proto_one)
+    else
+        .fn_proto_multi;
+    return emit_ctx.addNode(proto_tag, function_token, .{
+        .extra_and_opt_node = .{ extra_index, return_node.toOptional() },
+    });
 }

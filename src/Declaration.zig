@@ -143,24 +143,11 @@ pub fn emitNode(
     visibility: Visibility,
 ) !Ast.Node.Index {
     try descriptor_check.comptimeDeclaration(declaration, true, visibility);
-    if (visibility == .public) _ = try context.token(allocator, .keyword_pub, null);
-    if (declaration.is_comptime) _ = try context.token(allocator, .keyword_comptime, null);
-    const keyword: std.zig.Token.Tag = if (declaration.kind == .constant) .keyword_const else .keyword_var;
-    const declaration_token = try context.token(allocator, keyword, null);
-    _ = try context.token(allocator, .identifier, name);
-
-    var type_node: Ast.Node.OptionalIndex = .none;
-    if (declaration.type_expression) |type_expression| {
-        _ = try context.token(allocator, .colon, null);
-        type_node = (try type_expression.emitTypeExpression(allocator, context)).toOptional();
-    }
-    _ = try context.token(allocator, .equal, null);
-    const value_node = try declaration.value.emit(allocator, context);
-    _ = try context.token(allocator, .semicolon, null);
-
-    return context.addNode(allocator, .simple_var_decl, declaration_token, .{
-        .opt_node_and_opt_node = .{ type_node, value_node.toOptional() },
-    });
+    return emitBinding(context.emitter(allocator), name, visibility, .{
+        .is_var = declaration.kind == .variable,
+        .is_comptime = declaration.is_comptime,
+        .type_expression = declaration.type_expression,
+    }, declaration.value);
 }
 
 /// Emit `[pub] const name = type;` and register its declaration node at the root.
@@ -205,15 +192,43 @@ pub fn emitTypeDeclaration(
     name: []const u8,
     visibility: Visibility,
 ) !void {
-    if (visibility == .public) _ = try context.token(allocator, .keyword_pub, null);
-    const declaration_token = try context.token(allocator, .keyword_const, null);
-    _ = try context.token(allocator, .identifier, name);
-    _ = try context.token(allocator, .equal, null);
-    const type_node = try type_description.emitType(allocator, context);
-    _ = try context.token(allocator, .semicolon, null);
+    const out = context.emitter(allocator);
+    const node = try emitBinding(out, name, visibility, .{}, type_description);
+    try context.addDeclaration(allocator, node);
+}
 
-    const declaration_node = try context.addNode(allocator, .simple_var_decl, declaration_token, .{
-        .opt_node_and_opt_node = .{ .none, type_node.toOptional() },
+const BindingHeader = struct {
+    is_var: bool = false,
+    is_comptime: bool = false,
+    type_expression: ?Expression = null,
+};
+
+fn emitBinding(
+    out: AstContext.Emitter,
+    name: []const u8,
+    visibility: Visibility,
+    header: BindingHeader,
+    value_emitter: anytype,
+) !Ast.Node.Index {
+    if (visibility == .public) try out.syntax(.keyword_pub);
+    if (header.is_comptime) try out.syntax(.keyword_comptime);
+    const keyword: std.zig.Token.Tag = if (header.is_var) .keyword_var else .keyword_const;
+    const decl_token = try out.token(keyword, null);
+    _ = try out.token(.identifier, name);
+    const type_node = try Expression.emitOptionalType(
+        header.type_expression,
+        out.allocator,
+        out.context,
+        &.{.colon},
+        &.{},
+    );
+    try out.syntax(.equal);
+    const value_node = if (@TypeOf(value_emitter) == Expression)
+        try value_emitter.emit(out.allocator, out.context)
+    else
+        try value_emitter.emitType(out.allocator, out.context);
+    try out.syntax(.semicolon);
+    return out.addNode(.simple_var_decl, decl_token, .{
+        .opt_node_and_opt_node = .{ type_node, value_node.toOptional() },
     });
-    try context.addDeclaration(allocator, declaration_node);
 }

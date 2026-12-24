@@ -143,7 +143,7 @@ const std = @import("std");
 const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
-const InitResult = @import("InitResult.zig").InitResult;
+const InitResult = @import("InitResult.zig");
 const Expression = @import("Expression.zig").Expression;
 const Field = @import("Field.zig");
 const Declaration = @import("Declaration.zig");
@@ -162,6 +162,17 @@ pub const Layout = enum {
     @"packed",
 };
 
+fn Named(comptime Decl: type) type {
+    return struct {
+        /// Complete identifier spelling; not escaped by the emitter.
+        name: []const u8,
+        /// Borrowed declaration description.
+        declaration: Decl,
+        /// Whether to prefix this member with `pub`, independently of the struct.
+        visibility: Declaration.Visibility = .private,
+    };
+}
+
 /// One borrowed member of a struct namespace, emitted in source order.
 ///
 /// Fields reuse `Field`; named bindings reuse `Declaration`. Function
@@ -171,23 +182,9 @@ pub const Member = union(enum) {
     /// A named instance field with a required type and an optional default value.
     field: Field,
     /// A function in this namespace; an explicit self parameter makes a method.
-    function: struct {
-        /// Complete identifier spelling; not escaped by the emitter.
-        name: []const u8,
-        /// Borrowed function descriptor, including parameters and body.
-        declaration: *const FunctionDeclaration,
-        /// Whether to prefix this member with `pub`, independently of the struct.
-        visibility: Declaration.Visibility = .private,
-    },
+    function: Named(*const FunctionDeclaration),
     /// A namespace `const`/`var`, including a type alias, rather than an instance field.
-    declaration: struct {
-        /// Complete identifier spelling; not escaped by the emitter.
-        name: []const u8,
-        /// Borrowed binding description, with type and initializer expressions.
-        declaration: Declaration,
-        /// Whether to prefix this member with `pub`, independently of the struct.
-        visibility: Declaration.Visibility = .private,
-    },
+    declaration: Named(Declaration),
 
     /// Emit a member and return its node without root registration.
     /// The enclosing struct validates the complete member list before emission.
@@ -244,13 +241,15 @@ members: []const Member = &.{},
 ///     count: u32,
 /// };
 /// ```
-pub fn init(allocator: std.mem.Allocator, layout: Layout, members: anytype) !InitResult(Self, @TypeOf(members)) {
-    const declaration = try allocator.create(Self);
-    declaration.* = .{
+pub fn init(
+    allocator: std.mem.Allocator,
+    layout: Layout,
+    members: anytype,
+) !InitResult.InitResult(Self, @TypeOf(members)) {
+    return InitResult.create(allocator, @TypeOf(members), Self{
         .layout = layout,
-        .members = if (@TypeOf(members) == @TypeOf(null)) &.{} else members,
-    };
-    return declaration;
+        .members = InitResult.sliceOrEmpty(Member, members),
+    });
 }
 
 /// Check backing-type layout, field types/grouping, and method headers/parameters.
@@ -310,16 +309,15 @@ pub fn emitType(
     context: *AstContext,
 ) !std.zig.Ast.Node.Index {
     try self.validateMembers();
+    const emit_ctx = context.emitter(allocator);
     switch (self.layout) {
         .automatic => {},
-        inline .@"extern", .@"packed" => |layout| _ = try context.token(
-            allocator,
+        inline .@"extern", .@"packed" => |layout| try emit_ctx.syntax(
             @field(std.zig.Token.Tag, "keyword_" ++ @tagName(layout)),
-            null,
         ),
     }
-    const struct_token = try context.token(allocator, .keyword_struct, null);
-    const backing_node = try Expression.emitOptional(
+    const struct_token = try emit_ctx.token(.keyword_struct, null);
+    const backing_node = try Expression.emitOptionalType(
         self.backing_type,
         allocator,
         context,

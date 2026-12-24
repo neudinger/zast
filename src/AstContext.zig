@@ -698,7 +698,7 @@ pub const Emitter = struct {
     /// Emit a pipe-delimited capture list `|a, *b|`.
     ///
     /// Elements may be plain `[]const u8` capture names or structs with `.name`
-    /// and `.by_ref` fields.
+    /// and `.by_pointer` fields.
     pub fn captures(self: Emitter, items: anytype) ResultError!void {
         try self.syntax(.pipe);
         for (items, 0..) |item, index| {
@@ -706,7 +706,7 @@ pub const Emitter = struct {
             if (@TypeOf(item) == []const u8) {
                 _ = try self.token(.identifier, item);
             } else {
-                if (item.by_ref) try self.syntax(.asterisk);
+                if (item.by_pointer) try self.syntax(.asterisk);
                 _ = try self.token(.identifier, item.name);
             }
         }

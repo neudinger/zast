@@ -54,7 +54,7 @@ const std = @import("std");
 const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
-const InitResult = @import("InitResult.zig").InitResult;
+const InitResult = @import("InitResult.zig");
 const Container = @import("Container.zig");
 const Declaration = @import("Declaration.zig");
 
@@ -183,13 +183,11 @@ pub fn init(
     allocator: std.mem.Allocator,
     tag_type: TagType,
     fields: anytype,
-) !InitResult(Self, @TypeOf(fields)) {
-    const declaration = try allocator.create(Self);
-    declaration.* = .{
+) !InitResult.InitResult(Self, @TypeOf(fields)) {
+    return InitResult.create(allocator, @TypeOf(fields), Self{
         .tag_type = tag_type,
-        .fields = if (@TypeOf(fields) == @TypeOf(null)) &.{} else fields,
-    };
-    return declaration;
+        .fields = InitResult.sliceOrEmpty(Field, fields),
+    });
 }
 
 /// Reject untagged union fields without an explicit payload type.
@@ -242,40 +240,45 @@ fn validateFields(self: *const Self) errors.UnionError!void {
 ///     boolean: bool,
 /// }
 /// ```
-pub fn emitType(self: *const Self, allocator: std.mem.Allocator, context: *AstContext) !std.zig.Ast.Node.Index {
+pub fn emitType(
+    self: *const Self,
+    allocator: std.mem.Allocator,
+    context: *AstContext,
+) !std.zig.Ast.Node.Index {
     try self.validateFields();
-
-    const union_token = try context.token(allocator, .keyword_union, null);
+    const emit_ctx = context.emitter(allocator);
+    const union_token = try emit_ctx.token(.keyword_union, null);
     var argument_node: ?std.zig.Ast.Node.Index = null;
-    if (self.tag_type != .untagged) _ = try context.token(allocator, .l_paren, null);
-    switch (self.tag_type) {
-        .untagged => {},
-        .inferred => _ = try context.token(allocator, .keyword_enum, null),
-        inline .backing_type, .enum_type => |type_expression, tag_kind| {
-            if (tag_kind == .backing_type) {
-                _ = try context.token(allocator, .keyword_enum, null);
-                _ = try context.token(allocator, .l_paren, null);
-            }
+    const kind: Container.Kind = switch (self.tag_type) {
+        .untagged => .plain,
+        .inferred => inferred_blk: {
+            try emit_ctx.syntaxList(&.{ .l_paren, .keyword_enum, .r_paren });
+            break :inferred_blk .tagged_union;
+        },
+        .backing_type => |type_expression| backing_blk: {
+            try emit_ctx.syntaxList(&.{ .l_paren, .keyword_enum, .l_paren });
+            argument_node = try type_expression.emit(allocator, context);
+            try emit_ctx.syntaxList(&.{ .r_paren, .r_paren });
+            break :backing_blk .tagged_union;
+        },
+        .enum_type => |type_expression| enum_blk: {
+            try emit_ctx.syntax(.l_paren);
             // A bare enum keyword means union(enum), not an enum type literal.
             // Group borrowed tag emitters; named tag expressions keep their spelling.
-            const argument = if (tag_kind == .enum_type and type_expression == .type_description)
+            const argument = if (type_expression == .type_description)
                 Expression{ .grouped = &type_expression }
             else
                 type_expression;
             argument_node = try argument.emit(allocator, context);
-            if (tag_kind == .backing_type) _ = try context.token(allocator, .r_paren, null);
+            try emit_ctx.syntax(.r_paren);
+            break :enum_blk .plain;
         },
-    }
-    if (self.tag_type != .untagged) _ = try context.token(allocator, .r_paren, null);
-    const container: Container = .{
+    };
+    return (Container{
         .main_token = union_token,
         .argument_node = argument_node,
         .fields = self.fields,
-    };
-    return switch (self.tag_type) {
-        .untagged, .enum_type => container.emit(allocator, .plain, context),
-        .inferred, .backing_type => container.emit(allocator, .tagged_union, context),
-    };
+    }).emit(allocator, kind, context);
 }
 
 /// Emit `[pub] const name = union... { ... };` and register its root declaration.

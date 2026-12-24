@@ -114,7 +114,7 @@ trailing_field: ?Field = null,
 pub fn emit(
     container: Self,
     allocator: std.mem.Allocator,
-    comptime kind: Kind,
+    kind: Kind,
     context: *AstContext,
 ) anyerror!Ast.Node.Index {
     return container.emitMembers(allocator, kind, container.fields, true, context);
@@ -176,51 +176,49 @@ pub fn emit(
 pub fn emitMembers(
     container: Self,
     allocator: std.mem.Allocator,
-    comptime kind: Kind,
+    kind: Kind,
     members: anytype,
     trailing_separator: bool,
     context: *AstContext,
 ) !Ast.Node.Index {
-    const base_tag: Ast.Node.Tag, const argument_tag: Ast.Node.Tag = comptime switch (kind) {
-        .plain => .{ .container_decl, .container_decl_arg },
-        .tagged_union => .{ .tagged_union, .tagged_union_enum_tag },
-    };
+    const family = ([2][5]Ast.Node.Tag{
+        .{
+            .container_decl,              .container_decl_trailing, .container_decl_arg,
+            .container_decl_arg_trailing, .container_decl_two,
+        },
+        .{
+            .tagged_union,                   .tagged_union_trailing, .tagged_union_enum_tag,
+            .tagged_union_enum_tag_trailing, .tagged_union_two,
+        },
+    })[@backingInt(kind)];
+    const emit_ctx = context.emitter(allocator);
     const member_count = members.len + @intFromBool(container.trailing_field != null);
-    const ends_with_separator = container.trailing_field != null or (members.len != 0 and trailing_separator);
+    const trailing_offset: usize = @intFromBool(
+        container.trailing_field != null or (members.len != 0 and trailing_separator),
+    );
     var children = try ChildNodes.init(allocator, context, member_count, 0);
 
-    _ = try context.token(allocator, .l_brace, null);
+    try emit_ctx.syntax(.l_brace);
     for (members) |member_description| {
         children.appendAssumeCapacity(context, try member_description.emit(allocator, context));
     }
     if (container.trailing_field) |field_description| {
         children.appendAssumeCapacity(context, try field_description.emit(allocator, context));
     }
-    _ = try context.token(allocator, .r_brace, null);
+    try emit_ctx.syntax(.r_brace);
 
     if (container.argument_node == null and member_count == 0) {
-        const two_tag: Ast.Node.Tag = comptime @field(Ast.Node.Tag, @tagName(base_tag) ++ "_two");
-        return context.addNode(allocator, two_tag, container.main_token, .{
+        return emit_ctx.addNode(family[4], container.main_token, .{
             .opt_node_and_opt_node = .{ .none, .none },
         });
     }
-
     if (container.argument_node) |argument_node| {
         const range_index = try children.appendRange(allocator, context);
-        return context.addNode(allocator, trailingTag(argument_tag, ends_with_separator), container.main_token, .{
+        return emit_ctx.addNode(family[2 + trailing_offset], container.main_token, .{
             .node_and_extra = .{ argument_node, range_index },
         });
     }
-    return context.addNode(allocator, trailingTag(base_tag, ends_with_separator), container.main_token, .{
+    return emit_ctx.addNode(family[trailing_offset], container.main_token, .{
         .extra_range = children.range,
     });
-}
-
-/// Select a node family's trailing-separator variant using a compile-time tag name.
-/// The base tag must have a corresponding `_trailing` variant in `std.zig.Ast`.
-fn trailingTag(comptime base_tag: Ast.Node.Tag, trailing: bool) Ast.Node.Tag {
-    return if (trailing)
-        @field(Ast.Node.Tag, @tagName(base_tag) ++ "_trailing")
-    else
-        base_tag;
 }

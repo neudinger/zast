@@ -133,16 +133,6 @@ pub const Body = union(enum) {
             .statement => |statement| statement.emitWithMode(allocator, context, mode),
         };
     }
-
-    fn emitElse(
-        else_body: Body,
-        allocator: std.mem.Allocator,
-        context: *AstContext,
-        else_capture: ?[]const u8,
-    ) anyerror!Block.StatementEmitResult {
-        try emitElseHeader(allocator, context, else_capture);
-        return else_body.emitBranch(allocator, context, .block_statement);
-    }
 };
 
 /// The clause inside a `while` loop's `: (...)` continue header.
@@ -205,25 +195,7 @@ pub const IfExpression = struct {
         allocator: std.mem.Allocator,
         context: *AstContext,
     ) anyerror!Ast.Node.Index {
-        const header = try emitConditionHeader(
-            allocator,
-            context,
-            .keyword_if,
-            self.condition.*,
-            self.payload_capture,
-        );
-        const then_node = try expression_module.emitAtPrecedence(
-            self.then_expression.*,
-            allocator,
-            context,
-            .bool_or,
-        );
-        try emitElseHeader(allocator, context, self.else_capture);
-        const else_node = try self.else_expression.emit(allocator, context);
-        return header.addExtraNode(allocator, context, .@"if", &.{
-            @backingInt(then_node),
-            @backingInt(else_node),
-        });
+        return emitConditional(self, context.emitter(allocator));
     }
 };
 
@@ -260,31 +232,7 @@ pub const If = struct {
         allocator: std.mem.Allocator,
         context: *AstContext,
     ) anyerror!Block.StatementEmitResult {
-        try validateBranches(self.then_body, self.else_body, self.else_capture);
-        const header = try emitConditionHeader(
-            allocator,
-            context,
-            .keyword_if,
-            self.condition.*,
-            self.payload_capture,
-        );
-        const then_res = try self.then_body.emitBranch(
-            allocator,
-            context,
-            branchMode(self.else_body != null),
-        );
-        if (self.else_body) |else_body| {
-            const else_res = try else_body.emitElse(allocator, context, self.else_capture);
-            const words = [_]u32{ @backingInt(then_res.node), @backingInt(else_res.node) };
-            return .{
-                .node = try header.addExtraNode(allocator, context, .@"if", &words),
-                .ends_with_semicolon = else_res.ends_with_semicolon,
-            };
-        }
-        return .{
-            .node = try header.addSimpleNode(allocator, context, .if_simple, then_res.node),
-            .ends_with_semicolon = then_res.ends_with_semicolon,
-        };
+        return emitConditional(self, context.emitter(allocator));
     }
 };
 
@@ -310,20 +258,7 @@ pub const ForInput = union(enum) {
         allocator: std.mem.Allocator,
         context: *AstContext,
     ) anyerror!Ast.Node.Index {
-        return switch (input) {
-            .expression => |expression| expression.emit(allocator, context),
-            .range => |range| {
-                const start_node = try range.start.emit(allocator, context);
-                const ellipsis_token = try context.token(allocator, .ellipsis2, null);
-                const end_node: Ast.Node.OptionalIndex = if (range.end) |end|
-                    (try expression_module.emitRangeBound(end, allocator, context)).toOptional()
-                else
-                    .none;
-                return context.addNode(allocator, .for_range, ellipsis_token, .{
-                    .node_and_opt_node = .{ start_node, end_node },
-                });
-            },
-        };
+        return emitRangeItem(input, context.emitter(allocator), .ellipsis2, .for_range, true);
     }
 };
 
@@ -365,6 +300,7 @@ pub const For = struct {
         try descriptor_check.forHeader(self.inputs.len, self.captures.len);
         try validateBranches(self.body, self.else_body, null);
 
+        const emitter = context.emitter(allocator);
         const has_else = self.else_body != null;
         const uses_full = self.inputs.len > 1 or has_else;
         // Pre-reserve contiguous [inputs..., body, (else_body)] before child emission.
@@ -375,41 +311,32 @@ pub const For = struct {
             if (uses_full) 0 else 2,
         );
 
-        _ = try emitOptionalLabel(allocator, context, self.label);
-        if (self.is_inline) _ = try context.token(allocator, .keyword_inline, null);
-        const for_token = try context.token(allocator, .keyword_for, null);
-        _ = try context.token(allocator, .l_paren, null);
-        for (self.inputs, 0..) |input, index| {
-            if (index != 0) _ = try context.token(allocator, .comma, null);
-            children.appendAssumeCapacity(context, try input.emit(allocator, context));
-        }
-        _ = try context.token(allocator, .r_paren, null);
-        try emitCaptures(allocator, context, self.captures);
+        try emitLoopPrefix(emitter, self.label, self.is_inline);
+        const for_token = try emitter.token(.keyword_for, null);
+        try emitter.syntax(.l_paren);
+        try children.appendCommaSeparated(emitter, self.inputs, ForInput.emit);
+        try emitter.syntax(.r_paren);
+        try emitter.captures(self.captures);
 
-        const body_result = try self.body.emitBranch(allocator, context, branchMode(has_else));
-        children.appendAssumeCapacity(context, body_result.node);
-        var ends_with_semicolon = body_result.ends_with_semicolon;
-        if (self.else_body) |else_body| {
-            const else_result = try else_body.emitElse(allocator, context, null);
-            children.appendAssumeCapacity(context, else_result.node);
-            ends_with_semicolon = else_result.ends_with_semicolon;
-        }
+        const branches = try emitBranches(emitter, self.body, self.else_body, null);
+        children.appendAssumeCapacity(context, branches.body_node);
+        if (branches.else_node) |else_node| children.appendAssumeCapacity(context, else_node);
 
         const node = if (!uses_full)
-            try context.addNode(allocator, .for_simple, for_token, .{
+            try emitter.addNode(.for_simple, for_token, .{
                 .node_and_node = .{
                     children.inline_nodes[0].unwrap().?,
                     children.inline_nodes[1].unwrap().?,
                 },
             })
         else
-            try context.addNode(allocator, .@"for", for_token, .{
+            try emitter.addNode(.@"for", for_token, .{
                 .@"for" = .{
                     children.range.start,
                     .{ .inputs = @intCast(self.inputs.len), .has_else = has_else },
                 },
             });
-        return .{ .node = node, .ends_with_semicolon = ends_with_semicolon };
+        return .{ .node = node, .ends_with_semicolon = branches.ends_with_semicolon };
     }
 };
 
@@ -450,50 +377,7 @@ pub const While = struct {
         allocator: std.mem.Allocator,
         context: *AstContext,
     ) anyerror!Block.StatementEmitResult {
-        try validateBranches(self.body, self.else_body, self.else_capture);
-        _ = try emitOptionalLabel(allocator, context, self.label);
-        if (self.is_inline) _ = try context.token(allocator, .keyword_inline, null);
-        const header = try emitConditionHeader(
-            allocator,
-            context,
-            .keyword_while,
-            self.condition.*,
-            self.payload_capture,
-        );
-        var continue_node: Ast.Node.OptionalIndex = .none;
-        if (self.continue_expression) |clause| {
-            _ = try context.token(allocator, .colon, null);
-            _ = try context.token(allocator, .l_paren, null);
-            const clause_node = try clause.emit(allocator, context);
-            _ = try context.token(allocator, .r_paren, null);
-            continue_node = clause_node.toOptional();
-        }
-
-        const body_res = try self.body.emitBranch(
-            allocator,
-            context,
-            branchMode(self.else_body != null),
-        );
-        if (self.else_body) |else_body| {
-            const else_res = try else_body.emitElse(allocator, context, self.else_capture);
-            const words = [_]u32{
-                @backingInt(continue_node),
-                @backingInt(body_res.node),
-                @backingInt(else_res.node),
-            };
-            return .{
-                .node = try header.addExtraNode(allocator, context, .@"while", &words),
-                .ends_with_semicolon = else_res.ends_with_semicolon,
-            };
-        }
-        const node = if (continue_node.unwrap()) |clause_node|
-            try header.addExtraNode(allocator, context, .while_cont, &.{
-                @backingInt(clause_node),
-                @backingInt(body_res.node),
-            })
-        else
-            try header.addSimpleNode(allocator, context, .while_simple, body_res.node);
-        return .{ .node = node, .ends_with_semicolon = body_res.ends_with_semicolon };
+        return emitConditional(self, context.emitter(allocator));
     }
 };
 
@@ -514,17 +398,7 @@ pub const SwitchCaseItem = union(enum) {
         allocator: std.mem.Allocator,
         context: *AstContext,
     ) anyerror!Ast.Node.Index {
-        return switch (item) {
-            .expression => |expr| expr.emit(allocator, context),
-            .range => |range| {
-                const start_node = try range.start.emit(allocator, context);
-                const ellipsis_token = try context.token(allocator, .ellipsis3, null);
-                const end_node = try range.end.emit(allocator, context);
-                return context.addNode(allocator, .switch_range, ellipsis_token, .{
-                    .node_and_node = .{ start_node, end_node },
-                });
-            },
-        };
+        return emitRangeItem(item, context.emitter(allocator), .ellipsis3, .switch_range, false);
     }
 };
 
@@ -549,33 +423,28 @@ pub const SwitchProng = struct {
         allocator: std.mem.Allocator,
         context: *AstContext,
     ) anyerror!Ast.Node.Index {
+        const out = context.emitter(allocator);
         var item_nodes = try ChildNodes.init(allocator, context, prong.items.len, 1);
-        if (prong.is_inline) _ = try context.token(allocator, .keyword_inline, null);
-        if (prong.is_else) {
-            _ = try context.token(allocator, .keyword_else, null);
-        } else {
-            for (prong.items, 0..) |item, index| {
-                if (index != 0) _ = try context.token(allocator, .comma, null);
-                item_nodes.appendAssumeCapacity(context, try item.emit(allocator, context));
-            }
-        }
-        const arrow_token = try context.token(allocator, .equal_angle_bracket_right, null);
-        if (prong.capture) |capture| try emitCaptures(allocator, context, &.{capture});
+        if (prong.is_inline) try out.syntax(.keyword_inline);
+        if (prong.is_else)
+            try out.syntax(.keyword_else)
+        else
+            try item_nodes.appendCommaSeparated(out, prong.items, SwitchCaseItem.emit);
+        const arrow = try out.token(.equal_angle_bracket_right, null);
+        try out.optCapture(prong.capture);
         const target = try prong.body.emitBranch(allocator, context, .unterminated);
         if (!item_nodes.uses_extra) {
             const tag: Ast.Node.Tag = if (prong.is_inline)
                 .switch_case_inline_one
             else
                 .switch_case_one;
-            return context.addNode(allocator, tag, arrow_token, .{
+            return out.addNode(tag, arrow, .{
                 .opt_node_and_node = .{ item_nodes.inline_nodes[0], target.node },
             });
         }
-        const range_index = try item_nodes.appendRange(allocator, context);
+        const range = try item_nodes.appendRange(allocator, context);
         const tag: Ast.Node.Tag = if (prong.is_inline) .switch_case_inline else .switch_case;
-        return context.addNode(allocator, tag, arrow_token, .{
-            .extra_and_node = .{ range_index, target.node },
-        });
+        return out.addNode(tag, arrow, .{ .extra_and_node = .{ range, target.node } });
     }
 };
 
@@ -607,28 +476,26 @@ pub const Switch = struct {
         context: *AstContext,
     ) anyerror!Ast.Node.Index {
         for (self.prongs) |prong| try descriptor_check.switchProng(prong);
+        const emitter = context.emitter(allocator);
         var prong_nodes = try ChildNodes.init(allocator, context, self.prongs.len, 0);
-        const label_token = try emitOptionalLabel(allocator, context, self.label);
-        const header = try emitConditionHeader(
-            allocator,
-            context,
+        const label_token = try emitter.optLabel(self.label);
+        const keyword_token, const cond_node = try emitConditionHeader(
+            emitter,
             .keyword_switch,
             self.condition.*,
             null,
         );
-        _ = try context.token(allocator, .l_brace, null);
-        for (self.prongs, 0..) |prong, index| {
-            if (index != 0) _ = try context.token(allocator, .comma, null);
-            prong_nodes.appendAssumeCapacity(context, try prong.emit(allocator, context));
-        }
+        try emitter.syntax(.l_brace);
+        try prong_nodes.appendCommaSeparated(emitter, self.prongs, SwitchProng.emit);
         const trailing = self.trailing_comma and self.prongs.len != 0;
-        if (trailing) _ = try context.token(allocator, .comma, null);
-        _ = try context.token(allocator, .r_brace, null);
+        if (trailing) try emitter.syntax(.comma);
+        try emitter.syntax(.r_brace);
         const range_index = try prong_nodes.appendRange(allocator, context);
-        const tag: Ast.Node.Tag = if (trailing) .switch_comma else .@"switch";
-        return context.addNode(allocator, tag, label_token orelse header.keyword_token, .{
-            .node_and_extra = .{ header.condition_node, range_index },
-        });
+        return emitter.addNode(
+            if (trailing) .switch_comma else .@"switch",
+            label_token orelse keyword_token,
+            .{ .node_and_extra = .{ cond_node, range_index } },
+        );
     }
 
     /// Emit this `switch` as a statement (`ends_with_semicolon = false`).
@@ -641,50 +508,147 @@ pub const Switch = struct {
     }
 };
 
-fn branchMode(has_else: bool) Block.StatementMode {
-    return if (has_else) .unterminated else .single_branch;
+fn emitConditional(
+    stmt: anytype,
+    out: AstContext.Emitter,
+) anyerror!(if (@TypeOf(stmt) == IfExpression) Ast.Node.Index else Block.StatementEmitResult) {
+    const is_expr = @TypeOf(stmt) == IfExpression;
+    const is_while = @TypeOf(stmt) == While;
+    if (!is_expr) {
+        const body = if (is_while) stmt.body else stmt.then_body;
+        try validateBranches(body, stmt.else_body, stmt.else_capture);
+        if (is_while) try emitLoopPrefix(out, stmt.label, stmt.is_inline);
+    }
+    const keyword, const cond = try emitConditionHeader(
+        out,
+        if (is_while) .keyword_while else .keyword_if,
+        stmt.condition.*,
+        stmt.payload_capture,
+    );
+    if (is_expr) {
+        const then_node = try expression_module.emitAtPrecedence(
+            stmt.then_expression.*,
+            out.allocator,
+            out.context,
+            .bool_or,
+        );
+        try emitElseHeader(out, stmt.else_capture);
+        const else_node = try stmt.else_expression.emit(out.allocator, out.context);
+        const data: Ast.Node.If = .{ .then_expr = then_node, .else_expr = else_node };
+        return out.addNodeWithExtra(.@"if", keyword, cond, data, .node_and_extra);
+    }
+    const cont: Ast.Node.OptionalIndex = if (is_while)
+        try Expression.emitOptional(
+            stmt.continue_expression,
+            out.allocator,
+            out.context,
+            &.{ .colon, .l_paren },
+            &.{.r_paren},
+        )
+    else
+        .none;
+    const body = if (is_while) stmt.body else stmt.then_body;
+    const branches = try emitBranches(out, body, stmt.else_body, stmt.else_capture);
+    const node = if (branches.else_node) |else_node|
+        if (is_while)
+            try out.addNodeWithExtra(.@"while", keyword, cond, Ast.Node.While{
+                .cont_expr = cont,
+                .then_expr = branches.body_node,
+                .else_expr = else_node,
+            }, .node_and_extra)
+        else
+            try out.addNodeWithExtra(.@"if", keyword, cond, Ast.Node.If{
+                .then_expr = branches.body_node,
+                .else_expr = else_node,
+            }, .node_and_extra)
+    else if (is_while and cont != .none)
+        try out.addNodeWithExtra(.while_cont, keyword, cond, Ast.Node.WhileCont{
+            .cont_expr = cont.unwrap().?,
+            .then_expr = branches.body_node,
+        }, .node_and_extra)
+    else
+        try out.addNode(if (is_while) .while_simple else .if_simple, keyword, .{
+            .node_and_node = .{ cond, branches.body_node },
+        });
+    return .{ .node = node, .ends_with_semicolon = branches.ends_with_semicolon };
 }
 
-fn emitOptionalLabel(
-    allocator: std.mem.Allocator,
-    context: *AstContext,
+fn emitRangeItem(
+    item: anytype,
+    emitter: AstContext.Emitter,
+    comptime dot_tag: Token.Tag,
+    comptime range_tag: Ast.Node.Tag,
+    comptime open_end: bool,
+) anyerror!Ast.Node.Index {
+    return switch (item) {
+        .expression => |expr| expr.emit(emitter.allocator, emitter.context),
+        .range => |range| {
+            const start_node = try range.start.emit(emitter.allocator, emitter.context);
+            const ellipsis_token = try emitter.token(dot_tag, null);
+            if (open_end) {
+                const end_node: Ast.Node.OptionalIndex = if (range.end) |end|
+                    (try expression_module.emitRangeBound(
+                        end,
+                        emitter.allocator,
+                        emitter.context,
+                    )).toOptional()
+                else
+                    .none;
+                return emitter.addNode(range_tag, ellipsis_token, .{
+                    .node_and_opt_node = .{ start_node, end_node },
+                });
+            }
+            const end_node = try range.end.emit(emitter.allocator, emitter.context);
+            return emitter.addNode(range_tag, ellipsis_token, .{
+                .node_and_node = .{ start_node, end_node },
+            });
+        },
+    };
+}
+
+fn emitLoopPrefix(
+    emitter: AstContext.Emitter,
     label: ?[]const u8,
-) anyerror!?Ast.TokenIndex {
-    const name = label orelse return null;
-    const label_token = try context.token(allocator, .identifier, name);
-    _ = try context.token(allocator, .colon, null);
-    return label_token;
+    is_inline: bool,
+) anyerror!void {
+    _ = try emitter.optLabel(label);
+    if (is_inline) try emitter.syntax(.keyword_inline);
 }
 
-const ConditionHeader = struct {
-    keyword_token: Ast.TokenIndex,
-    condition_node: Ast.Node.Index,
-
-    fn addSimpleNode(
-        header: ConditionHeader,
-        allocator: std.mem.Allocator,
-        context: *AstContext,
-        tag: Ast.Node.Tag,
-        body_node: Ast.Node.Index,
-    ) anyerror!Ast.Node.Index {
-        return context.addNode(allocator, tag, header.keyword_token, .{
-            .node_and_node = .{ header.condition_node, body_node },
-        });
+fn emitBranches(
+    emitter: AstContext.Emitter,
+    body: Body,
+    else_body: ?Body,
+    else_capture: ?[]const u8,
+) anyerror!struct {
+    body_node: Ast.Node.Index,
+    else_node: ?Ast.Node.Index,
+    ends_with_semicolon: bool,
+} {
+    const body_res = try body.emitBranch(
+        emitter.allocator,
+        emitter.context,
+        if (else_body != null) .unterminated else .single_branch,
+    );
+    if (else_body) |fallback| {
+        try emitElseHeader(emitter, else_capture);
+        const else_res = try fallback.emitBranch(
+            emitter.allocator,
+            emitter.context,
+            .block_statement,
+        );
+        return .{
+            .body_node = body_res.node,
+            .else_node = else_res.node,
+            .ends_with_semicolon = else_res.ends_with_semicolon,
+        };
     }
-
-    fn addExtraNode(
-        header: ConditionHeader,
-        allocator: std.mem.Allocator,
-        context: *AstContext,
-        tag: Ast.Node.Tag,
-        extra_words: []const u32,
-    ) anyerror!Ast.Node.Index {
-        const extra_index = try context.addExtra(allocator, extra_words);
-        return context.addNode(allocator, tag, header.keyword_token, .{
-            .node_and_extra = .{ header.condition_node, extra_index },
-        });
-    }
-};
+    return .{
+        .body_node = body_res.node,
+        .else_node = null,
+        .ends_with_semicolon = body_res.ends_with_semicolon,
+    };
+}
 
 fn validateBranches(body: Body, else_body: ?Body, else_capture: ?[]const u8) Error!void {
     if (else_capture != null and else_body == null) return error.UnexpectedElseCapture;
@@ -693,39 +657,20 @@ fn validateBranches(body: Body, else_body: ?Body, else_capture: ?[]const u8) Err
 }
 
 fn emitConditionHeader(
-    allocator: std.mem.Allocator,
-    context: *AstContext,
+    emitter: AstContext.Emitter,
     keyword: Token.Tag,
     condition: Expression,
     payload_capture: ?Capture,
-) anyerror!ConditionHeader {
-    const keyword_token = try context.token(allocator, keyword, null);
-    _ = try context.token(allocator, .l_paren, null);
-    const condition_node = try condition.emit(allocator, context);
-    _ = try context.token(allocator, .r_paren, null);
-    if (payload_capture) |capture| try emitCaptures(allocator, context, &.{capture});
-    return .{ .keyword_token = keyword_token, .condition_node = condition_node };
+) anyerror!struct { Ast.TokenIndex, Ast.Node.Index } {
+    const keyword_token = try emitter.token(keyword, null);
+    try emitter.syntax(.l_paren);
+    const condition_node = try condition.emit(emitter.allocator, emitter.context);
+    try emitter.syntax(.r_paren);
+    try emitter.optCapture(payload_capture);
+    return .{ keyword_token, condition_node };
 }
 
-fn emitElseHeader(
-    allocator: std.mem.Allocator,
-    context: *AstContext,
-    else_capture: ?[]const u8,
-) anyerror!void {
-    _ = try context.token(allocator, .keyword_else, null);
-    if (else_capture) |name| try emitCaptures(allocator, context, &.{.{ .name = name }});
-}
-
-fn emitCaptures(
-    allocator: std.mem.Allocator,
-    context: *AstContext,
-    captures: []const Capture,
-) anyerror!void {
-    _ = try context.token(allocator, .pipe, null);
-    for (captures, 0..) |capture, index| {
-        if (index != 0) _ = try context.token(allocator, .comma, null);
-        if (capture.by_pointer) _ = try context.token(allocator, .asterisk, null);
-        _ = try context.token(allocator, .identifier, capture.name);
-    }
-    _ = try context.token(allocator, .pipe, null);
+fn emitElseHeader(emitter: AstContext.Emitter, else_capture: ?[]const u8) anyerror!void {
+    try emitter.syntax(.keyword_else);
+    try emitter.optCapture(else_capture);
 }

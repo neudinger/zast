@@ -145,8 +145,8 @@ pub const Assignment = struct {
         allocator: std.mem.Allocator,
         context: *AstContext,
     ) anyerror!Ast.Node.Index {
-        const group_target = @backingInt(assignment.target.precedence()) <
-            @backingInt(Expression.Precedence.bool_or) or
+        const emitter = context.emitter(allocator);
+        const group_target = assignment.target.precedence().below(.bool_or) or
             expression_module.startsWithBlockOrSwitch(assignment.target);
         const target_node = try expression_module.emitGroupedIf(
             assignment.target,
@@ -158,9 +158,9 @@ pub const Assignment = struct {
             compound.tags()
         else
             .{ std.zig.Token.Tag.equal, Ast.Node.Tag.assign };
-        const op_token = try context.token(allocator, token_tag, null);
+        const op_token = try emitter.token(token_tag, null);
         const value_node = try assignment.value.emit(allocator, context);
-        return context.addNode(allocator, node_tag, op_token, .{
+        return emitter.addNode(node_tag, op_token, .{
             .node_and_node = .{ target_node, value_node },
         });
     }
@@ -265,42 +265,45 @@ pub const Statement = union(enum) {
         context: *AstContext,
         mode: StatementMode,
     ) anyerror!StatementEmitResult {
+        if (mode != .block_statement) {
+            try descriptor_check.branchStatement(.{ .statement = &statement }, false);
+        }
+        const emitter = context.emitter(allocator);
         const node = switch (statement) {
             .block => |body| return .{
                 .node = try body.emit(allocator, context),
                 .ends_with_semicolon = false,
             },
-            .declaration => |binding| {
-                if (mode != .block_statement) return error.InvalidBranchStatement;
-                return .{
-                    .node = try binding.declaration.emitNode(
-                        allocator,
-                        context,
-                        binding.name,
-                        .private,
-                    ),
-                    .ends_with_semicolon = true,
-                };
+            .declaration => |binding| return .{
+                .node = try binding.declaration.emitNode(
+                    allocator,
+                    context,
+                    binding.name,
+                    .private,
+                ),
+                .ends_with_semicolon = true,
             },
-            inline .@"if", .@"for", .@"while", .@"switch" => |control| {
-                if (mode != .block_statement) return error.InvalidBranchStatement;
-                return control.emitStatement(allocator, context);
-            },
+            inline .@"if", .@"for", .@"while", .@"switch" => |control| return control.emitStatement(
+                allocator,
+                context,
+            ),
             inline .@"comptime", .@"defer", .@"errdefer" => |body, kind| {
-                if (mode != .block_statement) return error.InvalidBranchStatement;
                 try descriptor_check.branchStatement(body, false);
-                const keyword = @field(std.zig.Token.Tag, "keyword_" ++ @tagName(kind));
-                const tag = @field(Ast.Node.Tag, @tagName(kind));
-                const keyword_token = try context.token(allocator, keyword, null);
+                const keyword_token = try emitter.token(
+                    @field(std.zig.Token.Tag, "keyword_" ++ @tagName(kind)),
+                    null,
+                );
                 const body_res = try body.emitBranch(allocator, context, .single_branch);
                 return .{
-                    .node = try context.addNode(allocator, tag, keyword_token, .{
-                        .node = body_res.node,
-                    }),
+                    .node = try emitter.addNode(
+                        @field(Ast.Node.Tag, @tagName(kind)),
+                        keyword_token,
+                        .{ .node = body_res.node },
+                    ),
                     .ends_with_semicolon = body_res.ends_with_semicolon,
                 };
             },
-            .expression => |expr| {
+            .expression => |expr| expr_blk: {
                 const grouped = expression_module.needsStatementGrouping(expr);
                 const expr_node = try expression_module.emitGroupedIf(
                     expr,
@@ -314,8 +317,7 @@ pub const Statement = union(enum) {
                     .unterminated => unreachable,
                 });
                 if (omit_semi) return .{ .node = expr_node, .ends_with_semicolon = false };
-                _ = try context.token(allocator, .semicolon, null);
-                return .{ .node = expr_node, .ends_with_semicolon = true };
+                break :expr_blk expr_node;
             },
             .assignment => |payload| try payload.emit(allocator, context),
             .return_value => |val| try emitJump(allocator, context, .@"return", null, val),
@@ -330,7 +332,7 @@ pub const Statement = union(enum) {
             ),
         };
         const terminate = mode != .unterminated;
-        if (terminate) _ = try context.token(allocator, .semicolon, null);
+        if (terminate) try emitter.syntax(.semicolon);
         return .{ .node = node, .ends_with_semicolon = terminate };
     }
 
@@ -398,28 +400,25 @@ statements: []const Statement = &.{},
 ///
 /// Uses the supplied allocator; allocation and child type errors propagate
 /// and may leave partial output.
-pub fn emit(body: Self, allocator: std.mem.Allocator, context: *AstContext) anyerror!Ast.Node.Index {
+pub fn emit(
+    body: Self,
+    allocator: std.mem.Allocator,
+    context: *AstContext,
+) anyerror!Ast.Node.Index {
+    const emitter = context.emitter(allocator);
     var children = try ChildNodes.init(allocator, context, body.statements.len, 2);
-    if (body.label) |name| {
-        _ = try context.token(allocator, .identifier, name);
-        _ = try context.token(allocator, .colon, null);
-    }
-    const opening_token = try context.token(allocator, .l_brace, null);
-    var trailing_semicolon = false;
+    _ = try emitter.optLabel(body.label);
+    const opening_token = try emitter.token(.l_brace, null);
     for (body.statements) |statement| {
-        const emitted = try statement.emitInternal(allocator, context, true);
-        children.appendAssumeCapacity(context, emitted.node);
-        trailing_semicolon = emitted.ends_with_semicolon;
+        children.appendAssumeCapacity(context, try statement.emit(allocator, context));
     }
-    _ = try context.token(allocator, .r_brace, null);
-    if (!children.uses_extra) {
-        const tag: Ast.Node.Tag = if (trailing_semicolon) .block_two_semicolon else .block_two;
-        return context.addNode(allocator, tag, opening_token, .{
-            .opt_node_and_opt_node = .{ children.inline_nodes[0], children.inline_nodes[1] },
-        });
-    }
-    const tag: Ast.Node.Tag = if (trailing_semicolon) .block_semicolon else .block;
-    return context.addNode(allocator, tag, opening_token, .{
-        .extra_range = children.range,
-    });
+    const trailing_semicolon = body.statements.len != 0 and
+        context.tokens.items(.tag)[context.tokens.len - 1] == .semicolon;
+    try emitter.syntax(.r_brace);
+    return children.finishDirect(
+        emitter,
+        opening_token,
+        if (trailing_semicolon) .block_two_semicolon else .block_two,
+        if (trailing_semicolon) .block_semicolon else .block,
+    );
 }

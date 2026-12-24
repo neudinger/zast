@@ -133,22 +133,18 @@ pub fn appendRange(
     return context.addExtraStruct(allocator, self.range);
 }
 
-fn EmitFnError(comptime emit_fn: anytype) type {
-    return @typeInfo(@typeInfo(@TypeOf(emit_fn)).@"fn".return_type.?).error_union.error_set;
-}
-
-/// Emit `items` separated by `.comma` tokens via `emit_fn(item, emitter)` and record each node.
+/// Emit `items` separated by `.comma` tokens via `emit_fn(item, allocator, context)`.
 ///
 /// `items.len` must fit the remaining capacity reserved in `init`.
 pub fn appendCommaSeparated(
     self: *Self,
-    emitter: AstContext.Emitter,
+    out: AstContext.Emitter,
     items: anytype,
     comptime emit_fn: anytype,
-) (ResultError || EmitFnError(emit_fn))!void {
+) anyerror!void {
     for (items, 0..) |item, index| {
-        if (index != 0) try emitter.syntax(.comma);
-        self.appendAssumeCapacity(emitter.context, try emit_fn(item, emitter));
+        if (index != 0) try out.syntax(.comma);
+        self.appendAssumeCapacity(out.context, try emit_fn(item, out.allocator, out.context));
     }
 }
 
@@ -157,18 +153,18 @@ pub fn appendCommaSeparated(
 /// Asserts every reserved slot was filled via `appendAssumeCapacity`.
 pub fn finishDirect(
     self: Self,
-    emitter: AstContext.Emitter,
+    out: AstContext.Emitter,
     main_token: Ast.TokenIndex,
     inline_tag: Ast.Node.Tag,
     extra_tag: Ast.Node.Tag,
 ) ResultError!Ast.Node.Index {
     std.debug.assert(self.len == self.count);
     if (!self.uses_extra) {
-        return emitter.addNode(inline_tag, main_token, .{
-            .opt_node_and_opt_node = self.inline_nodes,
+        return out.addNode(inline_tag, main_token, .{
+            .opt_node_and_opt_node = .{ self.inline_nodes[0], self.inline_nodes[1] },
         });
     }
-    return emitter.addNode(extra_tag, main_token, .{ .extra_range = self.range });
+    return out.addNode(extra_tag, main_token, .{ .extra_range = self.range });
 }
 
 /// Finalize a lead-node + child-list construct choosing inline vs `SubRange` extra data.

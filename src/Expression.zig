@@ -9,18 +9,332 @@ const AstContext = @import("AstContext.zig");
 const Block = @import("Block.zig");
 const ChildNodes = @import("ChildNodes.zig");
 const ControlFlow = @import("ControlFlow.zig");
+const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const Token = std.zig.Token;
+
+const binary_meta = std.enums.directEnumArray(
+    Expression.BinaryOperator,
+    struct { Token.Tag, Expression.Precedence },
+    0,
+    .{
+        .bool_or = .{ .keyword_or, .bool_or },
+        .bool_and = .{ .keyword_and, .bool_and },
+        .equal_equal = .{ .equal_equal, .comparison },
+        .bang_equal = .{ .bang_equal, .comparison },
+        .less_than = .{ .angle_bracket_left, .comparison },
+        .less_or_equal = .{ .angle_bracket_left_equal, .comparison },
+        .greater_than = .{ .angle_bracket_right, .comparison },
+        .greater_or_equal = .{ .angle_bracket_right_equal, .comparison },
+        .bit_and = .{ .ampersand, .bitwise },
+        .bit_xor = .{ .caret, .bitwise },
+        .bit_or = .{ .pipe, .bitwise },
+        .shl = .{ .angle_bracket_angle_bracket_left, .shift },
+        .shl_sat = .{ .angle_bracket_angle_bracket_left_pipe, .shift },
+        .shr = .{ .angle_bracket_angle_bracket_right, .shift },
+        .add = .{ .plus, .addition },
+        .sub = .{ .minus, .addition },
+        .add_wrap = .{ .plus_percent, .addition },
+        .sub_wrap = .{ .minus_percent, .addition },
+        .add_sat = .{ .plus_pipe, .addition },
+        .sub_sat = .{ .minus_pipe, .addition },
+        .array_cat = .{ .plus_plus, .addition },
+        .mul = .{ .asterisk, .multiplication },
+        .div = .{ .slash, .multiplication },
+        .mod = .{ .percent, .multiplication },
+        .mul_wrap = .{ .asterisk_percent, .multiplication },
+        .mul_sat = .{ .asterisk_pipe, .multiplication },
+        .merge_error_sets = .{ .pipe_pipe, .multiplication },
+    },
+);
+
+fn astNodeTag(operator: anytype) Ast.Node.Tag {
+    return switch (operator) {
+        inline else => |tag| @field(Ast.Node.Tag, @tagName(tag)),
+    };
+}
+
+fn emitColonOptional(out: AstContext.Emitter, expr: anytype) anyerror!Ast.Node.OptionalIndex {
+    return Expression.emitOptional(expr, out.allocator, out.context, &.{.colon}, &.{});
+}
 
 /// Emit an expression, wrapping it in parentheses when `needs_parens` is `true`.
 /// Package-internal helper shared with `Block` and `ControlFlow`.
 pub fn emitGroupedIf(
     expression: Expression,
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     context: *AstContext,
     needs_parens: bool,
 ) anyerror!Ast.Node.Index {
-    return expression.emitWithGrouping(allocator, context, needs_parens);
+    const out = context.emitter(allocator);
+    if (expression == .grouped or needs_parens) {
+        const operand = if (expression == .grouped) expression.grouped.* else expression;
+        const open = try out.token(.l_paren, null);
+        const inner = try operand.emit(allocator, context);
+        const close = try out.token(.r_paren, null);
+        return out.addNode(.grouped_expression, open, .{ .node_and_token = .{ inner, close } });
+    }
+
+    switch (expression) {
+        .type_description => |desc| return desc.emit_type(desc.descriptor, allocator, context),
+        inline .identifier,
+        .enum_literal,
+        .integer_literal,
+        .string_literal,
+        .char_literal,
+        => |spelling, kind| {
+            const syn = switch (kind) {
+                .integer_literal => "number_literal",
+                .enum_literal => "identifier",
+                else => @tagName(kind),
+            };
+            const node_tag: Ast.Node.Tag = if (kind == .enum_literal)
+                .enum_literal
+            else
+                @field(Ast.Node.Tag, syn);
+            if (kind == .enum_literal) try out.syntax(.period);
+            const tok = try out.token(@field(Token.Tag, syn), spelling);
+            return out.addNode(node_tag, tok, undefined);
+        },
+        inline .unary,
+        .negate,
+        .address_of,
+        .@"try",
+        .optional_type,
+        .@"comptime",
+        => |payload, kind| {
+            const tok_tag: Token.Tag, const node_tag: Ast.Node.Tag = switch (kind) {
+                .unary => .{ payload.operator.tokenTag(), astNodeTag(payload.operator) },
+                .negate => .{ .minus, .negation },
+                .address_of => .{ .ampersand, .address_of },
+                .@"try" => .{ .keyword_try, .@"try" },
+                .optional_type => .{ .question_mark, .optional_type },
+                .@"comptime" => .{ .keyword_comptime, .@"comptime" },
+                else => unreachable,
+            };
+            const operand = if (kind == .unary) payload.operand.* else payload.*;
+            const floor: Expression.Precedence = switch (kind) {
+                .optional_type => .type_prefix,
+                .@"comptime" => Expression.Precedence.lowest,
+                else => .prefix,
+            };
+            const op_tok = try out.token(tok_tag, null);
+            const inner = try emitAtPrecedence(operand, allocator, context, floor);
+            return out.addNode(node_tag, op_tok, .{ .node = inner });
+        },
+        .array_type => |array| {
+            const open = try out.token(.l_bracket, null);
+            const len_node = try array.length.emit(allocator, context);
+            const sent = try emitColonOptional(out, array.sentinel);
+            try out.syntax(.r_bracket);
+            const child = try array.child_type.emitTypeExpression(allocator, context);
+            if (sent.unwrap()) |sentinel| {
+                const rec: Ast.Node.ArrayTypeSentinel = .{
+                    .sentinel = sentinel,
+                    .elem_type = child,
+                };
+                return out.addNodeWithExtra(
+                    .array_type_sentinel,
+                    open,
+                    len_node,
+                    rec,
+                    .node_and_extra,
+                );
+            }
+            return out.addNode(.array_type, open, .{ .node_and_node = .{ len_node, child } });
+        },
+        inline .pointer_type, .slice_type => |desc, kind| {
+            const is_single = kind == .pointer_type and desc.kind == .single;
+            const main = try out.token(if (is_single) .asterisk else .l_bracket, null);
+            const sent_expr = if (kind == .slice_type) desc.sentinel else switch (desc.kind) {
+                .many => |sent| sent,
+                .single, .c => null,
+            };
+            var sent: Ast.Node.OptionalIndex = .none;
+            if (!is_single) {
+                if (kind == .pointer_type) {
+                    try out.syntax(.asterisk);
+                    if (desc.kind == .c) _ = try out.token(.identifier, "c");
+                }
+                sent = try emitColonOptional(out, sent_expr);
+                try out.syntax(.r_bracket);
+            }
+            if (desc.is_allowzero) try out.syntax(.keyword_allowzero);
+            const align_node = try Expression.emitClause(
+                desc.alignment,
+                allocator,
+                context,
+                .keyword_align,
+            );
+            if (desc.is_const) try out.syntax(.keyword_const);
+            if (desc.is_volatile) try out.syntax(.keyword_volatile);
+            const child = try desc.child_type.emitTypeExpression(allocator, context);
+            if (sent != .none and align_node != .none) {
+                const extra: Ast.Node.PtrType = .{
+                    .sentinel = sent,
+                    .align_node = align_node,
+                    .addrspace_node = .none,
+                };
+                return out.addNodeWithExtra(.ptr_type, main, child, extra, .extra_and_node);
+            }
+            const tag: Ast.Node.Tag = if (sent == .none) .ptr_type_aligned else .ptr_type_sentinel;
+            const opt = if (sent == .none) align_node else sent;
+            return out.addNode(tag, main, .{ .opt_node_and_node = .{ opt, child } });
+        },
+        .error_set_type => |names| {
+            const main = try out.token(.keyword_error, null);
+            const open = try out.token(.l_brace, null);
+            for (names, 0..) |name, idx| {
+                if (idx != 0) try out.syntax(.comma);
+                _ = try out.token(.identifier, name);
+            }
+            const close = try out.token(.r_brace, null);
+            return out.addNode(.error_set_decl, main, .{ .token_and_token = .{ open, close } });
+        },
+        .error_union_type => |err_union| {
+            const lhs = try emitAtPrecedence(err_union.error_set.*, allocator, context, .suffix);
+            const op_tok = try out.token(.bang, null);
+            const rhs = try err_union.payload_type.emitTypeExpression(allocator, context);
+            return out.addNode(.error_union, op_tok, .{ .node_and_node = .{ lhs, rhs } });
+        },
+        inline .binary, .shift_left, .@"orelse", .@"catch" => |ops, kind| {
+            const is_unwrap = kind == .@"orelse" or kind == .@"catch";
+            const tok_tag: Token.Tag, const node_tag: Ast.Node.Tag = switch (kind) {
+                .@"orelse" => .{ .keyword_orelse, .@"orelse" },
+                .@"catch" => .{ .keyword_catch, .@"catch" },
+                else => bin_blk: {
+                    const bin_op = expression.binaryOperator().?;
+                    break :bin_blk .{ bin_op.tokenTag(), astNodeTag(bin_op) };
+                },
+            };
+            const group_lhs = expression.binaryLeftNeedsParens(ops.left.*);
+            const lhs = try emitGroupedIf(ops.left.*, allocator, context, group_lhs);
+            const op_tok = try out.token(tok_tag, null);
+            if (kind == .@"catch") try out.optCapture(ops.capture);
+            const rhs_tier = ops.right.precedence();
+            const group_rhs = !(is_unwrap and rhs_tier == .control_flow) and
+                !expression.precedence().below(rhs_tier);
+            const rhs = try emitGroupedIf(ops.right.*, allocator, context, group_rhs);
+            return out.addNode(node_tag, op_tok, .{ .node_and_node = .{ lhs, rhs } });
+        },
+        inline .field_access, .unwrap_optional => |payload, kind| {
+            const base_expr = if (kind == .field_access) payload.base.* else payload.*;
+            const base = try emitAtPrecedence(base_expr, allocator, context, .suffix);
+            const dot = try out.token(.period, null);
+            const rhs = try out.token(
+                if (kind == .field_access) .identifier else .question_mark,
+                if (kind == .field_access) payload.name else null,
+            );
+            const tag = @field(Ast.Node.Tag, @tagName(kind));
+            return out.addNode(tag, dot, .{ .node_and_token = .{ base, rhs } });
+        },
+        inline .array_access, .slice => |access, kind| {
+            const base = try emitAtPrecedence(access.base.*, allocator, context, .suffix);
+            const open = try out.token(.l_bracket, null);
+            const first_expr = if (kind == .array_access) access.index else access.start;
+            const first = try first_expr.emit(allocator, context);
+            if (kind == .array_access) {
+                try out.syntax(.r_bracket);
+                return out.addNode(.array_access, open, .{ .node_and_node = .{ base, first } });
+            }
+            try out.syntax(.ellipsis2);
+            const end_opt: Ast.Node.OptionalIndex = if (access.end) |end|
+                (try emitRangeBound(end.*, allocator, context)).toOptional()
+            else
+                .none;
+            const sent = try emitColonOptional(out, access.sentinel);
+            try out.syntax(.r_bracket);
+            if (sent.unwrap()) |sentinel| {
+                const rec: Ast.Node.SliceSentinel = .{
+                    .start = first,
+                    .end = end_opt,
+                    .sentinel = sentinel,
+                };
+                return out.addNodeWithExtra(.slice_sentinel, open, base, rec, .node_and_extra);
+            }
+            if (end_opt.unwrap()) |end| {
+                const extra: Ast.Node.Slice = .{ .start = first, .end = end };
+                return out.addNodeWithExtra(.slice, open, base, extra, .node_and_extra);
+            }
+            return out.addNode(.slice_open, open, .{ .node_and_node = .{ base, first } });
+        },
+        .deref => |operand| {
+            const base = try emitAtPrecedence(operand.*, allocator, context, .suffix);
+            return out.addNode(.deref, try out.token(.period_asterisk, null), .{ .node = base });
+        },
+        inline .struct_init, .array_init => |init_desc, kind| {
+            const type_node: ?Ast.Node.Index = if (init_desc.type_expression) |type_expr|
+                try type_expr.emitTypeExpression(allocator, context)
+            else
+                null;
+            if (type_node == null) try out.syntax(.period);
+            const open = try out.token(.l_brace, null);
+            const entries = if (kind == .struct_init) init_desc.fields else init_desc.elements;
+            const cap: usize = if (type_node != null) 1 else 2;
+            var children = try ChildNodes.init(allocator, context, entries.len, cap);
+            for (entries, 0..) |entry, idx| {
+                if (idx != 0) try out.syntax(.comma);
+                if (kind == .struct_init) {
+                    try out.syntax(.period);
+                    _ = try out.token(.identifier, entry.name);
+                    try out.syntax(.equal);
+                }
+                const val = if (kind == .struct_init) entry.value else entry;
+                children.appendAssumeCapacity(context, try val.emit(allocator, context));
+            }
+            const trail = init_desc.trailing_comma and entries.len != 0;
+            if (trail) try out.syntax(.comma);
+            try out.syntax(.r_brace);
+            if (type_node) |explicit| {
+                const one_tag = if (entries.len == 0)
+                    .struct_init_one
+                else
+                    Expression.initializerTag(kind, "_one", trail);
+                const extra_tag = Expression.initializerTag(kind, "", trail);
+                return children.finishWithNode(
+                    out,
+                    open,
+                    explicit,
+                    one_tag,
+                    extra_tag,
+                    kind == .array_init,
+                );
+            }
+            const two_tag = if (entries.len == 0)
+                .struct_init_dot_two
+            else
+                Expression.initializerTag(kind, "_dot_two", trail);
+            const dot_tag = Expression.initializerTag(kind, "_dot", trail);
+            return children.finishDirect(out, open, two_tag, dot_tag);
+        },
+        inline .call, .builtin_call => |inv, kind| {
+            const is_builtin = kind == .builtin_call;
+            const callee: ?Ast.Node.Index = if (is_builtin)
+                null
+            else
+                try emitAtPrecedence(inv.callee.*, allocator, context, .suffix);
+            const main = if (is_builtin)
+                try out.token(.builtin, inv.name)
+            else
+                try out.token(.l_paren, null);
+            if (is_builtin) try out.syntax(.l_paren);
+            const cap: usize = if (is_builtin) 2 else 1;
+            var children = try ChildNodes.init(allocator, context, inv.arguments.len, cap);
+            try children.appendCommaSeparated(out, inv.arguments, Expression.emit);
+            try out.syntax(.r_paren);
+            if (is_builtin) return children.finishDirect(out, main, .builtin_call_two, .builtin_call);
+            return children.finishWithNode(out, main, callee.?, .call_one, .call, false);
+        },
+        inline .@"if", .@"switch", .block => |node_ptr| return node_ptr.emit(allocator, context),
+        inline .@"return", .@"break", .@"continue" => |payload, kind| return emitJump(
+            allocator,
+            context,
+            @field(JumpKind, @tagName(kind)),
+            if (kind == .@"return") null else payload.label,
+            if (kind == .@"return") (if (payload) |val| val.* else null) else payload.value,
+        ),
+        .grouped => unreachable, // Handled before the switch.
+    }
 }
 
 /// Return the Zig token tag for a binary operator.
@@ -33,7 +347,7 @@ pub fn binaryTokenTag(operator: Expression.BinaryOperator) Token.Tag {
 /// Package-internal helper shared with `ControlFlow`.
 pub fn emitAtPrecedence(
     expression: Expression,
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     context: *AstContext,
     minimum_precedence: Expression.Precedence,
 ) anyerror!Ast.Node.Index {
@@ -41,7 +355,7 @@ pub fn emitAtPrecedence(
         expression,
         allocator,
         context,
-        @backingInt(expression.precedence()) < @backingInt(minimum_precedence),
+        expression.precedence().below(minimum_precedence),
     );
 }
 
@@ -50,72 +364,57 @@ pub fn emitAtPrecedence(
 /// Package-internal helper shared with `ControlFlow`.
 pub fn emitRangeBound(
     expression: Expression,
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     context: *AstContext,
 ) anyerror!Ast.Node.Index {
-    return emitGroupedIf(expression, allocator, context, startsWithPeriod(expression));
+    const needs_parens = if (leftmostTag(expression)) |tag|
+        tag == .enum_literal or tag == .struct_init or tag == .array_init
+    else
+        false;
+    return emitGroupedIf(expression, allocator, context, needs_parens);
 }
 
-/// Walk the unparenthesized leftmost operand chain to its leading leaf,
+/// Walk the unparenthesized leftmost operand chain to its leading leaf tag,
 /// returning `null` when `.grouped` or parent precedence already emits `(`.
-fn leftmost(expression: Expression) ?Expression {
+fn leftmostTag(expression: Expression) ?std.meta.Tag(Expression) {
     var current = expression;
     while (true) switch (current) {
         .grouped => return null,
         inline .struct_init, .array_init => |init_expr| {
             const type_expr = init_expr.type_expression orelse return current;
-            if (@backingInt(type_expr.precedence()) <
-                @backingInt(Expression.Precedence.type_prefix))
-            {
-                return null;
-            }
+            if (type_expr.precedence().below(.type_prefix)) return null;
             current = type_expr.*;
         },
         inline .binary, .shift_left, .@"orelse", .@"catch" => |operands| {
             if (current.binaryLeftNeedsParens(operands.left.*)) return null;
             current = operands.left.*;
         },
-        inline .error_union_type,
-        .field_access,
-        .array_access,
-        .slice,
-        .deref,
-        .unwrap_optional,
-        .call,
-        => |payload, kind| {
-            const child: Expression = switch (kind) {
-                .error_union_type => payload.error_set.*,
-                .field_access, .array_access, .slice => payload.base.*,
-                .deref, .unwrap_optional => payload.*,
-                .call => payload.callee.*,
-                else => comptime unreachable,
-            };
-            if (@backingInt(child.precedence()) < @backingInt(Expression.Precedence.suffix)) {
-                return null;
-            }
-            current = child;
+        .error_union_type => |payload| {
+            if (payload.error_set.precedence().below(.suffix)) return null;
+            current = payload.error_set.*;
+        },
+        inline .field_access, .array_access, .slice => |payload| {
+            if (payload.base.precedence().below(.suffix)) return null;
+            current = payload.base.*;
+        },
+        inline .deref, .unwrap_optional => |child| {
+            if (child.precedence().below(.suffix)) return null;
+            current = child.*;
+        },
+        .call => |payload| {
+            if (payload.callee.precedence().below(.suffix)) return null;
+            current = payload.callee.*;
         },
         else => return current,
     };
-}
-
-/// Report whether emitting `expression` starts with a `.` token that Zig's
-/// slice renderer could merge with a preceding `..` into `...`.
-fn startsWithPeriod(expression: Expression) bool {
-    const leaf = leftmost(expression) orelse return false;
-    return leaf == .enum_literal or leaf == .struct_init or leaf == .array_init;
-}
-
-fn startsWithBlock(expression: Expression) bool {
-    return if (leftmost(expression)) |leaf| leaf == .block else false;
 }
 
 /// Report whether `expression`'s leading token is a `{`, `label: {`, `switch`,
 /// or `label: switch` that statement parsers would split from following syntax.
 /// Package-internal helper shared with `Block`.
 pub fn startsWithBlockOrSwitch(expression: Expression) bool {
-    const leaf = leftmost(expression) orelse return false;
-    return leaf == .block or leaf == .@"switch";
+    const tag = leftmostTag(expression) orelse return false;
+    return tag == .block or tag == .@"switch";
 }
 
 /// Report whether emitting `expression` bare in statement position requires
@@ -124,9 +423,9 @@ pub fn startsWithBlockOrSwitch(expression: Expression) bool {
 pub fn needsStatementGrouping(expression: Expression) bool {
     return switch (expression) {
         .block, .@"switch" => false,
-        .@"comptime" => |inner| inner.* != .block and startsWithBlock(inner.*),
+        .@"comptime" => |inner| inner.* != .block and leftmostTag(inner.*) == .block,
         .@"if" => |cond| (cond.then_expression.* != .block and
-            startsWithBlock(cond.then_expression.*)) or
+            leftmostTag(cond.then_expression.*) == .block) or
             needsStatementGrouping(cond.else_expression.*),
         else => startsWithBlockOrSwitch(expression),
     };
@@ -151,24 +450,25 @@ pub const JumpKind = enum { @"return", @"break", @"continue" };
 /// Emit `return [val]`, `break [:label] [val]`, or `continue [:label] [val]` without `;`.
 /// Package-internal helper shared with `Block`.
 pub fn emitJump(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     context: *AstContext,
     comptime kind: JumpKind,
     label: ?[]const u8,
     value: ?Expression,
 ) anyerror!Ast.Node.Index {
+    const emitter = context.emitter(allocator);
     const keyword = @field(Token.Tag, "keyword_" ++ @tagName(kind));
     const tag = @field(Ast.Node.Tag, @tagName(kind));
-    const keyword_token = try context.token(allocator, keyword, null);
+    const keyword_token = try emitter.token(keyword, null);
     var label_token: Ast.OptionalTokenIndex = .none;
     if (kind != .@"return") {
         if (label) |name| {
-            _ = try context.token(allocator, .colon, null);
-            label_token = .fromToken(try context.token(allocator, .identifier, name));
+            try emitter.syntax(.colon);
+            label_token = .fromToken(try emitter.token(.identifier, name));
         }
     }
     const value_node = try Expression.emitOptional(value, allocator, context, &.{}, &.{});
-    return context.addNode(allocator, tag, keyword_token, if (kind == .@"return")
+    return emitter.addNode(tag, keyword_token, if (kind == .@"return")
         .{ .opt_node = value_node }
     else
         .{ .opt_token_and_opt_node = .{ label_token, value_node } });
@@ -510,7 +810,7 @@ pub const Expression = union(enum) {
         /// Borrowed descriptor address, retained until emission finishes.
         descriptor: *const anyopaque,
         /// Typed adapter installed by `fromType`; propagates the generator's errors.
-        emit_type: *const fn (*const anyopaque, std.mem.Allocator, *AstContext) anyerror!std.zig.Ast.Node.Index,
+        emit_type: *const fn (*const anyopaque, Allocator, *AstContext) anyerror!Ast.Node.Index,
     },
 
     /// Prefix unary expression `op operand` for any `UnaryOperator`.
@@ -814,49 +1114,11 @@ pub const Expression = union(enum) {
 
         /// Return the `Precedence` tier used to group this operator's operands.
         pub fn precedence(operator: BinaryOperator) Precedence {
-            return operator.metadata()[1];
+            return binary_meta[@backingInt(operator)][1];
         }
 
         fn tokenTag(operator: BinaryOperator) Token.Tag {
-            return operator.metadata()[0];
-        }
-
-        fn nodeTag(operator: BinaryOperator) Ast.Node.Tag {
-            return switch (operator) {
-                inline else => |tag| @field(Ast.Node.Tag, @tagName(tag)),
-            };
-        }
-
-        fn metadata(operator: BinaryOperator) struct { Token.Tag, Precedence } {
-            return switch (operator) {
-                .bool_or => .{ .keyword_or, .bool_or },
-                .bool_and => .{ .keyword_and, .bool_and },
-                .equal_equal => .{ .equal_equal, .comparison },
-                .bang_equal => .{ .bang_equal, .comparison },
-                .less_than => .{ .angle_bracket_left, .comparison },
-                .less_or_equal => .{ .angle_bracket_left_equal, .comparison },
-                .greater_than => .{ .angle_bracket_right, .comparison },
-                .greater_or_equal => .{ .angle_bracket_right_equal, .comparison },
-                .bit_and => .{ .ampersand, .bitwise },
-                .bit_xor => .{ .caret, .bitwise },
-                .bit_or => .{ .pipe, .bitwise },
-                .shl => .{ .angle_bracket_angle_bracket_left, .shift },
-                .shl_sat => .{ .angle_bracket_angle_bracket_left_pipe, .shift },
-                .shr => .{ .angle_bracket_angle_bracket_right, .shift },
-                .add => .{ .plus, .addition },
-                .sub => .{ .minus, .addition },
-                .add_wrap => .{ .plus_percent, .addition },
-                .sub_wrap => .{ .minus_percent, .addition },
-                .add_sat => .{ .plus_pipe, .addition },
-                .sub_sat => .{ .minus_pipe, .addition },
-                .array_cat => .{ .plus_plus, .addition },
-                .mul => .{ .asterisk, .multiplication },
-                .div => .{ .slash, .multiplication },
-                .mod => .{ .percent, .multiplication },
-                .mul_wrap => .{ .asterisk_percent, .multiplication },
-                .mul_sat => .{ .asterisk_pipe, .multiplication },
-                .merge_error_sets => .{ .pipe_pipe, .multiplication },
-            };
+            return binary_meta[@backingInt(operator)][0];
         }
     };
 
@@ -883,12 +1145,6 @@ pub const Expression = union(enum) {
                 .bool_not => .bang,
                 .bit_not => .tilde,
                 .address_of => .ampersand,
-            };
-        }
-
-        fn nodeTag(operator: UnaryOperator) Ast.Node.Tag {
-            return switch (operator) {
-                inline else => |tag| @field(Ast.Node.Tag, @tagName(tag)),
             };
         }
     };
@@ -964,7 +1220,11 @@ pub const Expression = union(enum) {
         const Descriptor = pointer_info.pointer.child;
         const borrowed: *const Descriptor = description;
         const Adapter = struct {
-            fn emitType(erased: *const anyopaque, allocator: std.mem.Allocator, context: *AstContext) anyerror!std.zig.Ast.Node.Index {
+            fn emitType(
+                erased: *const anyopaque,
+                allocator: Allocator,
+                context: *AstContext,
+            ) anyerror!Ast.Node.Index {
                 const typed: *const Descriptor = @ptrCast(@alignCast(erased));
                 return typed.emitType(allocator, context);
             }
@@ -1008,6 +1268,11 @@ pub const Expression = union(enum) {
 
         /// Weakest expression precedence, used as the top-level and grouped floor.
         pub const lowest: Precedence = .control_flow;
+
+        /// Report whether `self` binds more weakly than `other`.
+        pub fn below(self: Precedence, other: Precedence) bool {
+            return @backingInt(self) < @backingInt(other);
+        }
     };
 
     /// Return the binding strength used when placing this expression in a parent.
@@ -1056,9 +1321,9 @@ pub const Expression = union(enum) {
     /// No partial-output rollback; discard the context after an emission failure.
     pub fn emit(
         expression: Expression,
-        allocator: std.mem.Allocator,
+        allocator: Allocator,
         context: *AstContext,
-    ) anyerror!std.zig.Ast.Node.Index {
+    ) anyerror!Ast.Node.Index {
         return emitAtPrecedence(expression, allocator, context, Precedence.lowest);
     }
 
@@ -1079,9 +1344,9 @@ pub const Expression = union(enum) {
     /// No partial-output rollback; discard the context after an emission failure.
     pub fn emitTypeExpression(
         expression: Expression,
-        allocator: std.mem.Allocator,
+        allocator: Allocator,
         context: *AstContext,
-    ) anyerror!std.zig.Ast.Node.Index {
+    ) anyerror!Ast.Node.Index {
         return emitAtPrecedence(expression, allocator, context, .type_prefix);
     }
 
@@ -1112,22 +1377,78 @@ pub const Expression = union(enum) {
     /// `.none` and leaves source, tokens, and nodes unchanged.
     pub fn emitOptional(
         expression: anytype,
-        allocator: std.mem.Allocator,
+        allocator: Allocator,
         context: *AstContext,
-        comptime prefix: []const std.zig.Token.Tag,
-        comptime suffix: []const std.zig.Token.Tag,
-    ) anyerror!std.zig.Ast.Node.OptionalIndex {
+        comptime prefix: []const Token.Tag,
+        comptime suffix: []const Token.Tag,
+    ) anyerror!Ast.Node.OptionalIndex {
+        return emitOptionalAt(expression, allocator, context, prefix, suffix, Precedence.lowest);
+    }
+
+    /// Emit a present optional expression at `minimum_precedence` between fixed
+    /// prefix and suffix tokens; `null` emits no syntax and returns `.none`.
+    pub fn emitOptionalAt(
+        expression: anytype,
+        allocator: Allocator,
+        context: *AstContext,
+        comptime prefix: []const Token.Tag,
+        comptime suffix: []const Token.Tag,
+        comptime minimum_precedence: Precedence,
+    ) anyerror!Ast.Node.OptionalIndex {
         const value = expression orelse return .none;
-        inline for (prefix) |tag| _ = try context.token(allocator, tag, null);
-        const value_node = try value.emit(allocator, context);
-        inline for (suffix) |tag| _ = try context.token(allocator, tag, null);
+        const out = context.emitter(allocator);
+        try out.syntaxList(prefix);
+        const value_node = if (minimum_precedence == Precedence.lowest)
+            try value.emit(allocator, context)
+        else typed_val_blk: {
+            const expr = if (@typeInfo(@TypeOf(value)) == .pointer) value.* else value;
+            break :typed_val_blk try emitAtPrecedence(expr, allocator, context, minimum_precedence);
+        };
+        try out.syntaxList(suffix);
         return value_node.toOptional();
     }
 
+    /// Emit a present optional type expression (`.type_prefix` precedence) between
+    /// fixed prefix and suffix tokens; `null` emits no syntax and returns `.none`.
+    pub fn emitOptionalType(
+        expression: anytype,
+        allocator: Allocator,
+        context: *AstContext,
+        comptime prefix: []const Token.Tag,
+        comptime suffix: []const Token.Tag,
+    ) anyerror!Ast.Node.OptionalIndex {
+        return emitOptionalAt(expression, allocator, context, prefix, suffix, .type_prefix);
+    }
+
+    /// Emit a parenthesized `keyword(expr)` clause when `expression` is non-null,
+    /// returning `.none` without emitting tokens when `null`.
+    pub fn emitClause(
+        expression: anytype,
+        allocator: Allocator,
+        context: *AstContext,
+        comptime keyword: Token.Tag,
+    ) anyerror!Ast.Node.OptionalIndex {
+        return emitOptionalAt(
+            expression,
+            allocator,
+            context,
+            &.{ keyword, .l_paren },
+            &.{.r_paren},
+            Precedence.lowest,
+        );
+    }
+
     /// Select a fixed struct_init/array_init layout and its optional comma variant.
-    fn initializerTag(comptime kind: std.meta.Tag(Expression), comptime suffix: []const u8, trailing: bool) std.zig.Ast.Node.Tag {
+    fn initializerTag(
+        comptime kind: std.meta.Tag(Expression),
+        comptime suffix: []const u8,
+        trailing: bool,
+    ) Ast.Node.Tag {
         const tag_name = @tagName(kind) ++ suffix;
-        return if (trailing) @field(std.zig.Ast.Node.Tag, tag_name ++ "_comma") else @field(std.zig.Ast.Node.Tag, tag_name);
+        return if (trailing)
+            @field(Ast.Node.Tag, tag_name ++ "_comma")
+        else
+            @field(Ast.Node.Tag, tag_name);
     }
 
     /// Report whether `expression` ends in an unparenthesized greedy control-flow
@@ -1137,10 +1458,8 @@ pub const Expression = union(enum) {
         return switch (expression) {
             .@"if", .@"comptime", .@"return", .@"break", .@"continue" => true,
             inline .@"orelse", .@"catch" => |operands| operands.right.precedence() == .control_flow,
-            .binary => |operands| @backingInt(operands.operator.precedence()) <
-                @backingInt(Precedence.bitwise) and
-                @backingInt(operands.right.precedence()) >
-                    @backingInt(operands.operator.precedence()) and
+            .binary => |operands| operands.operator.precedence().below(.bitwise) and
+                operands.operator.precedence().below(operands.right.precedence()) and
                 operands.right.endsWithControlFlow(),
             else => false,
         };
@@ -1165,361 +1484,8 @@ pub const Expression = union(enum) {
             @as(std.meta.Tag(Expression), left) == @as(std.meta.Tag(Expression), parent);
         const group_same_left = parent_tier == .comparison or
             (parent_tier == .bitwise and !same_bitwise_op);
-        return @backingInt(left_tier) < @backingInt(parent_tier) or
+        return left_tier.below(parent_tier) or
             (left_tier == parent_tier and group_same_left) or
             left.endsWithControlFlow();
-    }
-
-    /// Emit an expression, wrapping in parentheses when explicit or required by parent.
-    fn emitWithGrouping(
-        expression: Expression,
-        allocator: std.mem.Allocator,
-        context: *AstContext,
-        needs_parens: bool,
-    ) anyerror!Ast.Node.Index {
-        if (expression == .grouped or needs_parens) {
-            const operand = if (expression == .grouped) expression.grouped.* else expression;
-            const opening_token = try context.token(allocator, .l_paren, null);
-            const operand_node = try operand.emit(allocator, context);
-            const closing_token = try context.token(allocator, .r_paren, null);
-            return context.addNode(allocator, .grouped_expression, opening_token, .{
-                .node_and_token = .{ operand_node, closing_token },
-            });
-        }
-
-        switch (expression) {
-            .type_description => |description| return description.emit_type(description.descriptor, allocator, context),
-            inline .identifier, .enum_literal, .integer_literal, .string_literal, .char_literal => |spelling, kind| {
-                const syntax_name = switch (kind) {
-                    .integer_literal => "number_literal",
-                    .enum_literal => "identifier",
-                    else => @tagName(kind),
-                };
-                const token_tag = @field(std.zig.Token.Tag, syntax_name);
-                const node_tag = if (kind == .enum_literal) .enum_literal else @field(std.zig.Ast.Node.Tag, syntax_name);
-                if (kind == .enum_literal) _ = try context.token(allocator, .period, null);
-                const main_token = try context.token(allocator, token_tag, spelling);
-                return context.addNode(allocator, node_tag, main_token, undefined);
-            },
-            inline .unary,
-            .negate,
-            .address_of,
-            .@"try",
-            .optional_type,
-            .@"comptime",
-            => |payload, kind| {
-                const token_tag: Token.Tag, const node_tag: Ast.Node.Tag = switch (kind) {
-                    .unary => .{ payload.operator.tokenTag(), payload.operator.nodeTag() },
-                    .negate => .{
-                        UnaryOperator.negation.tokenTag(),
-                        UnaryOperator.negation.nodeTag(),
-                    },
-                    .address_of => .{
-                        UnaryOperator.address_of.tokenTag(),
-                        UnaryOperator.address_of.nodeTag(),
-                    },
-                    .@"try" => .{ .keyword_try, .@"try" },
-                    .optional_type => .{ .question_mark, .optional_type },
-                    .@"comptime" => .{ .keyword_comptime, .@"comptime" },
-                    else => unreachable,
-                };
-                const operand = if (kind == .unary) payload.operand.* else payload.*;
-                const floor: Precedence = switch (kind) {
-                    .optional_type => .type_prefix,
-                    .@"comptime" => Precedence.lowest,
-                    else => .prefix,
-                };
-                const operator_token = try context.token(allocator, token_tag, null);
-                const operand_node = try emitAtPrecedence(operand, allocator, context, floor);
-                return context.addNode(allocator, node_tag, operator_token, .{
-                    .node = operand_node,
-                });
-            },
-            .array_type => |array| {
-                const opening_token = try context.token(allocator, .l_bracket, null);
-                const length_node = try array.length.emit(allocator, context);
-                const sentinel_node = try emitOptional(array.sentinel, allocator, context, &.{.colon}, &.{});
-                _ = try context.token(allocator, .r_bracket, null);
-                const child_node = try array.child_type.emitTypeExpression(allocator, context);
-                if (sentinel_node.unwrap()) |sentinel| {
-                    // ArrayTypeSentinel stores the sentinel and element type, in order.
-                    const extra_index = try context.addExtra(allocator, &.{ @backingInt(sentinel), @backingInt(child_node) });
-                    return context.addNode(allocator, .array_type_sentinel, opening_token, .{
-                        .node_and_extra = .{ length_node, extra_index },
-                    });
-                }
-                return context.addNode(allocator, .array_type, opening_token, .{
-                    .node_and_node = .{ length_node, child_node },
-                });
-            },
-            inline .pointer_type, .slice_type => |type_description, kind| {
-                const is_single = if (kind == .pointer_type) type_description.kind == .single else false;
-                const type_token = try context.token(allocator, if (is_single) .asterisk else .l_bracket, null);
-                const sentinel_expression = if (kind == .slice_type) type_description.sentinel else switch (type_description.kind) {
-                    .many => |sentinel| sentinel,
-                    .single, .c => null,
-                };
-                var sentinel_node: std.zig.Ast.Node.OptionalIndex = .none;
-                if (!is_single) {
-                    if (kind == .pointer_type) {
-                        _ = try context.token(allocator, .asterisk, null);
-                        if (type_description.kind == .c) _ = try context.token(allocator, .identifier, "c");
-                    }
-                    sentinel_node = try emitOptional(sentinel_expression, allocator, context, &.{.colon}, &.{});
-                    _ = try context.token(allocator, .r_bracket, null);
-                }
-                if (type_description.is_allowzero) _ = try context.token(allocator, .keyword_allowzero, null);
-                const alignment_node = try emitOptional(type_description.alignment, allocator, context, &.{ .keyword_align, .l_paren }, &.{.r_paren});
-                if (type_description.is_const) _ = try context.token(allocator, .keyword_const, null);
-                if (type_description.is_volatile) _ = try context.token(allocator, .keyword_volatile, null);
-                const child_node = try type_description.child_type.emitTypeExpression(
-                    allocator,
-                    context,
-                );
-                if (sentinel_node != .none and alignment_node != .none) {
-                    // PtrType needs three slots: sentinel, alignment, and absent address space.
-                    const extra_index = try context.addExtra(allocator, &.{
-                        @backingInt(sentinel_node), @backingInt(alignment_node), @backingInt(std.zig.Ast.Node.OptionalIndex.none),
-                    });
-                    return context.addNode(allocator, .ptr_type, type_token, .{
-                        .extra_and_node = .{ extra_index, child_node },
-                    });
-                }
-                // The simple layouts store either alignment or sentinel inline.
-                return context.addNode(allocator, if (sentinel_node == .none) .ptr_type_aligned else .ptr_type_sentinel, type_token, .{
-                    .opt_node_and_node = .{ if (sentinel_node == .none) alignment_node else sentinel_node, child_node },
-                });
-            },
-            .error_set_type => |names| {
-                const error_token = try context.token(allocator, .keyword_error, null);
-                const opening_token = try context.token(allocator, .l_brace, null);
-                for (names, 0..) |name, name_index| {
-                    if (name_index != 0) _ = try context.token(allocator, .comma, null);
-                    _ = try context.token(allocator, .identifier, name);
-                }
-                const closing_token = try context.token(allocator, .r_brace, null);
-                return context.addNode(allocator, .error_set_decl, error_token, .{
-                    .token_and_token = .{ opening_token, closing_token },
-                });
-            },
-            .error_union_type => |error_union| {
-                const error_set = try emitAtPrecedence(
-                    error_union.error_set.*,
-                    allocator,
-                    context,
-                    .suffix,
-                );
-                const operator_token = try context.token(allocator, .bang, null);
-                const payload = try error_union.payload_type.emitTypeExpression(allocator, context);
-                return context.addNode(allocator, .error_union, operator_token, .{
-                    .node_and_node = .{ error_set, payload },
-                });
-            },
-            inline .binary, .shift_left, .@"orelse", .@"catch" => |operands, kind| {
-                const is_unwrap = kind == .@"orelse" or kind == .@"catch";
-                const parent_tier = expression.precedence();
-                const token_tag: Token.Tag, const node_tag: Ast.Node.Tag = switch (kind) {
-                    .@"orelse" => .{ .keyword_orelse, .@"orelse" },
-                    .@"catch" => .{ .keyword_catch, .@"catch" },
-                    else => bin_blk: {
-                        const bin_op = expression.binaryOperator().?;
-                        break :bin_blk .{ bin_op.tokenTag(), bin_op.nodeTag() };
-                    },
-                };
-                const left_node = try emitWithGrouping(
-                    operands.left.*,
-                    allocator,
-                    context,
-                    expression.binaryLeftNeedsParens(operands.left.*),
-                );
-                const operator_token = try context.token(allocator, token_tag, null);
-                if (kind == .@"catch") {
-                    if (operands.capture) |capture| {
-                        _ = try context.token(allocator, .pipe, null);
-                        _ = try context.token(allocator, .identifier, capture);
-                        _ = try context.token(allocator, .pipe, null);
-                    }
-                }
-                const right_tier = operands.right.precedence();
-                const right_needs_parens = !(is_unwrap and right_tier == .control_flow) and
-                    @backingInt(right_tier) <= @backingInt(parent_tier);
-                const right_node = try emitWithGrouping(
-                    operands.right.*,
-                    allocator,
-                    context,
-                    right_needs_parens,
-                );
-                return context.addNode(allocator, node_tag, operator_token, .{
-                    .node_and_node = .{ left_node, right_node },
-                });
-            },
-            inline .field_access, .unwrap_optional => |payload, kind| {
-                const base = if (kind == .field_access) payload.base.* else payload.*;
-                const base_node = try emitAtPrecedence(base, allocator, context, .suffix);
-                const period_token = try context.token(allocator, .period, null);
-                const trailing = try context.token(
-                    allocator,
-                    if (kind == .field_access) .identifier else .question_mark,
-                    if (kind == .field_access) payload.name else null,
-                );
-                const tag = @field(Ast.Node.Tag, @tagName(kind));
-                return context.addNode(allocator, tag, period_token, .{
-                    .node_and_token = .{ base_node, trailing },
-                });
-            },
-            inline .array_access, .slice => |access, kind| {
-                const base_node = try emitAtPrecedence(access.base.*, allocator, context, .suffix);
-                const opening_token = try context.token(allocator, .l_bracket, null);
-                const first = if (kind == .array_access) access.index else access.start;
-                const first_node = try first.emit(allocator, context);
-                if (kind == .array_access) {
-                    _ = try context.token(allocator, .r_bracket, null);
-                    return context.addNode(allocator, .array_access, opening_token, .{
-                        .node_and_node = .{ base_node, first_node },
-                    });
-                }
-                _ = try context.token(allocator, .ellipsis2, null);
-                const end_node: Ast.Node.OptionalIndex = if (access.end) |end|
-                    (try emitRangeBound(end.*, allocator, context)).toOptional()
-                else
-                    .none;
-                const sent_node = try emitOptional(
-                    access.sentinel,
-                    allocator,
-                    context,
-                    &.{.colon},
-                    &.{},
-                );
-                _ = try context.token(allocator, .r_bracket, null);
-                // Slice stores (start, end); SliceSentinel stores (start, opt_end, sentinel).
-                const extra_words: []const u32 = if (sent_node.unwrap()) |sentinel|
-                    &.{ @backingInt(first_node), @backingInt(end_node), @backingInt(sentinel) }
-                else if (end_node.unwrap()) |end|
-                    &.{ @backingInt(first_node), @backingInt(end) }
-                else
-                    return context.addNode(allocator, .slice_open, opening_token, .{
-                        .node_and_node = .{ base_node, first_node },
-                    });
-                const extra_index = try context.addExtra(allocator, extra_words);
-                const tag: Ast.Node.Tag = if (sent_node != .none) .slice_sentinel else .slice;
-                return context.addNode(allocator, tag, opening_token, .{
-                    .node_and_extra = .{ base_node, extra_index },
-                });
-            },
-            .deref => |operand| {
-                const base_node = try emitAtPrecedence(operand.*, allocator, context, .suffix);
-                const deref_token = try context.token(allocator, .period_asterisk, null);
-                return context.addNode(allocator, .deref, deref_token, .{ .node = base_node });
-            },
-            inline .struct_init, .array_init => |initializer, kind| {
-                const type_node: ?std.zig.Ast.Node.Index = if (initializer.type_expression) |type_expression|
-                    try type_expression.emitTypeExpression(allocator, context)
-                else
-                    null;
-                if (type_node == null) _ = try context.token(allocator, .period, null);
-                const opening_token = try context.token(allocator, .l_brace, null);
-                const entries = if (kind == .struct_init) initializer.fields else initializer.elements;
-                // Reserve before recursion; children may append or reallocate extra_data.
-                var children = try ChildNodes.init(allocator, context, entries.len, if (type_node != null) 1 else 2);
-                for (entries, 0..) |entry, entry_index| {
-                    if (entry_index != 0) _ = try context.token(allocator, .comma, null);
-                    if (kind == .struct_init) {
-                        _ = try context.token(allocator, .period, null);
-                        _ = try context.token(allocator, .identifier, entry.name);
-                        _ = try context.token(allocator, .equal, null);
-                    }
-                    const value = if (kind == .struct_init) entry.value else entry;
-                    children.appendAssumeCapacity(context, try value.emit(allocator, context));
-                }
-                const trailing = initializer.trailing_comma and entries.len != 0;
-                if (trailing) _ = try context.token(allocator, .comma, null);
-                _ = try context.token(allocator, .r_brace, null);
-                const node_tag: std.zig.Ast.Node.Tag = if (entries.len == 0)
-                    (if (type_node != null) .struct_init_one else .struct_init_dot_two)
-                else if (type_node != null)
-                    (if (children.uses_extra) initializerTag(kind, "", trailing) else initializerTag(kind, "_one", trailing))
-                else if (children.uses_extra)
-                    initializerTag(kind, "_dot", trailing)
-                else
-                    initializerTag(kind, "_dot_two", trailing);
-                if (!children.uses_extra) {
-                    const node_data: std.zig.Ast.Node.Data = if (type_node) |explicit_type|
-                        (if (kind == .array_init and entries.len != 0)
-                            .{ .node_and_node = .{
-                                explicit_type,
-                                children.inline_nodes[0].unwrap().?,
-                            } }
-                        else
-                            .{ .node_and_opt_node = .{ explicit_type, children.inline_nodes[0] } })
-                    else
-                        .{ .opt_node_and_opt_node = .{
-                            children.inline_nodes[0],
-                            children.inline_nodes[1],
-                        } };
-                    return context.addNode(allocator, node_tag, opening_token, node_data);
-                }
-                if (type_node) |explicit_type| {
-                    const range_index = try children.appendRange(allocator, context);
-                    return context.addNode(allocator, node_tag, opening_token, .{
-                        .node_and_extra = .{ explicit_type, range_index },
-                    });
-                }
-                return context.addNode(allocator, node_tag, opening_token, .{
-                    .extra_range = children.range,
-                });
-            },
-            inline .call, .builtin_call => |invocation, kind| {
-                const is_builtin = kind == .builtin_call;
-                const callee_node: ?std.zig.Ast.Node.Index = if (is_builtin) null else try emitAtPrecedence(invocation.callee.*, allocator, context, .suffix);
-                const builtin_token: ?std.zig.Ast.TokenIndex = if (is_builtin) try context.token(allocator, .builtin, invocation.name) else null;
-                const opening_token = try context.token(allocator, .l_paren, null);
-                const main_token = builtin_token orelse opening_token;
-                // Reserve first: nested arguments may append extra data or reallocate.
-                var children = try ChildNodes.init(allocator, context, invocation.arguments.len, if (is_builtin) 2 else 1);
-                for (invocation.arguments, 0..) |argument, argument_index| {
-                    if (argument_index != 0) _ = try context.token(allocator, .comma, null);
-                    children.appendAssumeCapacity(context, try argument.emit(allocator, context));
-                }
-                _ = try context.token(allocator, .r_paren, null);
-                if (!children.uses_extra) return context.addNode(
-                    allocator,
-                    if (is_builtin) .builtin_call_two else .call_one,
-                    main_token,
-                    if (is_builtin)
-                        .{ .opt_node_and_opt_node = .{
-                            children.inline_nodes[0],
-                            children.inline_nodes[1],
-                        } }
-                    else
-                        .{ .node_and_opt_node = .{ callee_node.?, children.inline_nodes[0] } },
-                );
-                if (is_builtin) return context.addNode(allocator, .builtin_call, main_token, .{
-                    .extra_range = children.range,
-                });
-                // Ordinary calls need a SubRange because the callee occupies one slot.
-                const range_index = try children.appendRange(allocator, context);
-                return context.addNode(allocator, .call, main_token, .{
-                    .node_and_extra = .{ callee_node.?, range_index },
-                });
-            },
-            inline .@"if", .@"switch", .block => |node_ptr| {
-                return node_ptr.emit(allocator, context);
-            },
-            .@"return" => |opt_val| return emitJump(
-                allocator,
-                context,
-                .@"return",
-                null,
-                if (opt_val) |val| val.* else null,
-            ),
-            inline .@"break", .@"continue" => |jmp, kind| return emitJump(
-                allocator,
-                context,
-                if (kind == .@"break") .@"break" else .@"continue",
-                jmp.label,
-                jmp.value,
-            ),
-            .grouped => unreachable, // Handled before the switch.
-        }
     }
 };

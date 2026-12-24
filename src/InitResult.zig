@@ -4,6 +4,8 @@
 //! This internal helper is not exported by `@import("zast")`; sibling generator
 //! files use `const InitResult = @import("InitResult.zig").InitResult;`.
 
+const std = @import("std");
+
 /// Select constructor pointer mutability from the input type.
 ///
 /// - Literal `null` selects `*Descriptor`.
@@ -38,4 +40,20 @@ pub fn InitResult(comptime Descriptor: type, comptime Input: type) type {
     if (Input == @TypeOf(undefined))
         @compileError("Use null or a slice for initialization, not undefined");
     return if (Input == @TypeOf(null)) *Descriptor else *const Descriptor;
+}
+
+/// Coerce literal `null` to an empty slice, or pass a slice/array pointer through.
+pub fn sliceOrEmpty(comptime Element: type, items: anytype) []const Element {
+    return if (@TypeOf(items) == @TypeOf(null)) &.{} else items;
+}
+
+/// Allocate `value` in `allocator`, returning `*T` for `null` input or `*const T` otherwise.
+pub fn create(
+    allocator: std.mem.Allocator,
+    comptime Input: type,
+    value: anytype,
+) !InitResult(@TypeOf(value), Input) {
+    const declaration = try allocator.create(@TypeOf(value));
+    declaration.* = value;
+    return declaration;
 }

@@ -55,7 +55,7 @@ const std = @import("std");
 const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
-const InitResult = @import("InitResult.zig").InitResult;
+const InitResult = @import("InitResult.zig");
 
 const Container = @import("Container.zig");
 const Declaration = @import("Declaration.zig");
@@ -63,9 +63,6 @@ const Declaration = @import("Declaration.zig");
 const Visibility = Declaration.Visibility;
 /// Shared field description; enums use its name and optional value only.
 const Field = @import("Field.zig");
-/// Reusable value expressions accepted by an enum field's `value` member.
-const Expression = @import("Expression.zig").Expression;
-
 /// This file's struct type; allocated descriptors are returned by `init`.
 const Self = @This();
 
@@ -139,14 +136,12 @@ pub fn init(
     backing_type: ?[]const u8,
     non_exhaustive: bool,
     fields: anytype,
-) !InitResult(Self, @TypeOf(fields)) {
-    const declaration = try allocator.create(Self);
-    declaration.* = .{
+) !InitResult.InitResult(Self, @TypeOf(fields)) {
+    return InitResult.create(allocator, @TypeOf(fields), Self{
         .backing_type = backing_type,
         .non_exhaustive = non_exhaustive,
-        .fields = if (@TypeOf(fields) == @TypeOf(null)) &.{} else fields,
-    };
-    return declaration;
+        .fields = InitResult.sliceOrEmpty(Field, fields),
+    });
 }
 
 /// Reject explicit values or `_` when the integer backing type is inferred.
@@ -206,13 +201,13 @@ pub fn emitType(
     context: *AstContext,
 ) !std.zig.Ast.Node.Index {
     try self.validateBackingType();
-
-    const enum_token = try context.token(allocator, .keyword_enum, null);
+    const emit_ctx = context.emitter(allocator);
+    const enum_token = try emit_ctx.token(.keyword_enum, null);
     var backing_type_node: ?std.zig.Ast.Node.Index = null;
     if (self.backing_type) |type_spelling| {
-        _ = try context.token(allocator, .l_paren, null);
+        try emit_ctx.syntax(.l_paren);
         backing_type_node = try context.identifierExpression(allocator, type_spelling);
-        _ = try context.token(allocator, .r_paren, null);
+        try emit_ctx.syntax(.r_paren);
     }
     return (Container{
         .main_token = enum_token,
