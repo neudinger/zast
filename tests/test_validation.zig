@@ -588,8 +588,17 @@ test "structural validation covers pointers, enums, unions, structs, functions, 
 
 test "opaque descriptors honor allow_trusted and reject policies" {
     const allocator = testing.allocator;
-    const inner: Container = .{ .kind = .{ .@"struct" = .{} } };
-    const opaque_expr = Expression.fromType(&inner);
+    const OpaqueType = struct {
+        pub fn emitType(
+            _: *const @This(),
+            alloc: std.mem.Allocator,
+            ctx: *AstContext,
+        ) zast.EmitError!Ast.Node.Index {
+            return ctx.identifierExpression(alloc, "u8");
+        }
+    };
+    const opaque_type: OpaqueType = .{};
+    const opaque_expr = Expression.fromType(&opaque_type);
     const pair: Expression = .{ .array_init = .{ .elements = &.{ opaque_expr, opaque_expr } } };
 
     const trusted = try Validation.validate(allocator, &pair, .{}, null);
@@ -617,6 +626,131 @@ test "opaque descriptors honor allow_trusted and reject policies" {
         error.OpaqueDescriptorUnchecked,
         .opaque_descriptor_unchecked,
         "declaration(\"customValue\")",
+    );
+}
+
+test "first-class container and function_type expressions validate cycles, structure, and memo keys" {
+    const allocator = testing.allocator;
+
+    // 1. Cycle through .container (struct field referencing outer struct).
+    var cyclic_struct: Container = .{ .kind = .{ .@"struct" = .{} } };
+    const cyclic_field = [_]Container.Member{.{ .field = .{
+        .name = "self",
+        .type_expression = .{ .container = &cyclic_struct },
+    } }};
+    cyclic_struct.members = &cyclic_field;
+    try testing.expectError(
+        error.CycleDetected,
+        Validation.validate(allocator, &cyclic_struct, .{}, null),
+    );
+
+    // 2. Cycle through .function_type (function return referencing outer FunctionDeclaration).
+    var cyclic_fn: FunctionDeclaration = .{};
+    cyclic_fn.return_type = .{ .function_type = &cyclic_fn };
+    try testing.expectError(
+        error.CycleDetected,
+        Validation.validate(allocator, Expression{ .function_type = &cyclic_fn }, .{}, null),
+    );
+
+    // 3. Preflight catches invalid spelling, MissingFieldType, UnexpectedEnumFieldType,
+    //    and InvalidFunctionModifier before mutating AstContext.
+    var ctx = try AstContext.init(allocator);
+    defer ctx.deinit(allocator);
+
+    const bad_spelling_struct: Container = .{
+        .kind = .{ .@"struct" = .{} },
+        .members = &.{.{ .field = .{
+            .name = "bad name",
+            .type_expression = .{ .identifier = "u32" },
+        } }},
+    };
+    try testing.expectError(
+        error.InvalidIdentifier,
+        ctx.emitChecked(
+            allocator,
+            Declaration{ .value = .{ .container = &bad_spelling_struct } },
+            "BadSpell",
+            .public,
+        ),
+    );
+
+    const missing_field_type: Container = .{
+        .kind = .{ .@"struct" = .{} },
+        .members = &.{.{ .field = .{ .name = "value" } }},
+    };
+    try testing.expectError(
+        error.MissingFieldType,
+        ctx.emitChecked(
+            allocator,
+            Declaration{ .value = .{ .container = &missing_field_type } },
+            "MissingType",
+            .public,
+        ),
+    );
+
+    const typed_enum_field: Container = .{
+        .kind = .{ .@"enum" = .{} },
+        .members = &.{.{ .field = .{
+            .name = "alpha",
+            .type_expression = .{ .identifier = "u8" },
+        } }},
+    };
+    try testing.expectError(
+        error.UnexpectedEnumFieldType,
+        ctx.emitChecked(
+            allocator,
+            Declaration{ .value = .{ .container = &typed_enum_field } },
+            "BadEnum",
+            .public,
+        ),
+    );
+
+    const bad_fn_type: FunctionDeclaration = .{
+        .modifier = .@"inline",
+        .return_type = .{ .identifier = "void" },
+    };
+    try testing.expectError(
+        error.InvalidFunctionModifier,
+        ctx.emitChecked(
+            allocator,
+            Declaration{ .value = .{ .function_type = &bad_fn_type } },
+            "BadFnType",
+            .public,
+        ),
+    );
+
+    try testing.expectEqual(AstContext.LifecycleState.building, ctx.state);
+    try testing.expectEqual(@as(usize, 0), ctx.source.items.len);
+    try testing.expectEqual(@as(usize, 0), ctx.tokens.len);
+
+    // 4. .function_type allows unnamed parameters and ignores .body (even if invalid).
+    const fn_with_bad_body: FunctionDeclaration = .{
+        .parameters = &.{.{ .type_spec = .{ .explicit = .{ .identifier = "u32" } } }},
+        .return_type = .{ .identifier = "u32" },
+        .body = .{ .statements = &.{.{ .return_value = .{ .identifier = "bad ident" } }} },
+    };
+    const fn_type_report = try Validation.validate(
+        allocator,
+        Declaration{ .value = .{ .function_type = &fn_with_bad_body } },
+        .{ .opaque_policy = .reject },
+        null,
+    );
+    try testing.expectEqual(@as(usize, 0), fn_type_report.opaque_nodes_seen);
+
+    // 5. Same *const FunctionDeclaration as .function_type vs named member uses distinct memo keys.
+    const dual_container: Container = .{
+        .kind = .{ .@"struct" = .{} },
+        .members = &.{
+            .{ .declaration = .{
+                .name = "Callback",
+                .declaration = .{ .value = .{ .function_type = &fn_with_bad_body } },
+            } },
+            .{ .function = .{ .name = "impl", .declaration = &fn_with_bad_body } },
+        },
+    };
+    try testing.expectError(
+        error.MissingParameterName,
+        Validation.validate(allocator, &dual_container, .{}, null),
     );
 }
 

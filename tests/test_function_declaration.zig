@@ -1391,9 +1391,10 @@ test "modifier, !T, align, and callconv matrix matches Zig AstGen" {
                                     ),
                                 );
                                 try testing.expectEqual(
-                                    zast.AstContext.LifecycleState.failed,
+                                    zast.AstContext.LifecycleState.building,
                                     checked.state,
                                 );
+                                try helpers.expectUntouchedContext(&checked);
                             }
                         }
                     }

@@ -1358,3 +1358,69 @@ fn allocationSweep(backing_allocator: std.mem.Allocator) !void {
 test "Identifier, NameScope, Literal, and Builder clean up on every allocation failure" {
     try testing.checkAllAllocationFailures(testing.allocator, allocationSweep, .{});
 }
+
+test "Builder deep-clones and validates container and function_type expressions" {
+    const allocator = testing.allocator;
+    var builder = Builder.init(allocator);
+    defer builder.deinit();
+
+    var field_name = "count".*;
+    var field_type_name = "u32".*;
+    var fields = [_]zast.Container.Member{.{ .field = .{
+        .name = &field_name,
+        .type_expression = .{ .identifier = &field_type_name },
+    } }};
+    var local_container: zast.Container = .{
+        .kind = .{ .@"struct" = .{} },
+        .members = &fields,
+    };
+
+    const via_expr = try builder.expr(.container, &local_container);
+    const via_from_type = try builder.fromType(&local_container);
+    try testing.expect(via_from_type.* == .container);
+
+    var ret_name = "bool".*;
+    var params = [_]zast.FunctionDeclaration.Parameter{.{
+        .type_spec = .{ .explicit = .{ .identifier = &field_type_name } },
+    }};
+    var local_fn: zast.FunctionDeclaration = .{
+        .parameters = &params,
+        .return_type = .{ .identifier = &ret_name },
+    };
+    const fn_type_expr = try builder.expr(.function_type, &local_fn);
+
+    // Mutate all caller-owned stack storage after importing into Builder.
+    @memset(&field_name, 'X');
+    @memset(&field_type_name, 'Y');
+    @memset(&ret_name, 'Z');
+    fields[0] = .{ .field = .{ .name = "mutated", .type_expression = .{ .identifier = "i8" } } };
+    local_container.members = &.{};
+    params[0] = .{ .type_spec = .{ .explicit = .{ .identifier = "i8" } } };
+    local_fn.parameters = &.{};
+
+    try emitDeclAndExpect(allocator, zast.Declaration{ .value = via_expr.* }, "ViaExpr",
+        \\pub const ViaExpr = struct {
+        \\    count: u32,
+        \\};
+    );
+    try emitDeclAndExpect(allocator, zast.Declaration{ .value = via_from_type.* }, "ViaFromType",
+        \\pub const ViaFromType = struct {
+        \\    count: u32,
+        \\};
+    );
+    try emitDeclAndExpect(allocator, zast.Declaration{ .value = fn_type_expr.* }, "FnType",
+        \\pub const FnType = fn (u32) bool;
+    );
+
+    const invalid_container: zast.Container = .{
+        .kind = .{ .@"struct" = .{} },
+        .members = &.{.{ .field = .{
+            .name = "bad field",
+            .type_expression = .{ .identifier = "u32" },
+        } }},
+    };
+    try testing.expectError(
+        error.InvalidIdentifier,
+        builder.expr(.container, &invalid_container),
+    );
+}

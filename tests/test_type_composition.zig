@@ -241,8 +241,12 @@ test "adapted validation and custom child errors propagate through nested declar
         try std.testing.expectEqual(@as(usize, 0), context.declarations.items.len);
     }
     const RejectedType = struct {
-        pub fn emitType(_: *const @This(), _: std.mem.Allocator, _: *zast.AstContext) error{RejectedType}!Ast.Node.Index {
-            return error.RejectedType;
+        pub fn emitType(
+            _: *const @This(),
+            _: std.mem.Allocator,
+            _: *zast.AstContext,
+        ) zast.EmitError!Ast.Node.Index {
+            return error.InvalidLifecycle;
         }
     };
     const rejected: RejectedType = .{};
@@ -254,10 +258,12 @@ test "adapted validation and custom child errors propagate through nested declar
         .kind = .{ .@"struct" = .{} },
         .members = &.{.{ .function = .{ .name = "Factory", .declaration = &factory } }},
     };
-    try std.testing.expectError(error.RejectedType, helpers.renderDescription(allocator, &outer));
+    try std.testing.expectError(error.InvalidLifecycle, helpers.renderDescription(allocator, &outer));
 }
 
-fn nestedTypeAllocationScenario(allocator: std.mem.Allocator) !void {
+fn nestedTypeAllocationScenario(backing_allocator: std.mem.Allocator) !void {
+    var failing = std.testing.FailingAllocator.init(backing_allocator, .{ .resize_fail_index = 0 });
+    const allocator = failing.allocator();
     const options: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{.{ .field = .{
         .name = "force_defaults",
         .type_expression = .{ .identifier = "bool" },
@@ -319,4 +325,89 @@ fn nestedTypeAllocationScenario(allocator: std.mem.Allocator) !void {
 
 test "nested namespace types and returned structs preserve ranges and clean up allocation failures" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, nestedTypeAllocationScenario, .{});
+}
+
+test "first-class container and function_type variants match fromType and support exhaustive EmitError" {
+    const allocator = std.testing.allocator;
+    const tag_enum: zast.Container = .{
+        .kind = .{ .@"enum" = .{} },
+        .members = &.{
+            .{ .field = .{ .name = "alpha" } },
+            .{ .field = .{ .name = "beta" } },
+        },
+    };
+    const from_container = zast.Expression.fromType(&tag_enum);
+    try std.testing.expect(from_container == .container);
+    try std.testing.expectEqual(&tag_enum, from_container.container);
+
+    const tagged_union: zast.Container = .{
+        .kind = .{ .@"union" = .{ .enum_type = .{ .container = &tag_enum } } },
+        .members = &.{
+            .{ .field = .{ .name = "alpha", .type_expression = .{ .identifier = "u32" } } },
+            .{ .field = .{ .name = "beta", .type_expression = .{ .identifier = "bool" } } },
+        },
+    };
+    const rendered_union = try helpers.renderDescription(
+        allocator,
+        zast.Declaration{ .value = .{ .container = &tagged_union } },
+    );
+    defer allocator.free(rendered_union);
+    try helpers.expectFormattedSource(allocator,
+        \\pub const Generated = union((enum {
+        \\    alpha,
+        \\    beta,
+        \\})) {
+        \\    alpha: u32,
+        \\    beta: bool,
+        \\};
+    , rendered_union);
+
+    const sig_with_body: zast.FunctionDeclaration = .{
+        .parameters = &.{.{ .type_spec = .{ .explicit = .{ .identifier = "u32" } } }},
+        .return_type = .{ .identifier = "bool" },
+        .body = .{ .statements = &.{.{ .return_value = .{ .identifier = "true" } }} },
+    };
+    const from_func = zast.Expression.fromType(&sig_with_body);
+    try std.testing.expect(from_func == .function_type);
+    try std.testing.expectEqual(&sig_with_body, from_func.function_type);
+
+    const direct_fn_type: zast.Expression = .{ .function_type = &sig_with_body };
+    const rendered_fn = try helpers.renderDescription(
+        allocator,
+        zast.Declaration{ .value = direct_fn_type },
+    );
+    defer allocator.free(rendered_fn);
+    try helpers.expectFormattedSource(
+        allocator,
+        "pub const Generated = fn (u32) bool;",
+        rendered_fn,
+    );
+
+    // Exhaustive switch over concrete zast.EmitError compiles without an `else` prong.
+    var context = try zast.AstContext.init(allocator);
+    defer context.deinit(allocator);
+    const expr: zast.Expression = .{ .identifier = "u32" };
+    _ = expr.emit(allocator, &context) catch |err| switch (err) {
+        error.OutOfMemory,
+        error.IndexOverflow,
+        error.MissingRootNode,
+        error.InvalidRootNode,
+        error.InvalidLifecycle,
+        error.MissingTokenSpelling,
+        error.InvalidAstInvariant,
+        error.InvalidComptimeDeclaration,
+        error.MissingBackingType,
+        error.MissingFieldType,
+        error.NonContiguousFields,
+        error.UnexpectedBackingType,
+        error.MissingParameterName,
+        error.InvalidFunctionModifier,
+        error.UnexpectedFunctionBody,
+        error.ParameterCountMismatch,
+        error.EmptyForInputs,
+        error.CaptureCountMismatch,
+        error.InvalidBranchStatement,
+        error.InvalidSwitchProng,
+        => return err,
+    };
 }

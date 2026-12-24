@@ -156,7 +156,11 @@ pub const Member = union(enum) {
     declaration: Named(Declaration),
 
     /// Emit a member and return its node without root registration.
-    pub fn emit(member: Member, allocator: Allocator, context: *AstContext) !Ast.Node.Index {
+    pub fn emit(
+        member: Member,
+        allocator: Allocator,
+        context: *AstContext,
+    ) errors.EmitError!Ast.Node.Index {
         return switch (member) {
             .field => |field| field.emit(allocator, context),
             inline .function, .declaration => |bind| bind.declaration.emitNode(
@@ -179,7 +183,11 @@ members: []const Member = &.{},
 /// Validates the container descriptor via `descriptor_check.container` before
 /// writing any tokens. No `const Name =`, semicolon, or root registration is emitted.
 /// Allocation or child emission errors may leave partial output.
-pub fn emitType(self: *const Self, allocator: Allocator, context: *AstContext) !Ast.Node.Index {
+pub fn emitType(
+    self: *const Self,
+    allocator: Allocator,
+    context: *AstContext,
+) errors.EmitError!Ast.Node.Index {
     try descriptor_check.container(self.*, descriptor_check.fast_sink);
     const emit_ctx = context.emitter(allocator);
     var argument_node: ?Ast.Node.Index = null;
@@ -214,7 +222,10 @@ pub fn emitType(self: *const Self, allocator: Allocator, context: *AstContext) !
                 },
                 .enum_type => |type_expr| {
                     try emit_ctx.syntax(.l_paren);
-                    const arg = if (type_expr == .type_description)
+                    const needs_parens = type_expr == .type_description or
+                        type_expr == .container or
+                        type_expr == .function_type;
+                    const arg = if (needs_parens)
                         Expression{ .grouped = &type_expr }
                     else
                         type_expr;
@@ -288,7 +299,7 @@ pub fn emit(
     context: *AstContext,
     name: []const u8,
     visibility: Visibility,
-) !void {
+) errors.EmitError!void {
     try descriptor_check.container(self.*, descriptor_check.fast_sink);
     return Declaration.emitRootType(allocator, context, self, name, visibility);
 }

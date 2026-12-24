@@ -63,7 +63,7 @@ pub fn main(init: std.process.Init) !void {
     });
     const callback_ptr = try builder.expr(.pointer_type, .{
         .kind = .single,
-        .child_type = try builder.fromType(callback_sig),
+        .child_type = try builder.expr(.function_type, callback_sig),
         .is_const = true,
     });
     const callback_alias = try builder.create(zast.Declaration, .{

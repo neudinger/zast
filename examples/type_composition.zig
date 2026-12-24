@@ -51,13 +51,13 @@ pub fn main(init: std.process.Init) !void {
             .type_spec = .{ .explicit = .{ .identifier = "usize" } },
         }},
         .return_type = .{ .identifier = "type" },
-        .body = .{ .statements = &.{.{ .return_value = zast.Expression.fromType(&storage_type) }} },
+        .body = .{ .statements = &.{.{ .return_value = .{ .container = &storage_type } }} },
     };
     const standard_library: zast.Expression = .{ .identifier = "std" };
     const array_function: zast.Expression = .{ .field_access = .{ .base = &standard_library, .name = "EnumArray" } };
     const counts: zast.Expression = .{ .call = .{
         .callee = &array_function,
-        .arguments = &.{ zast.Expression.fromType(&tags), .{ .identifier = "u32" } },
+        .arguments = &.{ .{ .container = &tags }, .{ .identifier = "u32" } },
     } };
     const generated: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
         .{ .declaration = .{ .name = "std", .declaration = .{ .value = .{ .builtin_call = .{
@@ -65,7 +65,7 @@ pub fn main(init: std.process.Init) !void {
             .arguments = &.{.{ .string_literal = "\"std\"" }},
         } } } } },
         .{ .declaration = .{ .name = "Counts", .visibility = .public, .declaration = .{ .value = counts } } },
-        .{ .declaration = .{ .name = "Options", .visibility = .public, .declaration = .{ .value = zast.Expression.fromType(&options) } } },
+        .{ .declaration = .{ .name = "Options", .visibility = .public, .declaration = .{ .value = .{ .container = &options } } } },
         .{ .function = .{ .name = "Storage", .visibility = .public, .declaration = &storage } },
     } };
     try printDeclaration(init, &generated, "Generated", .public);

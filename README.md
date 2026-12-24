@@ -130,10 +130,12 @@ The struct emits the member; do not also emit `getter` at the file root.
 [Copy code](docs/examples.md#7-embed-an-anonymous-type) ·
 [Runnable example](examples/type_composition.zig) · [Related tests](tests/test_type_composition.zig)
 
-`Expression.fromType` borrows the descriptor and delegates to its `emitType`
-method. The enclosing field supplies the name and default value. To refer to
-an already declared type, use `.identifier = "Status"` instead; embedding the
-same description again creates another type expression.
+`.container` borrows a `Container` directly as a first-class type expression
+(validated alongside the rest of the graph); `Expression.fromType` also accepts
+custom type emitters that define `emitType`. The enclosing field supplies the
+name and default value. To refer to an already declared type, use
+`.identifier = "Status"` instead; embedding the same description again creates
+another type expression.
 
 ## 8. A builtin call
 
@@ -187,9 +189,10 @@ runner; [comments.zig](examples/comments.zig) includes its own setup and cleanup
 [Copy code](docs/examples.md#11-a-function-pointer-type) ·
 [Runnable example](examples/function_types.zig) · [Related tests](tests/test_function_declaration.zig)
 
-Function type parameters can omit names. `Expression.fromType` emits the
-signature without a body; wrapping it in a const pointer creates a callable
-callback type.
+Function type parameters can omit names. `.function_type` embeds a
+`FunctionDeclaration` signature without a body as a first-class validated
+expression (`Expression.fromType` also supports custom `emitType` emitters);
+wrapping it in a const pointer creates a callable callback type.
 
 ## 12. Nested blocks
 

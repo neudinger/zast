@@ -50,6 +50,7 @@
 //! ```
 
 const std = @import("std");
+const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
 const ChildNodes = @import("ChildNodes.zig");
 const ControlFlow = @import("ControlFlow.zig");
@@ -141,7 +142,11 @@ pub const Assignment = struct {
     ///
     /// Uses the supplied allocator; allocation, context, and child validation
     /// errors propagate and may leave partial output.
-    pub fn emit(self: Assignment, allocator: Allocator, context: *AstContext) anyerror!NodeIndex {
+    pub fn emit(
+        self: Assignment,
+        allocator: Allocator,
+        context: *AstContext,
+    ) errors.EmitError!NodeIndex {
         const out = context.emitter(allocator);
         const group = self.target.precedence().below(.bool_or) or
             expr_mod.startsWithBlockOrSwitch(self.target);
@@ -230,7 +235,7 @@ pub const Statement = union(enum) {
         allocator: Allocator,
         context: *AstContext,
         mode: StatementMode,
-    ) anyerror!Ast.Node.Index {
+    ) errors.EmitError!Ast.Node.Index {
         const fast = descriptor_check.fast_sink;
         if (mode != .block_statement)
             try descriptor_check.branchStatement(.{ .statement = &statement }, false, fast);
@@ -287,7 +292,11 @@ pub const Statement = union(enum) {
     ///
     /// Uses the supplied allocator. Allocation, context, and child validation
     /// errors propagate and may leave partial output.
-    pub fn emit(self: Statement, allocator: Allocator, context: *AstContext) anyerror!NodeIndex {
+    pub fn emit(
+        self: Statement,
+        allocator: Allocator,
+        context: *AstContext,
+    ) errors.EmitError!NodeIndex {
         return self.emitWithMode(allocator, context, .block_statement);
     }
 };
@@ -311,7 +320,7 @@ statements: []const Statement = &.{},
 ///
 /// Uses the supplied allocator; allocation and child type errors propagate
 /// and may leave partial output.
-pub fn emit(body: Self, allocator: Allocator, context: *AstContext) anyerror!Ast.Node.Index {
+pub fn emit(body: Self, allocator: Allocator, context: *AstContext) errors.EmitError!NodeIndex {
     const out = context.emitter(allocator);
     var children = try ChildNodes.init(allocator, context, body.statements.len, 2);
     _ = try out.optLabel(body.label);

@@ -80,7 +80,7 @@
 //! live in `errors.zig` and are re-exported here (`IndexError`, `ContextError`,
 //! `DeclarationError`, `ContainerError`, `FunctionError`, `ControlFlowError`,
 //! `IdentifierError`, `LiteralError`, `ValidationError`, `DescriptorError`,
-//! and `Error`). Raw `emit` methods recheck current borrowed
+//! `EmitError`, and `Error`). Raw `emit` methods recheck current borrowed
 //! inputs without walking the full child graph first, so allocation, child
 //! validation, and mid-emission `ParameterCountMismatch` errors can leave partial
 //! output. `AstContext.emitChecked` and `emitCheckedWithOptions` run preflight
@@ -169,6 +169,9 @@ pub const ValidationError = errors.ValidationError;
 /// `UnexpectedFunctionBody`, `ParameterCountMismatch`, `EmptyForInputs`,
 /// `CaptureCountMismatch`, `InvalidBranchStatement`, `InvalidSwitchProng`).
 pub const DescriptorError = errors.DescriptorError;
+/// Combined error set returned by standard `zast` descriptor emitters
+/// (`std.mem.Allocator.Error || ContextError || DescriptorError`).
+pub const EmitError = errors.EmitError;
 /// Combined non-allocation error set (`ContextError || DescriptorError ||
 /// IdentifierError || LiteralError || ValidationError`).
 pub const Error = errors.Error;

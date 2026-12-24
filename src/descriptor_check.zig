@@ -42,8 +42,8 @@ pub const NodeKey = struct {
     addr: usize,
     len: usize,
 
-    fn marker(comptime KeyType: type) usize {
-        _ = KeyType;
+    fn marker(comptime KeyType: type, comptime tag: anytype) usize {
+        _ = .{ KeyType, tag };
         const Tag = struct {
             var byte: u8 = 0;
         };
@@ -52,10 +52,17 @@ pub const NodeKey = struct {
 
     /// Build a unique `NodeKey` from any single-item pointer or slice.
     pub fn of(ptr: anytype) NodeKey {
+        return ofTagged(ptr, .default);
+    }
+
+    /// Build a role-tagged `NodeKey` so the same pointer visited in distinct
+    /// semantic roles (such as a named function vs. a function type) does not
+    /// share memoization entries.
+    pub fn ofTagged(ptr: anytype, comptime tag: enum { default, fn_type }) NodeKey {
         const info = @typeInfo(@TypeOf(ptr)).pointer;
         const is_slice = info.size == .slice;
         return .{
-            .type_key = marker(if (is_slice) []const info.child else *const info.child),
+            .type_key = marker(if (is_slice) []const info.child else *const info.child, tag),
             .addr = if (is_slice) @intFromPtr(ptr.ptr) else @intFromPtr(ptr),
             .len = if (is_slice) ptr.len else 0,
         };

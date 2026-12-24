@@ -828,14 +828,14 @@ const Validator = struct {
                 },
             },
             FunctionDeclaration.Parameter => param_blk: {
-                try self.checkName(&.{}, .parameter, value.name.?);
+                try self.checkName(&.{}, .parameter, value.name);
                 if (value.type_spec != .explicit) break :param_blk .{};
                 try self.pushPath(.{ .slot = "type_expression" });
                 defer self.popPath();
                 break :param_blk self.visitValue(value.type_spec.explicit, depth);
             },
             Container => self.visitContainer(value, depth),
-            FunctionDeclaration => self.visitFunction(value, depth),
+            FunctionDeclaration => self.visitFunction(value, true, depth),
             else => @compileError("unsupported descriptor type: " ++ @typeName(ValueType)),
         };
     }
@@ -889,27 +889,41 @@ const Validator = struct {
         return metrics;
     }
 
+    fn visitFunctionType(
+        self: *Validator,
+        ptr: *const FunctionDeclaration,
+        depth: usize,
+    ) CheckError!SubtreeMetrics {
+        const key = NodeKey.ofTagged(ptr, .fn_type);
+        if (try self.beginVisit(key, depth)) |cached| return cached;
+        const metrics = try self.visitFunction(ptr.*, false, depth);
+        self.finishVisit(key, metrics);
+        return metrics;
+    }
+
     fn visitFunction(
         self: *Validator,
         function: FunctionDeclaration,
+        comptime is_named: bool,
         depth: usize,
     ) CheckError!SubtreeMetrics {
         try self.enterDepth(depth);
-        try descriptor_check.functionHeader(&function, true, self);
+        try descriptor_check.functionHeader(&function, is_named, self);
         if (self.options.validate_token_spellings) {
             descriptor_check.externLibrary(function.modifier, true) catch |err|
                 return self.fail(&.{.{ .slot = "modifier.extern" }}, err);
         }
         for (function.parameters, 0..) |param, index| {
             const seg: Segment = .{ .indexed = .{ "parameters", index } };
-            try descriptor_check.parameter(param, true, descriptor_check.prefixSink(self, seg));
+            try descriptor_check.parameter(param, is_named, descriptor_check.prefixSink(self, seg));
         }
-        var metrics = try self.beginNode(if (function.modifier == .@"extern") 1 else 2);
+        const cost: usize = if (!is_named or function.modifier == .@"extern") 1 else 2;
+        var metrics = try self.beginNode(cost);
         try self.mergeSlice(&metrics, function.parameters, .element, depth);
         inline for (.{ "alignment", "calling_convention", "return_type" }) |slot| {
             try self.mergeChild(&metrics, slot, @field(function, slot), depth);
         }
-        if (function.modifier != .@"extern")
+        if (is_named and function.modifier != .@"extern")
             try self.mergeChild(&metrics, "body", function.body, depth);
         return metrics;
     }
@@ -978,10 +992,12 @@ const Validator = struct {
 
     fn visitExpr(self: *Validator, expr: Expression, depth: usize) CheckError!SubtreeMetrics {
         if (expr == .type_description) return self.visitOpaque(depth);
+        if (expr == .container) return self.visitValue(expr.container, depth);
+        if (expr == .function_type) return self.visitFunctionType(expr.function_type, depth);
         try self.enterDepth(depth);
         var metrics = try self.beginNode(1);
         switch (expr) {
-            .type_description => unreachable,
+            .type_description, .container, .function_type => unreachable,
             inline .integer_literal, .string_literal, .char_literal => |spelling, tag| {
                 if (self.options.validate_token_spellings) {
                     const check = switch (tag) {

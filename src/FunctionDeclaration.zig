@@ -333,7 +333,7 @@ pub const Parameter = struct {
         parameter: Parameter,
         allocator: std.mem.Allocator,
         context: *AstContext,
-    ) anyerror!Ast.Node.OptionalIndex {
+    ) errors.EmitError!Ast.Node.OptionalIndex {
         const out = context.emitter(allocator);
         switch (parameter.qualifier) {
             .none => {},
@@ -437,7 +437,11 @@ pub fn validateParameters(self: *const Self) errors.FunctionError!void {
 /// ```zig
 /// fn (u32) u32
 /// ```
-pub fn emitType(self: *const Self, allocator: Allocator, context: *AstContext) !Ast.Node.Index {
+pub fn emitType(
+    self: *const Self,
+    allocator: Allocator,
+    context: *AstContext,
+) errors.EmitError!Ast.Node.Index {
     return self.emitPrototype(allocator, context, null, .private);
 }
 
@@ -493,7 +497,7 @@ pub fn emitNode(
     context: *AstContext,
     name: []const u8,
     visibility: Declaration.Visibility,
-) !Ast.Node.Index {
+) errors.EmitError!Ast.Node.Index {
     const out = context.emitter(allocator);
     const proto_node = try self.emitPrototype(allocator, context, name, visibility);
     if (self.modifier == .@"extern") {
@@ -547,7 +551,7 @@ pub fn emit(
     context: *AstContext,
     name: []const u8,
     visibility: Declaration.Visibility,
-) !void {
+) errors.EmitError!void {
     const declaration_node = try self.emitNode(allocator, context, name, visibility);
     try context.addDeclaration(allocator, declaration_node);
 }
@@ -563,7 +567,7 @@ fn emitPrototype(
     context: *AstContext,
     name: ?[]const u8,
     visibility: Declaration.Visibility,
-) !Ast.Node.Index {
+) errors.EmitError!Ast.Node.Index {
     const is_named = name != null;
     try descriptor_check.functionHeader(self, is_named, descriptor_check.fast_sink);
     var typed_count: usize = 0;

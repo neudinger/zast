@@ -63,6 +63,7 @@ const std = @import("std");
 const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const Block = @import("Block.zig");
+const Container = @import("Container.zig");
 const ControlFlow = @import("ControlFlow.zig");
 const Declaration = @import("Declaration.zig");
 const Expression = @import("Expression.zig").Expression;
@@ -261,11 +262,19 @@ pub fn undefExpr() *const Expression {
     return &Literal.undefined_value;
 }
 
-/// Wrap an arena-backed descriptor pointer (`*const Container`, etc.) as a type expression.
+/// Wrap a type descriptor pointer as a type expression.
 ///
-/// The wrapped descriptor pointer is opaque and is retained rather than deep-copied; pass a
-/// descriptor built by this `Builder` or keep it alive until emission completes.
-pub fn fromType(self: *Self, descriptor_ptr: anytype) AllocError!*const Expression {
+/// `*const Container` and `*const FunctionDeclaration` route to the first-class `.container`
+/// and `.function_type` variants, validating and deep-cloning into the builder arena (reusing
+/// already-owned arena pointers in `O(1)`). Custom type descriptors wrap in opaque
+/// `.type_description`, retaining their pointer until emission completes.
+pub fn fromType(self: *Self, descriptor_ptr: anytype) BuildError!*const Expression {
+    const pointer_info = @typeInfo(@TypeOf(descriptor_ptr));
+    if (pointer_info != .pointer or pointer_info.pointer.size != .one)
+        @compileError("fromType expects a single-item pointer to a type descriptor");
+    const Child = pointer_info.pointer.child;
+    if (Child == Container) return self.expr(.container, descriptor_ptr);
+    if (Child == FunctionDeclaration) return self.expr(.function_type, descriptor_ptr);
     return self.box(Expression.fromType(descriptor_ptr));
 }
 

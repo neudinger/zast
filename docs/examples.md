@@ -329,7 +329,7 @@ const declaration: zast.Container = .{
     .kind = .{ .@"struct" = .{} },
     .members = &.{.{ .field = .{
         .name = "status",
-        .type_expression = zast.Expression.fromType(&status),
+        .type_expression = .{ .container = &status },
         .value = .{ .enum_literal = "unknown" },
     } }},
 };
@@ -347,10 +347,12 @@ pub const Response = struct {
 };
 ```
 
-`Expression.fromType` borrows the descriptor and delegates to its `emitType`
-method. The enclosing field supplies the name and default value. To refer to
-an already declared type, use `.identifier = "Status"` instead; embedding the
-same description again creates another type expression.
+`.container` borrows a `Container` directly as a first-class type expression
+(validated alongside the rest of the graph); `Expression.fromType` also accepts
+custom type emitters that define `emitType`. The enclosing field supplies the
+name and default value. To refer to an already declared type, use
+`.identifier = "Status"` instead; embedding the same description again creates
+another type expression.
 
 ## 8. A builtin call
 
@@ -468,7 +470,7 @@ const signature: zast.FunctionDeclaration = .{
     .parameters = &.{.{ .type_spec = .{ .explicit = scalar } }},
     .return_type = scalar,
 };
-const prototype = zast.Expression.fromType(&signature);
+const prototype: zast.Expression = .{ .function_type = &signature };
 const callback: zast.Declaration = .{
     .value = .{ .pointer_type = .{
         .child_type = &prototype,
@@ -484,9 +486,10 @@ try callback.emit(allocator, context, "Callback", .public);
 pub const Callback = *const fn (u32) u32;
 ```
 
-Function type parameters can omit names. `Expression.fromType` emits the
-signature without a body; wrapping it in a const pointer creates a callable
-callback type.
+Function type parameters can omit names. `.function_type` embeds a
+`FunctionDeclaration` signature without a body as a first-class validated
+expression (`Expression.fromType` also supports custom `emitType` emitters);
+wrapping it in a const pointer creates a callable callback type.
 
 ## 12. Nested blocks
 

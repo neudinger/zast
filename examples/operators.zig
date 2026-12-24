@@ -28,7 +28,7 @@ pub fn main(init: std.process.Init) !void {
             .right = &second_err,
         } },
     };
-    const callback_alias: zast.Declaration = .{ .value = zast.Expression.fromType(&callback) };
+    const callback_alias: zast.Declaration = .{ .value = .{ .function_type = &callback } };
 
     const bool_type: zast.Expression = .{ .identifier = "bool" };
     const uint_type: zast.Expression = .{ .identifier = "u32" };

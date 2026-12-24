@@ -95,8 +95,17 @@ pub fn main(init: std.process.Init) !void {
     } };
     const report = try zast.Validation.validate(allocator, &squared, .{}, null);
 
-    const empty_struct: zast.Container = .{ .kind = .{ .@"struct" = .{} } };
-    const opaque_alias: zast.Declaration = .{ .value = zast.Expression.fromType(&empty_struct) };
+    const OpaqueMarker = struct {
+        pub fn emitType(
+            _: *const @This(),
+            alloc: std.mem.Allocator,
+            ctx: *zast.AstContext,
+        ) zast.EmitError!std.zig.Ast.Node.Index {
+            return ctx.identifierExpression(alloc, "u8");
+        }
+    };
+    const opaque_marker: OpaqueMarker = .{};
+    const opaque_alias: zast.Declaration = .{ .value = zast.Expression.fromType(&opaque_marker) };
     const opaque_report = try zast.Validation.validate(
         allocator,
         opaque_alias,

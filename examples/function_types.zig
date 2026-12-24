@@ -25,7 +25,7 @@ pub fn main(init: std.process.Init) !void {
         },
         .return_type = value_type,
     };
-    const callback_type = zast.Expression.fromType(&signature);
+    const callback_type: zast.Expression = .{ .function_type = &signature };
     const value: zast.Expression = .{ .identifier = "value" };
     const amount: zast.Expression = .{ .identifier = "amount" };
     const shift: zast.FunctionDeclaration = .{

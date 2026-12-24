@@ -5,10 +5,13 @@
 //! types, calls, builtins, and initializers.
 
 const std = @import("std");
+const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
 const Block = @import("Block.zig");
 const ChildNodes = @import("ChildNodes.zig");
+const Container = @import("Container.zig");
 const ControlFlow = @import("ControlFlow.zig");
+const FunctionDeclaration = @import("FunctionDeclaration.zig");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const NodeIndex = Ast.Node.Index;
@@ -68,7 +71,7 @@ pub fn emitOpt(
     out: AstContext.Emitter,
     expression: anytype,
     comptime spec: OptSpec,
-) anyerror!OptNode {
+) errors.EmitError!OptNode {
     const value = expression orelse return .none;
     try out.syntaxList(spec.prefix);
     const expr = if (@typeInfo(@TypeOf(value)) == .pointer) value.* else value;
@@ -81,7 +84,7 @@ pub fn emitClause(
     out: AstContext.Emitter,
     expression: anytype,
     comptime keyword: Token.Tag,
-) anyerror!OptNode {
+) errors.EmitError!OptNode {
     return emitOpt(out, expression, .{ .prefix = &.{ keyword, .l_paren }, .suffix = &.{.r_paren} });
 }
 
@@ -92,7 +95,7 @@ pub fn emitGroupedIf(
     allocator: Allocator,
     context: *AstContext,
     needs_parens: bool,
-) anyerror!Ast.Node.Index {
+) errors.EmitError!Ast.Node.Index {
     const out = context.emitter(allocator);
     if (expression == .grouped or needs_parens) {
         const operand = if (expression == .grouped) expression.grouped.* else expression;
@@ -104,6 +107,7 @@ pub fn emitGroupedIf(
 
     switch (expression) {
         .type_description => |desc| return desc.emit_type(desc.descriptor, allocator, context),
+        inline .container, .function_type => |desc| return desc.emitType(allocator, context),
         inline .identifier,
         .enum_literal,
         .integer_literal,
@@ -351,7 +355,7 @@ pub fn emitAtPrecedence(
     allocator: Allocator,
     context: *AstContext,
     min_prec: Expression.Precedence,
-) anyerror!Ast.Node.Index {
+) errors.EmitError!Ast.Node.Index {
     return emitGroupedIf(expr, allocator, context, expr.precedence().below(min_prec));
 }
 
@@ -362,7 +366,7 @@ pub fn emitRangeBound(
     expr: Expression,
     allocator: Allocator,
     context: *AstContext,
-) anyerror!NodeIndex {
+) errors.EmitError!NodeIndex {
     const needs_parens = if (leftmostTag(expr)) |tag|
         tag == .enum_literal or tag == .struct_init or tag == .array_init
     else
@@ -453,7 +457,7 @@ pub fn emitJump(
     comptime kind: JumpKind,
     label: ?[]const u8,
     value: ?Expression,
-) anyerror!Ast.Node.Index {
+) errors.EmitError!Ast.Node.Index {
     const emitter = context.emitter(allocator);
     const keyword = @field(Token.Tag, "keyword_" ++ @tagName(kind));
     const tag = @field(Ast.Node.Tag, @tagName(kind));
@@ -807,14 +811,25 @@ pub const Expression = union(enum) {
     /// Escaped identifiers include their full spelling, e.g. `@"error"`.
     /// Zig resolves the target enum or tagged union from the surrounding context.
     enum_literal: []const u8,
-    /// A borrowed generator's anonymous type expression. Use `fromType` to bind
-    /// a descriptor to its `emitType` method without importing concrete generators.
-    /// The method runs during emission in the same context; no root is registered.
+    /// A borrowed anonymous `struct`, `union`, or `enum` type expression.
+    /// Emitted via `Container.emitType` and fully inspected by `Validation` and `Builder`.
+    container: *const Container,
+    /// A borrowed anonymous function type `fn (params) [callconv(...)] ReturnType`.
+    /// Emitted via `FunctionDeclaration.emitType` and fully inspected by `Validation` and `Builder`.
+    function_type: *const FunctionDeclaration,
+    /// An opaque borrowed custom type descriptor. Use `fromType` to bind a custom
+    /// descriptor to its `emitType` method; `*const Container` and
+    /// `*const FunctionDeclaration` automatically route to `.container` and
+    /// `.function_type` instead.
     type_description: struct {
         /// Borrowed descriptor address, retained until emission finishes.
         descriptor: *const anyopaque,
-        /// Typed adapter installed by `fromType`; propagates the generator's errors.
-        emit_type: *const fn (*const anyopaque, Allocator, *AstContext) anyerror!Ast.Node.Index,
+        /// Typed adapter installed by `fromType`; propagates `errors.EmitError`.
+        emit_type: *const fn (
+            *const anyopaque,
+            Allocator,
+            *AstContext,
+        ) errors.EmitError!Ast.Node.Index,
     },
 
     /// Prefix unary expression `op operand` for any `UnaryOperator`.
@@ -1126,14 +1141,20 @@ pub const Expression = union(enum) {
         value: Expression,
     };
 
-    /// Borrow a descriptor implementing `emitType(allocator, context) !Ast.Node.Index`.
+    /// Borrow a type descriptor as an `Expression`.
+    ///
+    /// Automatically routes `*const Container` / `*Container` to `.container` and
+    /// `*const FunctionDeclaration` / `*FunctionDeclaration` to `.function_type` so
+    /// `Validation` and `Builder` inspect them as first-class graph nodes. Any other
+    /// single-item pointer wraps in the opaque `.type_description` escape hatch,
+    /// requiring `emitType(allocator, context) errors.EmitError!Ast.Node.Index`.
     ///
     /// ### Descriptor contract
     ///
-    /// - Accepts a single-item pointer, including pointers returned by generator `init`.
-    /// - Enum, union, struct, and function descriptions work without special cases.
-    /// - The descriptor's method must accept a const receiver and emit a complete
-    ///   type expression, without a declaration prefix, semicolon, or root registration.
+    /// - Accepts a single-item pointer to a `Container`, `FunctionDeclaration`, or
+    ///   custom type descriptor.
+    /// - Custom descriptors must accept a const receiver and emit a complete type
+    ///   expression, without a declaration prefix, semicolon, or root registration.
     ///
     /// ### Ownership and errors
     ///
@@ -1185,12 +1206,14 @@ pub const Expression = union(enum) {
             @compileError("fromType expects a single-item pointer to a type descriptor");
         const Descriptor = pointer_info.pointer.child;
         const borrowed: *const Descriptor = description;
+        if (Descriptor == Container) return .{ .container = borrowed };
+        if (Descriptor == FunctionDeclaration) return .{ .function_type = borrowed };
         const Adapter = struct {
             fn emitType(
                 erased: *const anyopaque,
                 allocator: Allocator,
                 context: *AstContext,
-            ) anyerror!Ast.Node.Index {
+            ) errors.EmitError!Ast.Node.Index {
                 const typed: *const Descriptor = @ptrCast(@alignCast(erased));
                 return typed.emitType(allocator, context);
             }
@@ -1253,6 +1276,8 @@ pub const Expression = union(enum) {
             .array_type,
             .pointer_type,
             .error_union_type,
+            .container,
+            .function_type,
             .type_description,
             => .type_prefix,
             .field_access, .array_access, .slice, .deref, .unwrap_optional, .call => .suffix,
@@ -1284,7 +1309,11 @@ pub const Expression = union(enum) {
     ///
     /// Propagates allocation errors and borrowed type emitters' validation errors.
     /// No partial-output rollback; discard the context after an emission failure.
-    pub fn emit(expr: Expression, allocator: Allocator, context: *AstContext) anyerror!NodeIndex {
+    pub fn emit(
+        expr: Expression,
+        allocator: Allocator,
+        context: *AstContext,
+    ) errors.EmitError!NodeIndex {
         return emitAtPrecedence(expr, allocator, context, Precedence.lowest);
     }
 
@@ -1307,7 +1336,7 @@ pub const Expression = union(enum) {
         expr: Expression,
         allocator: Allocator,
         context: *AstContext,
-    ) anyerror!Ast.Node.Index {
+    ) errors.EmitError!Ast.Node.Index {
         return emitAtPrecedence(expr, allocator, context, .type_prefix);
     }
 
@@ -1342,7 +1371,7 @@ pub const Expression = union(enum) {
         context: *AstContext,
         comptime prefix: []const Token.Tag,
         comptime suffix: []const Token.Tag,
-    ) anyerror!Ast.Node.OptionalIndex {
+    ) errors.EmitError!Ast.Node.OptionalIndex {
         return emitOpt(context.emitter(allocator), expression, .{
             .prefix = prefix,
             .suffix = suffix,

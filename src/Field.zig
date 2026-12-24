@@ -83,6 +83,7 @@
 //! ```
 
 const std = @import("std");
+const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
 const Expression = @import("Expression.zig").Expression;
 const Allocator = std.mem.Allocator;
@@ -104,7 +105,11 @@ value: ?Expression = null,
 ///
 /// Uses the context's allocator; allocation and child type errors propagate
 /// and may leave partial output on failure.
-pub fn emit(field: @This(), allocator: Allocator, context: *AstContext) anyerror!Ast.Node.Index {
+pub fn emit(
+    field: @This(),
+    allocator: Allocator,
+    context: *AstContext,
+) errors.EmitError!Ast.Node.Index {
     const out = context.emitter(allocator);
     const field_token = try out.token(.identifier, field.name);
     const type_node = if (field.type_expression) |type_expr| type_blk: {

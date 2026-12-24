@@ -3,7 +3,7 @@
 //! Define all library error sets here and reference them at each failure site.
 //! The `zast` root module re-exports `IndexError`, `ContextError`, `DeclarationError`,
 //! `ContainerError`, `FunctionError`, `ControlFlowError`, `IdentifierError`,
-//! `LiteralError`, `ValidationError`, `DescriptorError`, and `Error`, while
+//! `LiteralError`, `ValidationError`, `DescriptorError`, `EmitError`, and `Error`, while
 //! `AstContext.Error` aliases `ContextError`, `Container.Error` aliases
 //! `ContainerError`, `Declaration.Error` aliases `DeclarationError`,
 //! `ControlFlow.Error` aliases `ControlFlowError`, `Identifier.Error` aliases
@@ -22,6 +22,8 @@
 //! readiness or preflight failure and poisoning `state` to `.failed` on
 //! mid-emission failure. Allocating operations can additionally return
 //! `std.mem.Allocator.Error`.
+
+const std = @import("std");
 
 /// Capacity and index-bound checks for `u32`-indexed AST buffers.
 pub const IndexError = error{
@@ -130,6 +132,10 @@ pub const ValidationError = error{
 /// Combined descriptor validation errors across declaration, container, function,
 /// and control flow.
 pub const DescriptorError = ContainerError || ControlFlowError;
+
+/// Combined error set returned by standard `zast` descriptor emitters, covering
+/// allocation, `AstContext` bounds/lifecycle, and descriptor validation errors.
+pub const EmitError = std.mem.Allocator.Error || ContextError || DescriptorError;
 
 /// Combined non-allocation errors reported across `zast` context, descriptor,
 /// identifier, literal, and validation operations.

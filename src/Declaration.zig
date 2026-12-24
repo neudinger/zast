@@ -111,7 +111,7 @@ pub fn emit(
     context: *AstContext,
     name: []const u8,
     visibility: Visibility,
-) !void {
+) errors.EmitError!void {
     const fast = descriptor_check.fast_sink;
     try descriptor_check.comptimeDeclaration(declaration, false, visibility, fast);
     const node = try declaration.emitNode(allocator, context, name, visibility);
@@ -145,7 +145,7 @@ pub fn emitNode(
     context: *AstContext,
     name: []const u8,
     visibility: Visibility,
-) !Ast.Node.Index {
+) errors.EmitError!Ast.Node.Index {
     const fast = descriptor_check.fast_sink;
     try descriptor_check.comptimeDeclaration(declaration, true, visibility, fast);
     const out = context.emitter(allocator);

@@ -334,8 +334,8 @@ test "child slot reservations enforce sentinel fill and sequential emission" {
             _: *const @This(),
             _: std.mem.Allocator,
             _: *AstContext,
-        ) !std.zig.Ast.Node.Index {
-            return error.InjectedFailure;
+        ) zast.EmitError!std.zig.Ast.Node.Index {
+            return error.MissingFieldType;
         }
     };
     const failing_type: FailingType = .{};
@@ -352,7 +352,7 @@ test "child slot reservations enforce sentinel fill and sequential emission" {
     };
 
     try testing.expectError(
-        error.InjectedFailure,
+        error.MissingFieldType,
         failed_context.emitChecked(allocator, failed_call, "broken", .private),
     );
     try testing.expectEqual(@as(usize, 3), failed_context.extra_data.items.len);
@@ -487,6 +487,28 @@ test "centralized error sets expose exact domain members and aliases" {
             "EmptyForInputs",
             "CaptureCountMismatch",
 
+            "InvalidBranchStatement",
+            "InvalidSwitchProng",
+        } },
+        .{ zast.EmitError, &.{
+            "OutOfMemory",
+            "IndexOverflow",
+            "MissingRootNode",
+            "InvalidRootNode",
+            "InvalidLifecycle",
+            "MissingTokenSpelling",
+            "InvalidAstInvariant",
+            "InvalidComptimeDeclaration",
+            "MissingBackingType",
+            "MissingFieldType",
+            "NonContiguousFields",
+            "UnexpectedBackingType",
+            "MissingParameterName",
+            "InvalidFunctionModifier",
+            "UnexpectedFunctionBody",
+            "ParameterCountMismatch",
+            "EmptyForInputs",
+            "CaptureCountMismatch",
             "InvalidBranchStatement",
             "InvalidSwitchProng",
         } },

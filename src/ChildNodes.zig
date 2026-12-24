@@ -138,7 +138,7 @@ pub fn appendCommaSeparated(
     out: AstContext.Emitter,
     items: anytype,
     comptime emit_fn: anytype,
-) anyerror!void {
+) errors.EmitError!void {
     for (items, 0..) |item, index| {
         if (index != 0) try out.syntax(.comma);
         self.appendAssumeCapacity(out.context, try emit_fn(item, out.allocator, out.context));
