@@ -115,6 +115,35 @@ pub fn build(builder: *Build) void {
     emit_kernel.addArg("--emit-kernel");
     const stress_source = emit_kernel.captureStdOut(.{ .basename = "stress_kernel_generated.zig" });
 
+    const doc_tests_source = doc_tests_blk: {
+        const extractor_path = builder.path("tests/extract_doc_tests.zig");
+        const extractor = builder.addExecutable(.{
+            .name = "zast-extract-doc-tests",
+            .root_module = module(builder, extractor_path, host_options),
+        });
+        const extract = builder.addRunArtifact(extractor);
+        extract.addFileArg(builder.path("docs/examples.md"));
+        inline for (.{
+            "src/AstContext.zig",
+            "src/Block.zig",
+            "src/Builder.zig",
+            "src/ChildNodes.zig",
+            "src/Container.zig",
+            "src/ControlFlow.zig",
+            "src/Declaration.zig",
+            "src/Diagnostics.zig",
+            "src/Expression.zig",
+            "src/Field.zig",
+            "src/FunctionDeclaration.zig",
+            "src/Identifier.zig",
+            "src/Literal.zig",
+            "src/Validation.zig",
+            "src/errors.zig",
+            "src/root.zig",
+        }) |doc_path| extract.addFileArg(builder.path(doc_path));
+        break :doc_tests_blk extract.captureStdOut(.{ .basename = "doc_examples_tests.zig" });
+    };
+
     const evaluator_module = module(builder, evaluator_path, example_options);
     const generated_evaluator = module(builder, evaluator_source, options);
     const tests = addTest(builder, builder.path("tests/test_all.zig"), options, &.{
@@ -139,6 +168,9 @@ pub fn build(builder: *Build) void {
     const stress_tests = addTest(builder, stress_path, options, &.{
         .{ .name = "zast", .module = zast },
         .{ .name = "generated_stress", .module = module(builder, stress_source, options) },
+    });
+    const doc_tests = addTest(builder, doc_tests_source, options, &.{
+        .{ .name = "zast", .module = zast },
     });
 
     inline for (.{
@@ -187,13 +219,20 @@ pub fn build(builder: *Build) void {
     const bench_run = builder.addRunArtifact(bench_exe);
     bench_run.addPassthruArgs();
     const check_step = builder.step("check", "Compile the test suites without running them");
-    for ([_]*Build.Step{ &tests.step, &stress_tests.step }) |step| check_step.dependOn(step);
+    for ([_]*Build.Step{ &tests.step, &stress_tests.step, &doc_tests.step }) |step| {
+        check_step.dependOn(step);
+    }
     inline for (.{
         .{ .docs, "Generate API documentation", &docs.step },
         .{
             .@"run-flatbuf-json",
             "Run the small FlatBuffers schema JSON example",
             &builder.addRunArtifact(flatbuf).step,
+        },
+        .{
+            .@"test-docs",
+            "Compile and run documentation examples from docs/examples.md and src/*.zig",
+            &builder.addRunArtifact(doc_tests).step,
         },
         .{
             .@"test-generated",
