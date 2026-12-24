@@ -260,13 +260,11 @@ const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
 const ChildNodes = @import("ChildNodes.zig");
-const InitResult = @import("InitResult.zig");
 const Expression = @import("Expression.zig").Expression;
 const Block = @import("Block.zig");
 const Declaration = @import("Declaration.zig");
 /// Standard AST node layouts used for function prototypes and declarations.
 const Ast = std.zig.Ast;
-/// This file's struct type; descriptors may be arena-allocated with `init`.
 const Self = @This();
 
 /// Prefix linkage or inlining modifier placed before `fn` on named declarations.
@@ -292,107 +290,63 @@ pub const Modifier = union(enum) {
     @"extern": ?[]const u8,
 };
 
+/// Optional prefix qualifier on a function parameter (`comptime` or `noalias`).
+pub const Qualifier = enum { none, @"comptime", @"noalias" };
+
+/// Algebraic type specification for a function parameter: an explicit type
+/// expression or `anytype`.
+pub const TypeSpec = union(enum) {
+    /// Explicit type expression after `name:`, or alone for an unnamed argument.
+    explicit: Expression,
+    /// Generic `anytype` parameter (omits AST node in Zig's prototype child list).
+    @"anytype",
+};
+
 /// A borrowed function parameter, reusable in a named definition or function type.
 ///
 /// Names, colons, `comptime`, `noalias`, and `anytype` are token syntax. Zig's AST
-/// stores a node only for parameters with an explicit `type_expression`; `anytype`
-/// parameters emit `.keyword_anytype` with no AST node and are omitted from the
-/// enclosing prototype's child node slice.
-///
-/// Use a name for function definitions, `_` for an unused argument, or `null` for
-/// an unnamed parameter in a function type. Set `is_anytype = true` (leaving
-/// `type_expression = null`) for `anytype` parameters. `is_comptime` and
-/// `is_noalias` are mutually exclusive. Referenced type expressions and name
-/// spellings remain borrowed until emission finishes. No allocator is stored.
+/// stores a node only for `.explicit` parameters; `.@"anytype"` parameters emit
+/// `.keyword_anytype` with no AST node and are omitted from the enclosing
+/// prototype's child node slice.
 pub const Parameter = struct {
     /// Complete Zig identifier spelling, including `_` for an unused argument.
     /// `null` omits `name:` for `emitType`; named definitions report
     /// `MissingParameterName`. Names are copied without escaping or validation.
     name: ?[]const u8 = null,
-    /// Explicit type expression after `name:`, or alone for an unnamed argument.
-    /// Required when `is_anytype == false` (`MissingParameterType` if `null`) and
-    /// must be `null` when `is_anytype == true` (`ConflictingParameterType`).
-    /// This is a borrowed description, not a previously emitted AST node index.
-    type_expression: ?Expression = null,
-    /// Require this argument at compile time, e.g. `comptime capacity: usize` or
-    /// `comptime value: anytype`. Allows a type-returning factory to use the value
-    /// in array lengths or types, and later parameter types to depend on it.
-    /// Mutually exclusive with `is_noalias` (`ConflictingParameterModifier`).
-    /// False preserves ordinary runtime parameters. Zig checks how it is used.
-    is_comptime: bool = false,
-    /// Emit `noalias` before the parameter name or type (e.g. `noalias dst: [*]u8`).
-    /// Mutually exclusive with `is_comptime` (`ConflictingParameterModifier`).
-    /// Can be combined with `is_anytype = true`.
-    is_noalias: bool = false,
-    /// Emit `anytype` instead of an explicit type expression (e.g. `value: anytype`).
-    /// Requires `type_expression == null`; setting both reports
-    /// `ConflictingParameterType`. Can be combined with `is_comptime` or `is_noalias`.
-    is_anytype: bool = false,
-
-    /// Check that this parameter's modifiers and type specification are consistent.
-    fn validate(parameter: Parameter) errors.FunctionError!void {
-        return descriptor_check.parameter(parameter, false, descriptor_check.fast_sink);
-    }
+    /// Optional `comptime` or `noalias` prefix qualifier, defaulting to `.none`.
+    qualifier: Qualifier = .none,
+    /// Parameter type: `.{ .explicit = expr }` or `.@"anytype"`.
+    type_spec: TypeSpec,
 
     /// Emit optional `comptime`/`noalias`, `name:`, and `anytype` or the type expression.
     ///
     /// Returns the emitted type expression node, or `.none` for an `anytype`
     /// parameter (Zig's AST omits `anytype` from prototype child node slices).
-    ///
-    /// ### Usage
-    ///
-    /// The prototype emitter supplies commas and parentheses and attaches non-`.none`
-    /// indexes. This does not register a root declaration or require a name itself.
-    /// Pass the context's buffer allocator.
-    ///
-    /// ### Errors
-    ///
-    /// Validates `is_comptime` vs `is_noalias` and `is_anytype` vs `type_expression`
-    /// before writing tokens, returning `ConflictingParameterModifier`,
-    /// `MissingParameterType`, or `ConflictingParameterType` without mutating context.
-    /// Allocation and child type errors may leave partial output.
-    /// Names and type semantics are left to the caller and Zig.
-    ///
-    /// ### Example
-    ///
-    /// ```zig
-    /// const byte_type: Expression = .{ .identifier = "u8" };
-    /// const parameter: FunctionDeclaration.Parameter = .{
-    ///     .name = "bytes",
-    ///     .type_expression = .{ .slice_type = .{
-    ///         .child_type = &byte_type,
-    ///         .is_const = true,
-    ///     } },
-    /// };
-    /// const parameter_type_node = try parameter.emit(allocator, &context);
-    /// // Attach parameter_type_node.unwrap() to the surrounding function prototype.
-    /// ```
-    ///
-    /// ### Expected output
-    ///
-    /// Formatted parameter inside a completed prototype, without a comma:
-    ///
-    /// ```zig
-    /// bytes: []const u8
-    /// ```
     pub fn emit(
         parameter: Parameter,
         allocator: std.mem.Allocator,
         context: *AstContext,
     ) anyerror!Ast.Node.OptionalIndex {
         const emit_ctx = context.emitter(allocator);
-        try parameter.validate();
-        if (parameter.is_comptime) try emit_ctx.syntax(.keyword_comptime);
-        if (parameter.is_noalias) try emit_ctx.syntax(.keyword_noalias);
+        switch (parameter.qualifier) {
+            .none => {},
+            .@"comptime" => try emit_ctx.syntax(.keyword_comptime),
+            .@"noalias" => try emit_ctx.syntax(.keyword_noalias),
+        }
         if (parameter.name) |name| {
             _ = try emit_ctx.token(.identifier, name);
             try emit_ctx.syntax(.colon);
         }
-        if (parameter.type_expression) |type_expr| {
-            return (try type_expr.emitTypeExpression(allocator, context)).toOptional();
-        }
-        try emit_ctx.syntax(.keyword_anytype);
-        return .none;
+        return switch (parameter.type_spec) {
+            .explicit => |type_expr| (try type_expr.emitTypeExpression(
+                allocator,
+                context,
+            )).toOptional(),
+            .@"anytype" => anytype_blk: {
+                try emit_ctx.syntax(.keyword_anytype);
+                break :anytype_blk .none;
+            },
+        };
     }
 };
 
@@ -422,75 +376,6 @@ alignment: ?Expression = null,
 /// Null omits `callconv(...)`. Allowed on `emitType`; rejected with `.@"inline"`
 /// (`InvalidFunctionModifier`). Child expressions remain borrowed until emission ends.
 calling_convention: ?Expression = null,
-
-/// Allocate a function descriptor without emitting or validating any Zig syntax.
-///
-/// ### Ownership
-///
-/// Supply a parent arena's allocator; only the descriptor is allocated here.
-/// `parameters` accepts literal `null` or a value coercible to `[]const Parameter`,
-/// such as `&parameter_array`, `parameter_slice`, or `parameter_list.items`.
-/// Declare supplied arrays as `[_]FunctionDeclaration.Parameter`; `anytype` does
-/// not infer that element type for a nonempty anonymous `&.{ ... }` argument.
-///
-/// - Literal `null` creates an empty mutable `*FunctionDeclaration`; assign
-///   `.parameters`, `.return_type`, `.body`, `.modifier`, `.inferred_error_set`,
-///   `.alignment`, or `.calling_convention` later.
-/// - A parameter slice or array pointer, even empty, returns `*const FunctionDeclaration`.
-///
-/// Constness is shallow: another alias can still change the borrowed data. Do not
-/// free or reallocate borrowed storage before emission finishes. No `deinit` is
-/// needed on the descriptor; release its parent arena when the descriptions are finished.
-///
-/// `return_type` and `body` are descriptions copied by value; their slices,
-/// string spellings, and recursive children remain borrowed.
-///
-/// ### Errors
-///
-/// A body must contain the statements required by its return type; this API does
-/// not infer a return. `init` reports only allocation failure. Named emitters report
-/// `InvalidFunctionModifier`, `UnexpectedFunctionBody`, `MissingParameterName`,
-/// `ConflictingParameterModifier`, `MissingParameterType`, or `ConflictingParameterType`
-/// before any AST writes.
-/// Other validity checks, including return types and unused arguments, remain with Zig.
-///
-/// ### Example
-///
-/// ```zig
-/// const statements = [_]Block.Statement{
-///     .{ .return_value = .{ .identifier = "value" } },
-/// };
-/// const deferred_function = try FunctionDeclaration.init(
-///     builder_allocator,
-///     null,
-///     .{ .identifier = "u32" },
-///     .{ .statements = &statements },
-/// ); // *FunctionDeclaration, even though the pointer binding is const
-/// deferred_function.parameters = &.{
-///     .{ .name = "value", .type_expression = .{ .identifier = "u32" } },
-/// };
-/// try deferred_function.emit(allocator, &context, "deferredIdentity", .private);
-/// ```
-///
-/// ### Expected output
-///
-/// ```zig
-/// fn deferredIdentity(value: u32) u32 {
-///     return value;
-/// }
-/// ```
-pub fn init(
-    allocator: std.mem.Allocator,
-    parameters: anytype,
-    return_type: Expression,
-    body: Block,
-) !InitResult.InitResult(Self, @TypeOf(parameters)) {
-    return InitResult.create(allocator, @TypeOf(parameters), Self{
-        .return_type = return_type,
-        .body = body,
-        .parameters = InitResult.sliceOrEmpty(Parameter, parameters),
-    });
-}
 
 /// Validate every parameter in a named definition before writing tokens.
 ///
@@ -693,7 +578,7 @@ fn emitPrototype(
     var typed_count: usize = 0;
     for (self.parameters) |parameter| {
         try descriptor_check.parameter(parameter, is_named, descriptor_check.fast_sink);
-        if (!parameter.is_anytype) typed_count += 1;
+        if (parameter.type_spec == .explicit) typed_count += 1;
     }
     const emit_ctx = context.emitter(allocator);
     var children = try ChildNodes.init(allocator, context, typed_count, 1);

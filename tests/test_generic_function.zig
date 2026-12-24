@@ -7,9 +7,8 @@
 //! - `Ast.fullFnProto().iterate()` verification of `name_token`, `comptime_noalias`,
 //!   `anytype_ellipsis3`, and `type_expr` across named defs, struct methods, and `emitType`.
 //! - Nested function-type parameters keeping outer `extra_data` ranges contiguous.
-//! - Pre-write `FunctionError` (`MissingParameterName`, `MissingParameterType`,
-//!   `ConflictingParameterType`) checks across `emit`, `emitNode`, `emitType`,
-//!   `Parameter.emit`, `AstContext.emitChecked`, and struct methods, plus
+//! - Pre-write `FunctionError` (`MissingParameterName`) checks across `emit`,
+//!   `emitNode`, `AstContext.emitChecked`, and struct methods, plus
 //!   mid-emission `ParameterCountMismatch` guards against aliased mutation.
 //! - Compiled runtime assertions against generic `generated_smoke` functions.
 //! - Deterministic allocation-failure cleanup (`resize_fail_index = 0`).
@@ -56,7 +55,7 @@ fn expectProtoParams(
         } else {
             try testing.expectEqual(@as(?Ast.TokenIndex, null), param.name_token);
         }
-        if (expected.is_comptime) {
+        if (expected.qualifier == .@"comptime") {
             try testing.expectEqual(
                 Token.Tag.keyword_comptime,
                 tree.tokenTag(param.comptime_noalias.?),
@@ -64,7 +63,7 @@ fn expectProtoParams(
         } else {
             try testing.expectEqual(@as(?Ast.TokenIndex, null), param.comptime_noalias);
         }
-        if (expected.is_anytype) {
+        if (expected.type_spec == .@"anytype") {
             try testing.expectEqual(
                 Token.Tag.keyword_anytype,
                 tree.tokenTag(param.anytype_ellipsis3.?),
@@ -108,38 +107,40 @@ const elem_array: Expression = .{
 const elem_array_ptr: Expression = .{
     .pointer_type = .{ .child_type = &elem_array, .is_const = true },
 };
-const elem_slice: Expression = .{ .slice_type = .{ .child_type = &elem_expr } };
+const elem_slice: Expression = .{
+    .pointer_type = .{ .kind = .{ .slice = null }, .child_type = &elem_expr },
+};
 
 test "anytype parameters emit sparse fn_proto layouts matching Zig 0.17.0 parser" {
     const allocator = testing.allocator;
 
     const cases = [_]ProtoCase{
         .{
-            .params = &.{.{ .name = "value", .is_anytype = true }},
+            .params = &.{.{ .name = "value", .type_spec = .@"anytype" }},
             .tag = .fn_proto_simple,
             .typed_len = 0,
             .source = "pub fn run(value: anytype) void {}",
         },
         .{
             .params = &.{
-                .{ .name = "first", .is_anytype = true },
-                .{ .name = "second", .is_anytype = true },
+                .{ .name = "first", .type_spec = .@"anytype" },
+                .{ .name = "second", .type_spec = .@"anytype" },
             },
             .tag = .fn_proto_simple,
             .typed_len = 0,
             .source = "pub fn run(first: anytype, second: anytype) void {}",
         },
         .{
-            .params = &.{.{ .name = "value", .is_comptime = true, .is_anytype = true }},
+            .params = &.{.{ .name = "value", .qualifier = .@"comptime", .type_spec = .@"anytype" }},
             .tag = .fn_proto_simple,
             .typed_len = 0,
             .source = "pub fn run(comptime value: anytype) void {}",
         },
         .{
             .params = &.{
-                .{ .name = "Elem", .is_comptime = true, .type_expression = type_expr },
-                .{ .name = "trace", .is_anytype = true },
-                .{ .name = "out", .is_anytype = true },
+                .{ .name = "Elem", .qualifier = .@"comptime", .type_spec = .{ .explicit = type_expr } },
+                .{ .name = "trace", .type_spec = .@"anytype" },
+                .{ .name = "out", .type_spec = .@"anytype" },
             },
             .return_type = elem_expr,
             .tag = .fn_proto_simple,
@@ -148,10 +149,10 @@ test "anytype parameters emit sparse fn_proto layouts matching Zig 0.17.0 parser
         },
         .{
             .params = &.{
-                .{ .name = "first", .is_anytype = true },
-                .{ .name = "count", .type_expression = u32_expr },
-                .{ .name = "third", .is_anytype = true },
-                .{ .name = "flag", .type_expression = bool_expr },
+                .{ .name = "first", .type_spec = .@"anytype" },
+                .{ .name = "count", .type_spec = .{ .explicit = u32_expr } },
+                .{ .name = "third", .type_spec = .@"anytype" },
+                .{ .name = "flag", .type_spec = .{ .explicit = bool_expr } },
             },
             .tag = .fn_proto_multi,
             .typed_len = 2,
@@ -159,10 +160,10 @@ test "anytype parameters emit sparse fn_proto layouts matching Zig 0.17.0 parser
         },
         .{
             .params = &.{
-                .{ .name = "Elem", .is_comptime = true, .type_expression = type_expr },
-                .{ .name = "items", .type_expression = elem_array_ptr },
-                .{ .name = "collector", .is_anytype = true },
-                .{ .name = "out", .type_expression = elem_slice },
+                .{ .name = "Elem", .qualifier = .@"comptime", .type_spec = .{ .explicit = type_expr } },
+                .{ .name = "items", .type_spec = .{ .explicit = elem_array_ptr } },
+                .{ .name = "collector", .type_spec = .@"anytype" },
+                .{ .name = "out", .type_spec = .{ .explicit = elem_slice } },
             },
             .return_type = elem_expr,
             .tag = .fn_proto_multi,
@@ -189,29 +190,29 @@ test "emitType and nested prototypes preserve sparse anytype layouts and contigu
 
     const cases = [_]ProtoCase{
         .{
-            .params = &.{.{ .is_anytype = true }},
+            .params = &.{.{ .type_spec = .@"anytype" }},
             .tag = .fn_proto_simple,
             .typed_len = 0,
             .source = "pub const Proto = fn (anytype) void;",
         },
         .{
-            .params = &.{.{ .is_comptime = true, .is_anytype = true }},
+            .params = &.{.{ .qualifier = .@"comptime", .type_spec = .@"anytype" }},
             .tag = .fn_proto_simple,
             .typed_len = 0,
             .source = "pub const Proto = fn (comptime anytype) void;",
         },
         .{
-            .params = &.{ .{ .is_anytype = true }, .{ .type_expression = u32_expr } },
+            .params = &.{ .{ .type_spec = .@"anytype" }, .{ .type_spec = .{ .explicit = u32_expr } } },
             .tag = .fn_proto_simple,
             .typed_len = 1,
             .source = "pub const Proto = fn (anytype, u32) void;",
         },
         .{
             .params = &.{
-                .{ .name = "first", .is_anytype = true },
-                .{ .type_expression = u32_expr },
-                .{ .name = "second", .is_comptime = true, .is_anytype = true },
-                .{ .type_expression = bool_expr },
+                .{ .name = "first", .type_spec = .@"anytype" },
+                .{ .type_spec = .{ .explicit = u32_expr } },
+                .{ .name = "second", .qualifier = .@"comptime", .type_spec = .@"anytype" },
+                .{ .type_spec = .{ .explicit = bool_expr } },
             },
             .tag = .fn_proto_multi,
             .typed_len = 2,
@@ -236,12 +237,15 @@ test "emitType and nested prototypes preserve sparse anytype layouts and contigu
 
     // Nested multi-parameter function type inside a multi-parameter function with anytype.
     const inner_sig: FunctionDeclaration = .{
-        .parameters = &.{ .{ .type_expression = u32_expr }, .{ .type_expression = bool_expr } },
+        .parameters = &.{
+            .{ .type_spec = .{ .explicit = u32_expr } },
+            .{ .type_spec = .{ .explicit = bool_expr } },
+        },
     };
     const nested_params = [_]Parameter{
-        .{ .name = "callback", .type_expression = Expression.fromType(&inner_sig) },
-        .{ .name = "ctx", .is_anytype = true },
-        .{ .name = "out", .type_expression = elem_slice },
+        .{ .name = "callback", .type_spec = .{ .explicit = Expression.fromType(&inner_sig) } },
+        .{ .name = "ctx", .type_spec = .@"anytype" },
+        .{ .name = "out", .type_spec = .{ .explicit = elem_slice } },
     };
     var nested = try emitOwned(
         allocator,
@@ -266,8 +270,8 @@ test "struct methods compose anytype parameters with explicit self receivers" {
     };
     const method: FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = "self", .type_expression = self_ptr },
-            .{ .name = "input", .is_anytype = true },
+            .{ .name = "self", .type_spec = .{ .explicit = self_ptr } },
+            .{ .name = "input", .type_spec = .@"anytype" },
         },
         .body = .{ .statements = &.{
             .{ .assignment = .{
@@ -302,72 +306,50 @@ test "struct methods compose anytype parameters with explicit self receivers" {
 
 test "invalid parameter specifications fail pre-write across all function and struct emitters" {
     const allocator = testing.allocator;
-    const missing_type: Parameter = .{ .name = "value" };
-    const conflicting_type: Parameter = .{
-        .name = "value",
-        .type_expression = u32_expr,
-        .is_anytype = true,
-    };
-    const unnamed_anytype: Parameter = .{ .is_anytype = true };
-    const unnamed_missing: Parameter = .{};
+    const unnamed_anytype: Parameter = .{ .type_spec = .@"anytype" };
+    const unnamed_typed: Parameter = .{ .type_spec = .{ .explicit = u32_expr } };
 
-    // Direct Parameter.emit rejects invalid specs pre-write without writing tokens.
-    for ([_]struct { Parameter, zast.FunctionError }{
-        .{ missing_type, error.MissingParameterType },
-        .{ conflicting_type, error.ConflictingParameterType },
-    }) |case| {
-        var direct = try AstContext.init(allocator);
-        defer direct.deinit(allocator);
-        try testing.expectError(case[1], case[0].emit(allocator, &direct));
-        try expectUntouchedContext(&direct);
-    }
-
-    // Trailing invalid parameter after 2 valid typed params must still fail before ChildNodes.init.
-    const valid_first: Parameter = .{ .name = "first", .type_expression = u32_expr };
-    const valid_second: Parameter = .{ .name = "second", .type_expression = bool_expr };
-    const named_cases = [_]struct { []const Parameter, zast.FunctionError, ?zast.FunctionError }{
-        .{ &.{missing_type}, error.MissingParameterType, error.MissingParameterType },
-        .{ &.{conflicting_type}, error.ConflictingParameterType, error.ConflictingParameterType },
-        .{
-            &.{ valid_first, valid_second, missing_type },
-            error.MissingParameterType,
-            error.MissingParameterType,
-        },
-        .{
-            &.{ valid_first, valid_second, conflicting_type },
-            error.ConflictingParameterType,
-            error.ConflictingParameterType,
-        },
-        .{ &.{unnamed_anytype}, error.MissingParameterName, null },
-        .{ &.{unnamed_missing}, error.MissingParameterName, error.MissingParameterType },
+    // Trailing unnamed parameter after 2 valid typed params must still fail before ChildNodes.init.
+    const valid_first: Parameter = .{ .name = "first", .type_spec = .{ .explicit = u32_expr } };
+    const valid_second: Parameter = .{ .name = "second", .type_spec = .{ .explicit = bool_expr } };
+    const named_cases = [_][]const Parameter{
+        &.{unnamed_anytype},
+        &.{unnamed_typed},
+        &.{ valid_first, valid_second, unnamed_anytype },
     };
 
-    for (named_cases) |case| {
-        const func_decl: FunctionDeclaration = .{ .parameters = case[0] };
-        try testing.expectError(case[1], func_decl.validateParameters());
+    for (named_cases) |params| {
+        const func_decl: FunctionDeclaration = .{ .parameters = params };
+        try testing.expectError(error.MissingParameterName, func_decl.validateParameters());
 
         var direct = try AstContext.init(allocator);
         defer direct.deinit(allocator);
-        try testing.expectError(case[1], func_decl.emitNode(allocator, &direct, "bad", .public));
-        try testing.expectError(case[1], func_decl.emit(allocator, &direct, "bad", .public));
-        if (case[2]) |type_error| {
-            try testing.expectError(type_error, func_decl.emitType(allocator, &direct));
-        }
+        try testing.expectError(
+            error.MissingParameterName,
+            func_decl.emitNode(allocator, &direct, "bad", .public),
+        );
+        try testing.expectError(
+            error.MissingParameterName,
+            func_decl.emit(allocator, &direct, "bad", .public),
+        );
         try expectUntouchedContext(&direct);
 
         // Struct method validation rejects the same errors before writing struct headers.
         const record: StructDeclaration = .{
             .members = &.{.{ .function = .{ .name = "bad", .declaration = &func_decl } }},
         };
-        try testing.expectError(case[1], record.emitType(allocator, &direct));
-        try testing.expectError(case[1], record.emit(allocator, &direct, "Bad", .public));
+        try testing.expectError(error.MissingParameterName, record.emitType(allocator, &direct));
+        try testing.expectError(
+            error.MissingParameterName,
+            record.emit(allocator, &direct, "Bad", .public),
+        );
         try expectUntouchedContext(&direct);
 
         // AstContext.emitChecked rejects invalid descriptors in preflight without mutating.
         var checked = try AstContext.init(allocator);
         defer checked.deinit(allocator);
         try testing.expectError(
-            case[1],
+            error.MissingParameterName,
             checked.emitChecked(allocator, &func_decl, "bad", .public),
         );
         try testing.expectEqual(AstContext.LifecycleState.building, checked.state);
@@ -400,40 +382,40 @@ test "mid-emission parameter mutation fails closed with ParameterCountMismatch" 
         // Inline (1 -> 2): anytype mutated to typed hits children.len >= children.count.
         .{
             .initial = &.{
-                .{ .name = "first" },
-                .{ .name = "second", .is_anytype = true },
+                .{ .name = "first", .type_spec = .{ .explicit = u32_expr } },
+                .{ .name = "second", .type_spec = .@"anytype" },
             },
             .target_index = 1,
-            .replacement = .{ .name = "second", .type_expression = bool_expr },
+            .replacement = .{ .name = "second", .type_spec = .{ .explicit = bool_expr } },
         },
         // Out-of-line (2 -> 3): anytype mutated to typed hits children.len >= children.count.
         .{
             .initial = &.{
-                .{ .name = "first" },
-                .{ .name = "second", .type_expression = bool_expr },
-                .{ .name = "third", .is_anytype = true },
+                .{ .name = "first", .type_spec = .{ .explicit = u32_expr } },
+                .{ .name = "second", .type_spec = .{ .explicit = bool_expr } },
+                .{ .name = "third", .type_spec = .@"anytype" },
             },
             .target_index = 2,
-            .replacement = .{ .name = "third", .type_expression = bool_expr },
+            .replacement = .{ .name = "third", .type_spec = .{ .explicit = bool_expr } },
         },
         // Out-of-line (2 -> 1): typed mutated to anytype hits children.len != children.count.
         .{
             .initial = &.{
-                .{ .name = "first" },
-                .{ .name = "second", .type_expression = bool_expr },
+                .{ .name = "first", .type_spec = .{ .explicit = u32_expr } },
+                .{ .name = "second", .type_spec = .{ .explicit = bool_expr } },
             },
             .target_index = 1,
-            .replacement = .{ .name = "second", .is_anytype = true },
+            .replacement = .{ .name = "second", .type_spec = .@"anytype" },
         },
         // Out-of-line (3 -> 2): typed mutated to anytype hits children.len != children.count.
         .{
             .initial = &.{
-                .{ .name = "first" },
-                .{ .name = "second", .type_expression = u32_expr },
-                .{ .name = "third", .type_expression = bool_expr },
+                .{ .name = "first", .type_spec = .{ .explicit = u32_expr } },
+                .{ .name = "second", .type_spec = .{ .explicit = u32_expr } },
+                .{ .name = "third", .type_spec = .{ .explicit = bool_expr } },
             },
             .target_index = 2,
-            .replacement = .{ .name = "third", .is_anytype = true },
+            .replacement = .{ .name = "third", .type_spec = .@"anytype" },
         },
     };
 
@@ -445,7 +427,7 @@ test "mid-emission parameter mutation fails closed with ParameterCountMismatch" 
                 .target = &params_buf[case.target_index],
                 .replacement = case.replacement,
             };
-            params_buf[0].type_expression = Expression.fromType(&mutator);
+            params_buf[0].type_spec = .{ .explicit = Expression.fromType(&mutator) };
             const func_decl: FunctionDeclaration = .{
                 .parameters = params_buf[0..case.initial.len],
             };
@@ -499,14 +481,14 @@ fn emitGenericSweep(backing_allocator: std.mem.Allocator) !void {
     const allocator = allocator_state.allocator();
 
     const simple_any: FunctionDeclaration = .{
-        .parameters = &.{.{ .name = "value", .is_comptime = true, .is_anytype = true }},
+        .parameters = &.{.{ .name = "value", .qualifier = .@"comptime", .type_spec = .@"anytype" }},
     };
     const multi_mixed: FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = "Elem", .is_comptime = true, .type_expression = type_expr },
-            .{ .name = "reader", .is_anytype = true },
-            .{ .name = "out", .type_expression = elem_slice },
-            .{ .name = "extra", .is_anytype = true },
+            .{ .name = "Elem", .qualifier = .@"comptime", .type_spec = .{ .explicit = type_expr } },
+            .{ .name = "reader", .type_spec = .@"anytype" },
+            .{ .name = "out", .type_spec = .{ .explicit = elem_slice } },
+            .{ .name = "extra", .type_spec = .@"anytype" },
         },
         .return_type = elem_expr,
     };

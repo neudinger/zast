@@ -295,7 +295,7 @@ test "dot-leading slice upper bounds group cleanly for ordinary and sentinel sli
     const enum_call = comptime ref(.{ .call = .{ .callee = field(enum_bound, "len") } });
     const sat_bin = comptime bin(.add_sat, limit_field, one_lit);
     const add_bin = comptime bin(.add, limit_field, one_lit);
-    const shl_bin = comptime ref(.{ .shift_left = .{ .left = tuple_idx, .right = one_lit } });
+    const shl_bin = comptime bin(.shl, tuple_idx, one_lit);
     const grp_limit = comptime ref(.{ .grouped = limit_field });
 
     const cases = [_]struct { Expression, []const u8 }{
@@ -329,7 +329,7 @@ test "postfix access precedence, chaining, grouping, and type composition preser
     const get_slice = comptime ref(.{
         .call = .{ .callee = ident("getSlice"), .arguments = &.{val_id.*} },
     });
-    const try_opt = comptime ref(.{ .@"try" = ref(.{ .call = .{ .callee = ident("getOpt") } }) });
+    const try_opt = comptime unr(.@"try", ref(.{ .call = .{ .callee = ident("getOpt") } }));
     const opts_init = comptime ref(.{ .struct_init = .{ .type_expression = ident("Options") } });
     const err_item = comptime ref(.{
         .error_union_type = .{ .error_set = ident("ErrorSet"), .payload_type = ident("Item") },
@@ -398,7 +398,7 @@ test "postfix access precedence, chaining, grouping, and type composition preser
 
     // Suffix access inside `TypeExpr` slots emits without spurious parens.
     const alias_fn: zast.FunctionDeclaration = .{
-        .parameters = &.{.{ .type_expression = idx(ident("types"), zero_lit).* }},
+        .parameters = &.{.{ .type_spec = .{ .explicit = idx(ident("types"), zero_lit).* } }},
         .return_type = idx(ident("types"), one_lit).*,
     };
     var alias_owned = try emitNamedTree(

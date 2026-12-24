@@ -19,9 +19,6 @@ const helpers = @import("helpers.zig");
 
 test "enum and union bodies preserve source across zero through three members" {
     const allocator = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const builder_allocator = arena.allocator();
     const field_descriptions = [_]zast.Field{
         .{ .name = "first" },
         .{ .name = "second" },
@@ -35,12 +32,12 @@ test "enum and union bodies preserve source across zero through three members" {
     };
     inline for (.{ zast.EnumDeclaration, zast.UnionDeclaration }) |Description| {
         for (expected_bodies, 0..) |expected_body, member_count| {
-            const description = if (Description == zast.EnumDeclaration)
-                try zast.EnumDeclaration.init(builder_allocator, null, false, field_descriptions[0..member_count])
+            const description: Description = if (Description == zast.EnumDeclaration)
+                .{ .fields = field_descriptions[0..member_count] }
             else
-                try zast.UnionDeclaration.init(builder_allocator, .inferred, field_descriptions[0..member_count]);
+                .{ .tag_type = .inferred, .fields = field_descriptions[0..member_count] };
 
-            const rendered = try helpers.renderDescription(allocator, description);
+            const rendered = try helpers.renderDescription(allocator, &description);
             defer allocator.free(rendered);
             const keyword = if (Description == zast.EnumDeclaration) "enum" else "union(enum)";
             const expected = try std.fmt.allocPrint(allocator, "pub const Generated = {s} {s}", .{
@@ -59,20 +56,17 @@ test "enum and union bodies preserve source across zero through three members" {
 }
 
 fn allocationScenario(allocator: std.mem.Allocator) !void {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const builder_allocator = arena.allocator();
     const field_descriptions = [_]zast.Field{
         .{ .name = "first" },
         .{ .name = "second" },
         .{ .name = "third" },
     };
     inline for (.{ zast.EnumDeclaration, zast.UnionDeclaration }) |Description| {
-        const description = if (Description == zast.EnumDeclaration)
-            try zast.EnumDeclaration.init(builder_allocator, "u8", true, &field_descriptions)
+        const description: Description = if (Description == zast.EnumDeclaration)
+            .{ .backing_type = "u8", .non_exhaustive = true, .fields = &field_descriptions }
         else
-            try zast.UnionDeclaration.init(builder_allocator, .inferred, &field_descriptions);
-        const rendered = try helpers.renderDescription(allocator, description);
+            .{ .tag_type = .inferred, .fields = &field_descriptions };
+        const rendered = try helpers.renderDescription(allocator, &description);
         defer allocator.free(rendered);
     }
 }

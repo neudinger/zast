@@ -62,7 +62,7 @@ fn params(comptime specs: anytype) []const Parameter {
         const items = items_blk: {
             var result: [specs.len]Parameter = undefined;
             for (specs, 0..) |spec, pos| {
-                result[pos] = .{ .name = spec[0], .type_expression = asType(spec[1]) };
+                result[pos] = .{ .name = spec[0], .type_spec = .{ .explicit = asType(spec[1]) } };
             }
             break :items_blk result;
         };
@@ -176,17 +176,24 @@ const one = ref(.{ .integer_literal = "1" });
 const two = ref(.{ .integer_literal = "2" });
 const four = ref(.{ .integer_literal = "4" });
 
-const const_u64s: Expression = .{ .slice_type = .{ .child_type = ident("u64"), .is_const = true } };
-const mut_u64s: Expression = .{ .slice_type = .{ .child_type = ident("u64") } };
+const const_u64s: Expression = .{
+    .pointer_type = .{ .kind = .{ .slice = null }, .child_type = ident("u64"), .is_const = true },
+};
+const mut_u64s: Expression = .{
+    .pointer_type = .{ .kind = .{ .slice = null }, .child_type = ident("u64") },
+};
 const arr_four_u64: Expression = .{ .array_type = .{ .length = four, .child_type = ident("u64") } };
 const ptr_arr_four: Expression = .{ .pointer_type = .{ .child_type = ref(arr_four_u64) } };
 const trace_ty: Expression = .{
-    .slice_type = .{ .child_type = ref(.{
-        .array_type = .{ .length = two, .child_type = ident("u64") },
-    }) },
+    .pointer_type = .{
+        .kind = .{ .slice = null },
+        .child_type = ref(.{
+            .array_type = .{ .length = two, .child_type = ident("u64") },
+        }),
+    },
 };
 const sent_u8s: Expression = .{
-    .slice_type = .{ .child_type = ident("u8"), .sentinel = zero, .is_const = true },
+    .pointer_type = .{ .kind = .{ .slice = zero }, .child_type = ident("u8"), .is_const = true },
 };
 const ptr_u64: Expression = .{ .pointer_type = .{ .child_type = ident("u64") } };
 const opt_u64: Expression = .{ .optional_type = ident("u64") };
@@ -423,18 +430,18 @@ const smoke_functions = [_]struct { []const u8, FunctionDeclaration }{
         @as([]const Parameter, &.{
             .{
                 .name = "Target",
-                .is_comptime = true,
-                .type_expression = .{ .identifier = "type" },
+                .qualifier = .@"comptime",
+                .type_spec = .{ .explicit = .{ .identifier = "type" } },
             },
-            .{ .name = "value", .is_anytype = true },
+            .{ .name = "value", .type_spec = .@"anytype" },
         }),
         "Target",
         builtinCall("@as", &.{ ident("Target").*, ident("value").* }),
     ) },
     .{ "comptimeAnyAdd", retFn(
         @as([]const Parameter, &.{
-            .{ .name = "offset", .is_comptime = true, .is_anytype = true },
-            .{ .name = "value", .is_anytype = true },
+            .{ .name = "offset", .qualifier = .@"comptime", .type_spec = .@"anytype" },
+            .{ .name = "value", .type_spec = .@"anytype" },
         }),
         "u64",
         bin(
@@ -445,13 +452,21 @@ const smoke_functions = [_]struct { []const u8, FunctionDeclaration }{
     ) },
     .{ "fillFromReader", fnBody(
         @as([]const Parameter, &.{
-            .{ .name = "Elem", .is_comptime = true, .type_expression = .{ .identifier = "type" } },
-            .{ .name = "reader", .is_anytype = true },
+            .{
+                .name = "Elem",
+                .qualifier = .@"comptime",
+                .type_spec = .{ .explicit = .{ .identifier = "type" } },
+            },
+            .{ .name = "reader", .type_spec = .@"anytype" },
             .{
                 .name = "out",
-                .type_expression = .{ .slice_type = .{ .child_type = ident("Elem") } },
+                .type_spec = .{
+                    .explicit = .{
+                        .pointer_type = .{ .kind = .{ .slice = null }, .child_type = ident("Elem") },
+                    },
+                },
             },
-            .{ .name = "extra", .is_anytype = true },
+            .{ .name = "extra", .type_spec = .@"anytype" },
         }),
         "void",
         &.{.{ .@"for" = .{

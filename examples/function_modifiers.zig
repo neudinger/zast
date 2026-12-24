@@ -97,9 +97,9 @@ pub fn main(init: std.process.Init) !void {
         .{ .is_inline = true },
     );
     const add_lanes = try builder.funcWithOptions(&.{
-        try builder.param("T", type_keyword, .{ .is_comptime = true }),
-        try builder.param("src", src_type, .{ .is_noalias = true }),
-        try builder.param("dst", dst_type, .{ .is_noalias = true }),
+        try builder.param("T", type_keyword, .{ .qualifier = .@"comptime" }),
+        try builder.param("src", src_type, .{ .qualifier = .@"noalias" }),
+        try builder.param("dst", dst_type, .{ .qualifier = .@"noalias" }),
     }, elem_type, &.{
         try builder.stmtDecl(.variable, "total", elem_type, zero),
         lane_loop,

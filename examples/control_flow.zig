@@ -115,12 +115,13 @@ pub fn main(init: std.process.Init) !void {
     } };
     const accumulate: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = "items", .type_expression = .{ .slice_type = .{
+            .{ .name = "items", .type_spec = .{ .explicit = .{ .pointer_type = .{
+                .kind = .{ .slice = null },
                 .child_type = &uint_type,
-            } } },
-            .{ .name = "limit", .type_expression = uint_type },
-            .{ .name = "seed", .type_expression = .{ .optional_type = &uint_type } },
-            .{ .name = "step", .type_expression = err_uint },
+            } } } },
+            .{ .name = "limit", .type_spec = .{ .explicit = uint_type } },
+            .{ .name = "seed", .type_spec = .{ .explicit = .{ .optional_type = &uint_type } } },
+            .{ .name = "step", .type_spec = .{ .explicit = err_uint } },
         },
         .inferred_error_set = true,
         .return_type = uint_type,

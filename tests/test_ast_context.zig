@@ -362,7 +362,7 @@ test "child slot reservations enforce sentinel fill and sequential emission" {
     var valid_context = try AstContext.init(allocator);
     defer valid_context.deinit(allocator);
     const three_stmt_fn: zast.FunctionDeclaration = .{
-        .parameters = &.{.{ .name = "value", .type_expression = .{ .identifier = "u32" } }},
+        .parameters = &.{.{ .name = "value", .type_spec = .{ .explicit = .{ .identifier = "u32" } } }},
         .return_type = .{ .identifier = "u32" },
         .body = .{ .statements = &.{
             .{ .declaration = .{
@@ -439,9 +439,6 @@ test "centralized error sets expose exact domain members and aliases" {
         .{ zast.UnionError, &.{"MissingFieldType"} },
         .{ zast.FunctionError, &.{
             "MissingParameterName",
-            "MissingParameterType",
-            "ConflictingParameterType",
-            "ConflictingParameterModifier",
             "InvalidFunctionModifier",
             "UnexpectedFunctionBody",
             "ParameterCountMismatch",
@@ -452,9 +449,6 @@ test "centralized error sets expose exact domain members and aliases" {
             "NonContiguousFields",
             "UnexpectedBackingType",
             "MissingParameterName",
-            "MissingParameterType",
-            "ConflictingParameterType",
-            "ConflictingParameterModifier",
             "InvalidFunctionModifier",
             "UnexpectedFunctionBody",
             "ParameterCountMismatch",
@@ -486,9 +480,6 @@ test "centralized error sets expose exact domain members and aliases" {
             "NonContiguousFields",
             "UnexpectedBackingType",
             "MissingParameterName",
-            "MissingParameterType",
-            "ConflictingParameterType",
-            "ConflictingParameterModifier",
             "InvalidFunctionModifier",
             "UnexpectedFunctionBody",
             "ParameterCountMismatch",
@@ -511,9 +502,6 @@ test "centralized error sets expose exact domain members and aliases" {
             "NonContiguousFields",
             "UnexpectedBackingType",
             "MissingParameterName",
-            "MissingParameterType",
-            "ConflictingParameterType",
-            "ConflictingParameterModifier",
             "InvalidFunctionModifier",
             "UnexpectedFunctionBody",
             "ParameterCountMismatch",

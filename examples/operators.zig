@@ -72,10 +72,10 @@ pub fn main(init: std.process.Init) !void {
     } };
     const combine: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = "flag", .type_expression = bool_type },
-            .{ .name = "left", .type_expression = uint_type },
-            .{ .name = "right", .type_expression = uint_type },
-            .{ .name = "delta", .type_expression = signed_type },
+            .{ .name = "flag", .type_spec = .{ .explicit = bool_type } },
+            .{ .name = "left", .type_spec = .{ .explicit = uint_type } },
+            .{ .name = "right", .type_spec = .{ .explicit = uint_type } },
+            .{ .name = "delta", .type_spec = .{ .explicit = signed_type } },
         },
         .return_type = bool_type,
         .body = .{ .statements = &.{

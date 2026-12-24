@@ -66,12 +66,6 @@ pub const UnionError = error{
 pub const FunctionError = error{
     /// A named function or method definition contains a parameter with `name == null`.
     MissingParameterName,
-    /// A parameter has `is_anytype == false` and `type_expression == null`.
-    MissingParameterType,
-    /// A parameter sets both `is_anytype == true` and a non-null `type_expression`.
-    ConflictingParameterType,
-    /// A parameter sets both `is_comptime == true` and `is_noalias == true`.
-    ConflictingParameterModifier,
     /// A function or function type uses an incompatible modifier or prototype clause:
     /// `emitType` with `modifier != .none`, `alignment != null`, or `inferred_error_set`;
     /// `.@"inline"` with `calling_convention != null`; or `.@"extern"` with `inferred_error_set`.

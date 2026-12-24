@@ -29,6 +29,7 @@ const binary_meta = std.enums.directEnumArray(
         .bit_and = .{ .ampersand, .bitwise },
         .bit_xor = .{ .caret, .bitwise },
         .bit_or = .{ .pipe, .bitwise },
+        .@"orelse" = .{ .keyword_orelse, .bitwise },
         .shl = .{ .angle_bracket_angle_bracket_left, .shift },
         .shl_sat = .{ .angle_bracket_angle_bracket_left_pipe, .shift },
         .shr = .{ .angle_bracket_angle_bracket_right, .shift },
@@ -96,18 +97,9 @@ pub fn emitGroupedIf(
             const tok = try out.token(@field(Token.Tag, syn), spelling);
             return out.addNode(node_tag, tok, undefined);
         },
-        inline .unary,
-        .negate,
-        .address_of,
-        .@"try",
-        .optional_type,
-        .@"comptime",
-        => |payload, kind| {
+        inline .unary, .optional_type, .@"comptime" => |payload, kind| {
             const tok_tag: Token.Tag, const node_tag: Ast.Node.Tag = switch (kind) {
                 .unary => .{ payload.operator.tokenTag(), astNodeTag(payload.operator) },
-                .negate => .{ .minus, .negation },
-                .address_of => .{ .ampersand, .address_of },
-                .@"try" => .{ .keyword_try, .@"try" },
                 .optional_type => .{ .question_mark, .optional_type },
                 .@"comptime" => .{ .keyword_comptime, .@"comptime" },
                 else => unreachable,
@@ -143,16 +135,16 @@ pub fn emitGroupedIf(
             }
             return out.addNode(.array_type, open, .{ .node_and_node = .{ len_node, child } });
         },
-        inline .pointer_type, .slice_type => |desc, kind| {
-            const is_single = kind == .pointer_type and desc.kind == .single;
+        .pointer_type => |desc| {
+            const is_single = desc.kind == .single;
             const main = try out.token(if (is_single) .asterisk else .l_bracket, null);
-            const sent_expr = if (kind == .slice_type) desc.sentinel else switch (desc.kind) {
-                .many => |sent| sent,
+            const sent_expr: ?*const Expression = switch (desc.kind) {
+                .many, .slice => |sent| sent,
                 .single, .c => null,
             };
             var sent: Ast.Node.OptionalIndex = .none;
             if (!is_single) {
-                if (kind == .pointer_type) {
+                if (desc.kind != .slice) {
                     try out.syntax(.asterisk);
                     if (desc.kind == .c) _ = try out.token(.identifier, "c");
                 }
@@ -197,16 +189,12 @@ pub fn emitGroupedIf(
             const rhs = try err_union.payload_type.emitTypeExpression(allocator, context);
             return out.addNode(.error_union, op_tok, .{ .node_and_node = .{ lhs, rhs } });
         },
-        inline .binary, .shift_left, .@"orelse", .@"catch" => |ops, kind| {
-            const is_unwrap = kind == .@"orelse" or kind == .@"catch";
-            const tok_tag: Token.Tag, const node_tag: Ast.Node.Tag = switch (kind) {
-                .@"orelse" => .{ .keyword_orelse, .@"orelse" },
-                .@"catch" => .{ .keyword_catch, .@"catch" },
-                else => bin_blk: {
-                    const bin_op = expression.binaryOperator().?;
-                    break :bin_blk .{ bin_op.tokenTag(), astNodeTag(bin_op) };
-                },
-            };
+        inline .binary, .@"catch" => |ops, kind| {
+            const is_unwrap = kind == .@"catch" or (kind == .binary and ops.operator == .@"orelse");
+            const tok_tag: Token.Tag, const node_tag: Ast.Node.Tag = if (kind == .@"catch")
+                .{ .keyword_catch, .@"catch" }
+            else
+                .{ ops.operator.tokenTag(), astNodeTag(ops.operator) };
             const group_lhs = expression.binaryLeftNeedsParens(ops.left.*);
             const lhs = try emitGroupedIf(ops.left.*, allocator, context, group_lhs);
             const op_tok = try out.token(tok_tag, null);
@@ -392,7 +380,7 @@ fn leftmostTag(expression: Expression) ?std.meta.Tag(Expression) {
             if (type_expr.precedence().below(.type_prefix)) return null;
             current = type_expr.*;
         },
-        inline .binary, .shift_left, .@"orelse", .@"catch" => |operands| {
+        inline .binary, .@"catch" => |operands| {
             if (current.binaryLeftNeedsParens(operands.left.*)) return null;
             current = operands.left.*;
         },
@@ -828,19 +816,6 @@ pub const Expression = union(enum) {
         /// Borrowed operand expression, grouped automatically when needed.
         operand: *const Expression,
     },
-    /// `-operand`; the child is grouped automatically when needed.
-    negate: *const Expression,
-    /// Pointer value `&value`; the child must be addressable in generated Zig.
-    /// Use `.pointer_type` to describe the type `*T` instead.
-    address_of: *const Expression,
-    /// `try operand`: unwrap success or return its error from the enclosing function.
-    /// The child must resolve to an error union; Zig checks the surrounding return
-    /// type when compiling the output. This does not handle errors during emission.
-    ///
-    /// Example: `.{ .@"try" = &read_call }` emits `try read(bytes)` when `read_call`
-    /// describes that call. A member access on this expression emits
-    /// `(try read(bytes)).value`, preserving which result is unwrapped.
-    @"try": *const Expression,
     /// `?T`, where the borrowed child expression must resolve to a type.
     optional_type: *const Expression,
     /// `[length]T` or `[length:sentinel]T`; all children are borrowed expressions.
@@ -855,20 +830,21 @@ pub const Expression = union(enum) {
         /// Null omits `:sentinel`; the sentinel is excluded from the length.
         sentinel: ?*const Expression = null,
     },
-    /// Pointer type `*T`, `[*]T`, `[*:sentinel]T`, or `[*c]T`.
+    /// Pointer or slice type `*T`, `[*]T`, `[*:sentinel]T`, `[]T`, `[:sentinel]T`, or `[*c]T`.
     /// Defaults preserve the single-item pointer API. This does not take an address.
     /// Address spaces and packed-field bit ranges are not supported.
     pointer_type: struct {
-        /// Borrowed expression resolving to the pointed-to type.
+        /// Borrowed expression resolving to the pointed-to or slice element type.
         child_type: *const Expression,
-        /// Select the pointer syntax. Only `.many` accepts a sentinel expression.
-        /// `.single` emits `*T`; `.{ .many = null }` emits `[*]T`;
-        /// `.{ .many = &zero }` emits `[*:0]T`; `.c` emits `[*c]T`.
+        /// Select the pointer or slice syntax: `.single` (`*T`), `.{ .many = sent }`
+        /// (`[*]T` / `[*:s]T`), `.{ .slice = sent }` (`[]T` / `[:s]T`), or `.c` (`[*c]T`).
         kind: union(enum) {
             /// One pointed-to value; no sentinel.
             single,
             /// Unknown-length sequence, optionally terminated by a sentinel.
             many: ?*const Expression,
+            /// Slice `[]T` or `[:sentinel]T`.
+            slice: ?*const Expression,
             /// C-interoperability pointer; no sentinel.
             c,
         } = .single,
@@ -879,22 +855,6 @@ pub const Expression = union(enum) {
         /// Emit `allowzero`; zero becomes an allowed address, not an optional.
         /// Leave false for `.c`: C pointers already allow zero, and Zig rejects
         /// an explicit `allowzero` qualifier on them.
-        is_allowzero: bool = false,
-        /// Borrowed byte-alignment expression; null omits `align(...)`.
-        alignment: ?*const Expression = null,
-    },
-    /// Slice type `[]T` or `[:sentinel]T`, with optional pointer qualifiers.
-    /// For example, sentinel `0` and is_const emit `[:0]const T`.
-    slice_type: struct {
-        /// Borrowed expression resolving to the slice element type.
-        child_type: *const Expression,
-        /// Borrowed terminator expression; null emits an ordinary `[]T` slice.
-        sentinel: ?*const Expression = null,
-        /// Qualify the elements as const; independent of the binding's kind.
-        is_const: bool = false,
-        /// Emit `volatile` for accesses through the slice's pointer.
-        is_volatile: bool = false,
-        /// Emit `allowzero` for the slice's pointer.
         is_allowzero: bool = false,
         /// Borrowed byte-alignment expression; null omits `align(...)`.
         alignment: ?*const Expression = null,
@@ -921,13 +881,6 @@ pub const Expression = union(enum) {
         /// Borrowed left-hand operand expression, grouped automatically when needed.
         left: *const Expression,
         /// Borrowed right-hand operand expression, grouped automatically when needed.
-        right: *const Expression,
-    },
-    /// `left << right`, with automatic grouping of nested operands.
-    shift_left: struct {
-        /// Value expression to shift.
-        left: *const Expression,
-        /// Shift amount expression.
         right: *const Expression,
     },
     /// Qualified access such as `limits.maximum` or `schema.Reading`.
@@ -1021,18 +974,6 @@ pub const Expression = union(enum) {
     /// operators, suffix chains, assignment targets, and type slots while keeping
     /// top-level bindings, assignment values, and `else if` chains flat.
     @"if": *const ControlFlow.IfExpression,
-    /// Optional fallback `left orelse right` at `.bitwise` precedence (`40`).
-    ///
-    /// Groups mixed `.bitwise` operands on the left and lower/equal-precedence
-    /// non-control-flow operands on the right; greedy control-flow RHS operands
-    /// (`return`, `break`, `continue`, `if`, `comptime`) emit ungrouped unless the
-    /// enclosing `orelse` sits on the left of another operator.
-    @"orelse": struct {
-        /// Optional-typed expression before `orelse`.
-        left: *const Expression,
-        /// Fallback expression (or `noreturn` jump) after `orelse`.
-        right: *const Expression,
-    },
     /// Error-union fallback `left catch [|err|] right` at `.bitwise` precedence (`40`).
     ///
     /// Shares `orelse` grouping rules; set `capture` to emit `|name|` after `catch`.
@@ -1085,6 +1026,8 @@ pub const Expression = union(enum) {
         bit_xor,
         /// Bitwise OR (`left | right`).
         bit_or,
+        /// Optional fallback (`left orelse right`).
+        @"orelse",
         /// Left bit shift (`left << right`).
         shl,
         /// Saturating left bit shift (`left <<| right`).
@@ -1144,6 +1087,8 @@ pub const Expression = union(enum) {
         bit_not,
         /// Address-of (`&operand`); the operand must be addressable in generated Zig.
         address_of,
+        /// Error propagation (`try operand`).
+        @"try",
 
         fn tokenTag(operator: UnaryOperator) Token.Tag {
             return switch (operator) {
@@ -1152,6 +1097,7 @@ pub const Expression = union(enum) {
                 .bool_not => .bang,
                 .bit_not => .tilde,
                 .address_of => .ampersand,
+                .@"try" => .keyword_try,
             };
         }
     };
@@ -1288,13 +1234,11 @@ pub const Expression = union(enum) {
         return switch (expression) {
             .@"if", .@"comptime", .@"return", .@"break", .@"continue" => .control_flow,
             .binary => |operation| operation.operator.precedence(),
-            .@"orelse", .@"catch" => .bitwise,
-            .shift_left => .shift,
-            .unary, .negate, .address_of, .@"try" => .prefix,
+            .@"catch" => .bitwise,
+            .unary => .prefix,
             .optional_type,
             .array_type,
             .pointer_type,
-            .slice_type,
             .error_union_type,
             .type_description,
             => .type_prefix,
@@ -1464,20 +1408,14 @@ pub const Expression = union(enum) {
     fn endsWithControlFlow(expression: Expression) bool {
         return switch (expression) {
             .@"if", .@"comptime", .@"return", .@"break", .@"continue" => true,
-            inline .@"orelse", .@"catch" => |operands| operands.right.precedence() == .control_flow,
-            .binary => |operands| operands.operator.precedence().below(.bitwise) and
-                operands.operator.precedence().below(operands.right.precedence()) and
-                operands.right.endsWithControlFlow(),
+            .@"catch" => |operands| operands.right.precedence() == .control_flow,
+            .binary => |operands| if (operands.operator == .@"orelse")
+                operands.right.precedence() == .control_flow
+            else
+                operands.operator.precedence().below(.bitwise) and
+                    operands.operator.precedence().below(operands.right.precedence()) and
+                    operands.right.endsWithControlFlow(),
             else => false,
-        };
-    }
-
-    /// Return the underlying binary operator for `.binary` and legacy `.shift_left`.
-    fn binaryOperator(expression: Expression) ?BinaryOperator {
-        return switch (expression) {
-            .binary => |operation| operation.operator,
-            .shift_left => .shl,
-            else => null,
         };
     }
 
@@ -1485,10 +1423,10 @@ pub const Expression = union(enum) {
     fn binaryLeftNeedsParens(parent: Expression, left: Expression) bool {
         const parent_tier = parent.precedence();
         const left_tier = left.precedence();
-        const same_bitwise_op = if (parent.binaryOperator()) |bin_op|
-            left.binaryOperator() == bin_op
-        else
-            @as(std.meta.Tag(Expression), left) == @as(std.meta.Tag(Expression), parent);
+        const same_bitwise_op = switch (parent) {
+            .binary => |bin_op| left == .binary and left.binary.operator == bin_op.operator,
+            else => @as(std.meta.Tag(Expression), left) == @as(std.meta.Tag(Expression), parent),
+        };
         const group_same_left = parent_tier == .comparison or
             (parent_tier == .bitwise and !same_bitwise_op);
         return left_tier.below(parent_tier) or

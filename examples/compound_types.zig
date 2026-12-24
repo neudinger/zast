@@ -32,9 +32,9 @@ pub fn main(init: std.process.Init) !void {
         .child_type = &byte_type,
         .sentinel = &zero,
     } };
-    const text: zast.Expression = .{ .slice_type = .{
+    const text: zast.Expression = .{ .pointer_type = .{
+        .kind = .{ .slice = &zero },
         .child_type = &byte_type,
-        .sentinel = &zero,
         .is_const = true,
     } };
     const failures: zast.Expression = .{ .error_set_type = &.{ "Invalid", "Missing" } };

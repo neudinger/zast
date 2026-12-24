@@ -56,8 +56,8 @@ fn expectFnBody(
 ) !void {
     const func: FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = "acc", .type_expression = .{ .identifier = "u32" } },
-            .{ .name = "rhs", .type_expression = .{ .identifier = "u32" } },
+            .{ .name = "acc", .type_spec = .{ .explicit = .{ .identifier = "u32" } } },
+            .{ .name = "rhs", .type_spec = .{ .explicit = .{ .identifier = "u32" } } },
         },
         .return_type = .{ .identifier = "void" },
         .body = .{ .statements = statements },
@@ -105,8 +105,8 @@ test "Batch 9A: all 17 compound assignment operators, grouping, and while contin
         defer context.deinit(allocator);
         const func: FunctionDeclaration = .{
             .parameters = &.{
-                .{ .name = "acc", .type_expression = .{ .identifier = "u32" } },
-                .{ .name = "rhs", .type_expression = .{ .identifier = "u32" } },
+                .{ .name = "acc", .type_spec = .{ .explicit = .{ .identifier = "u32" } } },
+                .{ .name = "rhs", .type_spec = .{ .explicit = .{ .identifier = "u32" } } },
             },
             .return_type = .{ .identifier = "void" },
             .body = .{ .statements = &.{stmt} },
@@ -486,7 +486,9 @@ test "Batch 9E: orelse, catch grammar-boundary matrix, defer, and errdefer" {
     const dot_enum: Expression = .{ .enum_literal = "zero" };
     const data_id: Expression = .{ .identifier = "data" };
 
-    const or_chain_left: Expression = .{ .@"orelse" = .{ .left = &opt, .right = &fall } };
+    const or_chain_left: Expression = .{
+        .binary = .{ .operator = .@"orelse", .left = &opt, .right = &fall },
+    };
     const catch_cap: Expression = .{ .@"catch" = .{
         .left = &opt,
         .capture = "err",
@@ -508,28 +510,42 @@ test "Batch 9E: orelse, catch grammar-boundary matrix, defer, and errdefer" {
     const ret_err: Expression = .{ .@"return" = &err_id };
     const brk_val: Block.Jump = .{ .label = "blk", .value = zero };
     const brk_expr: Expression = .{ .@"break" = &brk_val };
-    const orelse_ret: Expression = .{ .@"orelse" = .{ .left = &opt, .right = &ret_expr } };
-    const dot_orelse: Expression = .{ .@"orelse" = .{ .left = &dot_enum, .right = &fall } };
+    const orelse_ret: Expression = .{
+        .binary = .{ .operator = .@"orelse", .left = &opt, .right = &ret_expr },
+    };
+    const dot_orelse: Expression = .{
+        .binary = .{ .operator = .@"orelse", .left = &dot_enum, .right = &fall },
+    };
 
     const expr_cases = [_]helpers.ExpressionCase{
         .{
-            .expression = .{ .@"orelse" = .{ .left = &or_chain_left, .right = &alt } },
+            .expression = .{
+                .binary = .{ .operator = .@"orelse", .left = &or_chain_left, .right = &alt },
+            },
             .source = "pub const Generated = opt orelse fall orelse alt;",
         },
         .{
-            .expression = .{ .@"orelse" = .{ .left = &opt, .right = &or_chain_left } },
+            .expression = .{
+                .binary = .{ .operator = .@"orelse", .left = &opt, .right = &or_chain_left },
+            },
             .source = "pub const Generated = opt orelse (opt orelse fall);",
         },
         .{
-            .expression = .{ .@"orelse" = .{ .left = &bit_or, .right = &alt } },
+            .expression = .{
+                .binary = .{ .operator = .@"orelse", .left = &bit_or, .right = &alt },
+            },
             .source = "pub const Generated = (opt | mask) orelse alt;",
         },
         .{
-            .expression = .{ .@"orelse" = .{ .left = &eq_expr, .right = &alt } },
+            .expression = .{
+                .binary = .{ .operator = .@"orelse", .left = &eq_expr, .right = &alt },
+            },
             .source = "pub const Generated = (opt == mask) orelse alt;",
         },
         .{
-            .expression = .{ .@"orelse" = .{ .left = &opt, .right = &add_expr } },
+            .expression = .{
+                .binary = .{ .operator = .@"orelse", .left = &opt, .right = &add_expr },
+            },
             .source = "pub const Generated = opt orelse fall + 1;",
         },
         .{
@@ -541,11 +557,15 @@ test "Batch 9E: orelse, catch grammar-boundary matrix, defer, and errdefer" {
             .source = "pub const Generated = opt catch |err| return err;",
         },
         .{
-            .expression = .{ .@"orelse" = .{ .left = &opt, .right = &brk_expr } },
+            .expression = .{
+                .binary = .{ .operator = .@"orelse", .left = &opt, .right = &brk_expr },
+            },
             .source = "pub const Generated = opt orelse break :blk 0;",
         },
         .{
-            .expression = .{ .@"orelse" = .{ .left = &orelse_ret, .right = &alt } },
+            .expression = .{
+                .binary = .{ .operator = .@"orelse", .left = &orelse_ret, .right = &alt },
+            },
             .source = "pub const Generated = (opt orelse return 0) orelse alt;",
         },
         .{
@@ -624,7 +644,9 @@ test "Regressions: control-flow binary leaks, statement-leading switch/block, an
 
     // Finding 1: control-flow right operand of `orelse`/`catch` nested inside `and`/`or`/`==`.
     const ret_alt: Expression = .{ .@"return" = &alt_val };
-    const orelse_ret: Expression = .{ .@"orelse" = .{ .left = &maybe, .right = &ret_alt } };
+    const orelse_ret: Expression = .{
+        .binary = .{ .operator = .@"orelse", .left = &maybe, .right = &ret_alt },
+    };
     const catch_ret: Expression = .{ .@"catch" = .{
         .left = &maybe,
         .capture = "err",
@@ -808,9 +830,9 @@ test "Builder, Validation diagnostics, and OOM sweeps cover Step 9 constructs" {
     try testing.expectEqual(Diagnostics.Code.invalid_identifier, diag.?.code);
     try testing.expectEqualStrings("block -> block.label", diag.?.path);
 
-    // Cycle through Expression.@"orelse" fails with CycleDetected.
+    // Cycle through binary `orelse` fails with CycleDetected.
     var cyclic: Expression = .{ .identifier = "seed" };
-    cyclic = .{ .@"orelse" = .{ .left = &id_a, .right = &cyclic } };
+    cyclic = .{ .binary = .{ .operator = .@"orelse", .left = &id_a, .right = &cyclic } };
     try testing.expectError(
         error.CycleDetected,
         Validation.validate(allocator, &cyclic, .{}, null),

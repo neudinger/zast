@@ -10,7 +10,7 @@
 //! ```zig
 //! // report: unique=3 max_depth=2 estimated_nodes=7 opaque=0
 //! // opaque_trusted: opaque_nodes_seen=1
-//! // [cycle_detected] declaration("loop") -> value -> negate -> negate
+//! // [cycle_detected] declaration("loop") -> value -> unary.operand -> unary.operand
 //! //   detail: cycle detected in descriptor graph
 //! // [invalid_identifier] declaration("eval") -> body -> statements[0] -> return -> binary.right
 //! //   detail: invalid Zig identifier or builtin spelling
@@ -124,7 +124,7 @@ pub fn main(init: std.process.Init) !void {
     defer context.deinit(allocator);
 
     var cyclic: zast.Expression = .{ .identifier = "placeholder" };
-    cyclic = .{ .negate = &cyclic };
+    cyclic = .{ .unary = .{ .operator = .negation, .operand = &cyclic } };
     try printRejected(init, &context, zast.Declaration{ .value = cyclic }, "loop", .{});
 
     const bad_wire: zast.Expression = .{ .identifier = "bad wire" };
@@ -134,7 +134,7 @@ pub fn main(init: std.process.Init) !void {
         .right = &bad_wire,
     } };
     const invalid_fn: zast.FunctionDeclaration = .{
-        .parameters = &.{.{ .name = "wire", .type_expression = .{ .identifier = "u32" } }},
+        .parameters = &.{.{ .name = "wire", .type_spec = .{ .explicit = .{ .identifier = "u32" } } }},
         .return_type = .{ .identifier = "u32" },
         .body = .{ .statements = &.{.{ .return_value = bad_sum }} },
     };
@@ -147,7 +147,7 @@ pub fn main(init: std.process.Init) !void {
 
     // 3. Recover on the exact same untouched context, verify AST invariants, and finalize.
     const evaluate_fn: zast.FunctionDeclaration = .{
-        .parameters = &.{.{ .name = "wire", .type_expression = .{ .identifier = "u32" } }},
+        .parameters = &.{.{ .name = "wire", .type_spec = .{ .explicit = .{ .identifier = "u32" } } }},
         .return_type = .{ .identifier = "u32" },
         .body = .{ .statements = &.{.{ .return_value = squared }} },
     };

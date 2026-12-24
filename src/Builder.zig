@@ -85,8 +85,6 @@ const CloneMemo = std.AutoHashMapUnmanaged(NodeKey, usize);
 
 const true_expr: Expression = Literal.boolean(true);
 const false_expr: Expression = Literal.boolean(false);
-const null_expr: Expression = Literal.nullValue();
-const undef_expr: Expression = Literal.undefinedValue();
 const void_expr: Expression = .{ .identifier = "void" };
 
 /// Pointer kind selector reused from `Expression.pointer_type`.
@@ -202,14 +200,10 @@ pub const SwitchProngOptions = struct {
     capture: ?ControlFlow.Capture = null,
 };
 
-/// Optional modifiers for `param`.
+/// Optional qualifier for `param`.
 pub const ParamOptions = struct {
-    /// Require this parameter at compile time (`comptime`).
-    is_comptime: bool = false,
-    /// Mark this parameter `noalias` (cannot be combined with `is_comptime = true`).
-    is_noalias: bool = false,
-    /// Emit `anytype` instead of an explicit `type_expression` (leave `type_expr == null`).
-    is_anytype: bool = false,
+    /// Optional `comptime` or `noalias` prefix qualifier, defaulting to `.none`.
+    qualifier: FunctionDeclaration.Qualifier = .none,
 };
 
 /// Optional modifier, error-set, alignment, and calling-convention settings for `funcWithOptions`.
@@ -349,12 +343,12 @@ pub fn boolean(value: bool) *const Expression {
 
 /// Return a static, zero-allocation `null` expression pointer.
 pub fn nullExpr() *const Expression {
-    return &null_expr;
+    return &Literal.null_value;
 }
 
 /// Return a static, zero-allocation `undefined` expression pointer.
 pub fn undefExpr() *const Expression {
-    return &undef_expr;
+    return &Literal.undefined_value;
 }
 
 /// Allocate an array type `[length]child_type` or `[length:sentinel]child_type`.
@@ -386,7 +380,10 @@ pub fn sliceType(
     child_type: *const Expression,
     options: SliceTypeOptions,
 ) BuildError!*const Expression {
-    return self.boxExpr(.slice_type, merge(.{ .child_type = child_type }, options));
+    return self.boxExpr(.pointer_type, merge(.{
+        .kind = PointerKind{ .slice = options.sentinel },
+        .child_type = child_type,
+    }, options));
 }
 
 /// Allocate an optional type `?child_type`.
@@ -489,7 +486,10 @@ pub fn unwrap(self: *Self, base: *const Expression) BuildError!*const Expression
 
 /// Allocate an error propagation expression `try operand`.
 pub fn tryExpr(self: *Self, operand: *const Expression) BuildError!*const Expression {
-    return self.boxExpr(.@"try", operand);
+    return self.boxExpr(.unary, .{
+        .operator = Expression.UnaryOperator.@"try",
+        .operand = operand,
+    });
 }
 
 /// Allocate a function or method call `callee(arguments...)`, deep-copying `arguments`.
@@ -558,7 +558,11 @@ pub fn orelseExpr(
     left: *const Expression,
     right: *const Expression,
 ) BuildError!*const Expression {
-    return self.boxExpr(.@"orelse", .{ .left = left, .right = right });
+    return self.boxExpr(.binary, .{
+        .operator = Expression.BinaryOperator.@"orelse",
+        .left = left,
+        .right = right,
+    });
 }
 
 /// Allocate `left catch [|capture|] right`, escaping `raw_capture` when non-null.
@@ -934,17 +938,21 @@ pub fn stmtWhile(
 /// Build a `FunctionDeclaration.Parameter`, escaping non-null `raw_name` via `escapeCapture`.
 ///
 /// Preserves `"_"` for unused parameters and `null` for unnamed function-type parameters.
-/// Set `options.is_comptime`, `options.is_noalias`, or `options.is_anytype` for parameter
-/// modifiers (`is_comptime` and `is_noalias` cannot both be `true` during validation or emission).
+/// Pass `type_expression = null` for `anytype`, and `options.qualifier` for `comptime`/`noalias`.
 pub fn param(
     self: *Self,
     raw_name: ?[]const u8,
     type_expression: ?*const Expression,
     options: ParamOptions,
 ) BuildError!FunctionDeclaration.Parameter {
+    const ParamTypeSpec = union(enum) { explicit: *const Expression, @"anytype" };
+    const type_spec: ParamTypeSpec = if (type_expression) |expr|
+        .{ .explicit = expr }
+    else
+        .@"anytype";
     return self.importAs(FunctionDeclaration.Parameter, merge(.{
         .name = rawOpt(.capture, raw_name),
-        .type_expression = type_expression,
+        .type_spec = type_spec,
     }, options));
 }
 
@@ -1228,8 +1236,8 @@ fn box(self: *Self, value: anytype) AllocError!*const @TypeOf(value) {
 
 fn isStaticExpr(ptr: anytype) bool {
     if (@TypeOf(ptr) != *const Expression) return false;
-    return ptr == &true_expr or ptr == &false_expr or ptr == &null_expr or
-        ptr == &undef_expr or ptr == &void_expr;
+    return ptr == &true_expr or ptr == &false_expr or ptr == &Literal.null_value or
+        ptr == &Literal.undefined_value or ptr == &void_expr;
 }
 
 fn boxExpr(

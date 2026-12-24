@@ -56,18 +56,22 @@ pub fn buildAst(allocator: std.mem.Allocator) !zast.AstContext.OwnedAst {
     const bit_value: zast.Expression = .{ .identifier = "bit" };
     const evaluate_transition: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = "Field", .is_comptime = true, .type_expression = .{ .identifier = "type" } },
-            .{ .name = "current", .type_expression = .{ .pointer_type = .{
+            .{
+                .name = "Field",
+                .qualifier = .@"comptime",
+                .type_spec = .{ .explicit = .{ .identifier = "type" } },
+            },
+            .{ .name = "current", .type_spec = .{ .explicit = .{ .pointer_type = .{
                 .child_type = &row_array,
                 .is_const = true,
-            } } },
-            .{ .name = "next", .type_expression = .{ .pointer_type = .{
+            } } } },
+            .{ .name = "next", .type_spec = .{ .explicit = .{ .pointer_type = .{
                 .child_type = &next_array,
                 .is_const = true,
-            } } },
-            .{ .name = "constraints", .type_expression = .{ .pointer_type = .{
+            } } } },
+            .{ .name = "constraints", .type_spec = .{ .explicit = .{ .pointer_type = .{
                 .child_type = &row_array,
-            } } },
+            } } } },
         },
         .body = .{ .statements = &.{
             .{ .declaration = .{ .name = "state", .declaration = .{
@@ -134,11 +138,16 @@ pub fn buildAst(allocator: std.mem.Allocator) !zast.AstContext.OwnedAst {
     } } };
     const evaluate_generic_batch: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = "Field", .is_comptime = true, .type_expression = .{ .identifier = "type" } },
-            .{ .name = "reader", .is_anytype = true },
-            .{ .name = "output", .type_expression = .{ .slice_type = .{
+            .{
+                .name = "Field",
+                .qualifier = .@"comptime",
+                .type_spec = .{ .explicit = .{ .identifier = "type" } },
+            },
+            .{ .name = "reader", .type_spec = .@"anytype" },
+            .{ .name = "output", .type_spec = .{ .explicit = .{ .pointer_type = .{
+                .kind = .{ .slice = null },
                 .child_type = &field_type,
-            } } },
+            } } } },
         },
         .body = .{ .statements = &.{.{ .@"for" = .{
             .inputs = &.{

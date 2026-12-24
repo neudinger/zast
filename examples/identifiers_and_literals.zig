@@ -92,7 +92,8 @@ pub fn main(init: std.process.Init) !void {
 
     // 4. Construct borrowed descriptors directly from `zast.Literal` and escaped names.
     const byte_type: zast.Expression = .{ .identifier = "u8" };
-    const text_type: zast.Expression = .{ .slice_type = .{
+    const text_type: zast.Expression = .{ .pointer_type = .{
+        .kind = .{ .slice = null },
         .child_type = &byte_type,
         .is_const = true,
     } };
@@ -105,7 +106,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .field = .{
             .name = escaped_lane,
             .type_expression = .{ .optional_type = &byte_type },
-            .value = zast.Literal.nullValue(),
+            .value = zast.Literal.null_value,
         } },
         pubConst("decimal_max", .{ .identifier = "u128" }, try zast.Literal.bigUintDecimal(
             desc_alloc,
@@ -133,15 +134,15 @@ pub fn main(init: std.process.Init) !void {
 
     const inspect_slots: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = discard_param, .type_expression = byte_type },
-            .{ .name = escaped_error, .type_expression = byte_type },
+            .{ .name = discard_param, .type_spec = .{ .explicit = byte_type } },
+            .{ .name = escaped_error, .type_spec = .{ .explicit = byte_type } },
         },
         .return_type = byte_type,
         .body = .{ .statements = &.{
             .{ .declaration = .{ .name = "scratch", .declaration = .{
                 .kind = .variable,
                 .type_expression = byte_type,
-                .value = zast.Literal.undefinedValue(),
+                .value = zast.Literal.undefined_value,
             } } },
             .{ .assignment = .{
                 .target = .{ .identifier = "scratch" },

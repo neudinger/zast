@@ -36,14 +36,20 @@ pub fn main(init: std.process.Init) !void {
     const unwrapped_out: zast.Expression = .{ .unwrap_optional = &maybe_out };
     const inspect: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = "items", .type_expression = .{ .slice_type = .{
+            .{ .name = "items", .type_spec = .{ .explicit = .{ .pointer_type = .{
+                .kind = .{ .slice = &zero },
                 .child_type = &byte_type,
-                .sentinel = &zero,
                 .is_const = true,
+            } } } },
+            .{ .name = "maybe_out", .type_spec = .{ .explicit = .{
+                .optional_type = &byte_ptr,
             } } },
-            .{ .name = "maybe_out", .type_expression = .{ .optional_type = &byte_ptr } },
         },
-        .return_type = .{ .slice_type = .{ .child_type = &byte_type, .is_const = true } },
+        .return_type = .{ .pointer_type = .{
+            .kind = .{ .slice = null },
+            .child_type = &byte_type,
+            .is_const = true,
+        } },
         .body = .{ .statements = &.{
             .{ .declaration = .{ .name = "first", .declaration = .{
                 .value = .{ .array_access = .{ .base = &items, .index = &zero } },

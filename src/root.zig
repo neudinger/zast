@@ -17,12 +17,10 @@
 //!
 //! ## Construct descriptions
 //!
-//! Descriptors can be ordinary values, for example
+//! Descriptors are ordinary Zig values, for example
 //! `const status: zast.EnumDeclaration = .{ .backing_type = null };`.
-//! `init` is an optional convenience for arena-allocated descriptors. Passing
-//! literal `null` for its list argument returns a mutable descriptor whose list
-//! can be assigned later; passing a slice or array pointer returns a const
-//! descriptor. Neither form copies the list or freezes its borrowed elements.
+//! Arena-allocated descriptors can be created directly with `arena.create(T)`
+//! or through `Builder`.
 //!
 //! Emit a complete named declaration with `emit`. Methods named `emitType` or
 //! `emitNode`, and the emitters on `Expression`, `Field`, `Block`, and `Container`,
@@ -160,17 +158,15 @@ pub const EnumError = errors.EnumError;
 /// Union descriptor validation error set (`MissingFieldType`).
 pub const UnionError = errors.UnionError;
 /// Function descriptor validation and emission error set (`MissingParameterName`,
-/// `MissingParameterType`, `ConflictingParameterType`, `ConflictingParameterModifier`,
 /// `InvalidFunctionModifier`, `UnexpectedFunctionBody`, `ParameterCountMismatch`).
 pub const FunctionError = errors.FunctionError;
 /// Struct descriptor validation and emission error set (`InvalidComptimeDeclaration`,
 /// `MissingFieldType`, `NonContiguousFields`, `UnexpectedBackingType`,
-/// `MissingParameterName`, `MissingParameterType`, `ConflictingParameterType`,
-/// `ConflictingParameterModifier`, `InvalidFunctionModifier`, `UnexpectedFunctionBody`,
+/// `MissingParameterName`, `InvalidFunctionModifier`, `UnexpectedFunctionBody`,
 /// `ParameterCountMismatch`).
 pub const StructError = errors.StructError;
 /// Control-flow descriptor validation error set (`EmptyForInputs`, `CaptureCountMismatch`,
-/// `UnexpectedElseCapture`, `InvalidBranchStatement`, `InvalidSwitchProng`).
+/// `InvalidBranchStatement`, `InvalidSwitchProng`).
 pub const ControlFlowError = errors.ControlFlowError;
 /// Identifier escaping, validation, and scope error set (`EmptyIdentifier`, `InvalidIdentifier`).
 pub const IdentifierError = errors.IdentifierError;
@@ -182,11 +178,9 @@ pub const LiteralError = errors.LiteralError;
 pub const ValidationError = errors.ValidationError;
 /// Combined descriptor validation and emission error set (`InvalidComptimeDeclaration`,
 /// `MissingBackingType`, `MissingFieldType`, `NonContiguousFields`,
-/// `UnexpectedBackingType`, `MissingParameterName`, `MissingParameterType`,
-/// `ConflictingParameterType`, `ConflictingParameterModifier`,
-/// `InvalidFunctionModifier`, `UnexpectedFunctionBody`, `ParameterCountMismatch`,
-/// `EmptyForInputs`, `CaptureCountMismatch`, `UnexpectedElseCapture`,
-/// `InvalidBranchStatement`, `InvalidSwitchProng`).
+/// `UnexpectedBackingType`, `MissingParameterName`, `InvalidFunctionModifier`,
+/// `UnexpectedFunctionBody`, `ParameterCountMismatch`, `EmptyForInputs`,
+/// `CaptureCountMismatch`, `InvalidBranchStatement`, `InvalidSwitchProng`).
 pub const DescriptorError = errors.DescriptorError;
 /// Combined non-allocation error set (`ContextError || DescriptorError ||
 /// IdentifierError || LiteralError || ValidationError`).

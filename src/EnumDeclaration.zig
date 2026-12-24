@@ -55,7 +55,6 @@ const std = @import("std");
 const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
-const InitResult = @import("InitResult.zig");
 
 const Container = @import("Container.zig");
 const Declaration = @import("Declaration.zig");
@@ -63,86 +62,17 @@ const Declaration = @import("Declaration.zig");
 const Visibility = Declaration.Visibility;
 /// Shared field description; enums use its name and optional value only.
 const Field = @import("Field.zig");
-/// This file's struct type; allocated descriptors are returned by `init`.
 const Self = @This();
 
 /// Null emits `enum { ... }`; otherwise emit `enum(T) { ... }` using this single
 /// identifier spelling, such as `u8` or `i16`. Compound type syntax is unsupported.
-backing_type: ?[]const u8,
+backing_type: ?[]const u8 = null,
 /// Borrowed fields in source order. Leave each field's `type_expression` null.
 /// Reassignable through a mutable descriptor; not copied or owned by `init`.
 fields: []const Field = &.{},
 /// Append a final `_,` catch-all. Requires an explicit backing type; do not also
 /// supply `_` in `fields`. Zig still checks whether unnamed backing values remain.
 non_exhaustive: bool = false,
-
-/// Allocate an enum descriptor without emitting or validating any Zig syntax.
-///
-/// ### Ownership
-///
-/// Supply a parent arena's allocator; only the descriptor is allocated here.
-/// `fields` accepts literal `null` or a value coercible to `[]const Field`,
-/// such as `&field_array`, `field_slice`, or `field_list.items`. No copy is made:
-/// do not free or reallocate the backing field storage before emission finishes.
-/// Declare supplied arrays as `[_]Field`; `anytype` does not infer that
-/// element type for a nonempty anonymous `&.{ ... }` argument.
-///
-/// - Literal `null` creates an empty mutable `*EnumDeclaration`; assign `.fields` later.
-/// - A field slice or array pointer, even empty, returns a `*const EnumDeclaration`.
-///
-/// This is shallow constness: another alias can still change the borrowed data.
-///
-/// ### Errors
-///
-/// A `null` `backing_type` selects an inferred enum, which requires implicit values
-/// and no catch-all. `emit`/`emitType` report `MissingBackingType` for violations;
-/// `init` itself reports only allocation failure. Other Zig validity checks, such
-/// as duplicate names or values outside the backing type, remain with Zig.
-/// Field type annotations are not validated here; leave them null for enums.
-///
-/// ### Example
-///
-/// ```zig
-/// const inferred_fields = [_]Field{
-///     .{ .name = "unknown" },
-///     .{ .name = "ok" },
-/// };
-/// const inferred_enum = try EnumDeclaration.init(
-///     builder_allocator, null, false, &inferred_fields,
-/// ); // *const EnumDeclaration
-/// try inferred_enum.emit(allocator, &context, "InferredStatus", .public);
-///
-/// const deferred_enum = try EnumDeclaration.init(
-///     builder_allocator, null, false, null,
-/// ); // *EnumDeclaration, even though the pointer binding is const
-/// deferred_enum.fields = &.{ .{ .name = "first" }, .{ .name = "second" } };
-/// try deferred_enum.emit(allocator, &context, "DeferredStatus", .private);
-/// ```
-///
-/// ### Expected output
-///
-/// ```zig
-/// pub const InferredStatus = enum {
-///     unknown,
-///     ok,
-/// };
-/// const DeferredStatus = enum {
-///     first,
-///     second,
-/// };
-/// ```
-pub fn init(
-    allocator: std.mem.Allocator,
-    backing_type: ?[]const u8,
-    non_exhaustive: bool,
-    fields: anytype,
-) !InitResult.InitResult(Self, @TypeOf(fields)) {
-    return InitResult.create(allocator, @TypeOf(fields), Self{
-        .backing_type = backing_type,
-        .non_exhaustive = non_exhaustive,
-        .fields = InitResult.sliceOrEmpty(Field, fields),
-    });
-}
 
 /// Reject explicit values or `_` when the integer backing type is inferred.
 /// This check is deliberately repeated at emission because fields may be changed

@@ -38,9 +38,13 @@ pub fn main(init: std.process.Init) !void {
     };
     const read_first: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = "Item", .is_comptime = true, .type_expression = .{ .identifier = "type" } },
-            .{ .name = "source", .is_anytype = true },
-            .{ .name = "fallback", .type_expression = item_type },
+            .{
+                .name = "Item",
+                .qualifier = .@"comptime",
+                .type_spec = .{ .explicit = .{ .identifier = "type" } },
+            },
+            .{ .name = "source", .type_spec = .@"anytype" },
+            .{ .name = "fallback", .type_spec = .{ .explicit = item_type } },
         },
         .return_type = item_type,
         .body = .{ .statements = &.{
@@ -58,8 +62,8 @@ pub fn main(init: std.process.Init) !void {
     const writer: zast.Expression = .{ .identifier = "writer" };
     const forward_all: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = "writer", .is_anytype = true },
-            .{ .name = "items", .is_anytype = true },
+            .{ .name = "writer", .type_spec = .@"anytype" },
+            .{ .name = "items", .type_spec = .@"anytype" },
         },
         .body = .{ .statements = &.{.{ .expression = .{ .call = .{
             .callee = &.{ .field_access = .{ .base = &writer, .name = "write" } },
@@ -70,9 +74,9 @@ pub fn main(init: std.process.Init) !void {
     const target: zast.Expression = .{ .identifier = "target" };
     const copy_tagged: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = "label", .is_comptime = true, .is_anytype = true },
-            .{ .name = "target", .is_noalias = true, .is_anytype = true },
-            .{ .name = "source", .is_anytype = true },
+            .{ .name = "label", .qualifier = .@"comptime", .type_spec = .@"anytype" },
+            .{ .name = "target", .qualifier = .@"noalias", .type_spec = .@"anytype" },
+            .{ .name = "source", .type_spec = .@"anytype" },
         },
         .body = .{ .statements = &.{.{ .expression = .{ .call = .{
             .callee = &.{ .field_access = .{ .base = &target, .name = "writeTagged" } },

@@ -319,22 +319,13 @@ pub fn externLibrary(
     }
 }
 
-/// Validate one function parameter's name, modifiers, and `is_anytype`/`type_expression`.
+/// Validate one function parameter's name requirement.
 pub fn parameter(
     param: FunctionDeclaration.Parameter,
     require_name: bool,
     sink: anytype,
 ) SinkError(@TypeOf(sink), errors.FunctionError)!void {
     if (require_name and param.name == null) return sink.fail(&.{}, error.MissingParameterName);
-    if (param.is_comptime and param.is_noalias) {
-        return sink.fail(&.{}, error.ConflictingParameterModifier);
-    }
-    if (param.is_anytype and param.type_expression != null) {
-        return sink.fail(&.{}, error.ConflictingParameterType);
-    }
-    if (!param.is_anytype and param.type_expression == null) {
-        return sink.fail(&.{}, error.MissingParameterType);
-    }
 }
 
 /// Validate a control-flow branch body against Zig and `zast` branch-statement rules.

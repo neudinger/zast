@@ -192,7 +192,7 @@ test "initializers compose with type expressions, operators, calls and member ac
     } } };
     const type_factory: zast.Expression = .{ .call = .{ .callee = &options_type } };
     const shift_amount: zast.Expression = .{ .integer_literal = "1" };
-    const shifted_type: zast.Expression = .{ .shift_left = .{ .left = &options_type, .right = &shift_amount } };
+    const shifted_type: zast.Expression = .{ .binary = .{ .operator = .shl, .left = &options_type, .right = &shift_amount } };
     const examples = [_]helpers.ExpressionCase{
         .{
             .expression = .{ .field_access = .{ .base = &initializer, .name = "required" } },
@@ -202,7 +202,7 @@ test "initializers compose with type expressions, operators, calls and member ac
             .expression = .{ .field_access = .{ .base = &inferred, .name = "required" } },
             .source = "pub const Generated = .{ .required = true }.required;",
         },
-        .{ .expression = .{ .address_of = &initializer }, .source = "pub const Generated = &(Options{});" },
+        .{ .expression = .{ .unary = .{ .operator = .address_of, .operand = &initializer } }, .source = "pub const Generated = &(Options{});" },
         .{ .expression = .{ .optional_type = &initializer }, .source = "pub const Generated = ?(Options{});" },
         .{ .expression = .{ .call = .{ .callee = &initializer } }, .source = "pub const Generated = (Options{})();" },
         .{

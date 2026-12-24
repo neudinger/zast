@@ -185,9 +185,9 @@ fn emitStraightLineEvaluator(
         .{},
     );
     const func_desc = try builder.funcWithOptions(&.{
-        try builder.param("Field", try builder.identRaw("type"), .{ .is_comptime = true }),
-        try builder.param("state", state_type, .{ .is_noalias = true }),
-        try builder.param("constraints", out_type, .{ .is_noalias = true }),
+        try builder.param("Field", try builder.identRaw("type"), .{ .qualifier = .@"comptime" }),
+        try builder.param("state", state_type, .{ .qualifier = .@"noalias" }),
+        try builder.param("constraints", out_type, .{ .qualifier = .@"noalias" }),
     }, null, statements, .{ .modifier = .@"inline" });
     try context.emitChecked(allocator, func_desc, func_name, .public);
 }
@@ -212,7 +212,7 @@ fn emitWideConstructs(allocator: Allocator, context: *AstContext, width: usize) 
     try context.emitChecked(allocator, init_decl, "wide_struct", .public);
 
     const wide_func = try builder.func(&.{
-        try builder.param("sink", null, .{ .is_anytype = true }),
+        try builder.param("sink", null, .{}),
     }, null, &.{
         try builder.stmtAssign(
             try builder.identRaw("_"),
@@ -426,13 +426,13 @@ fn emitGateBMixedModule(allocator: Allocator, context: *AstContext) !void {
     );
 
     const kernel_func = try builder.funcWithOptions(&.{
-        try builder.param("Field", try builder.identRaw("type"), .{ .is_comptime = true }),
-        try builder.param("trace_cur", const_rows, .{ .is_noalias = true }),
-        try builder.param("trace_next", const_rows, .{ .is_noalias = true }),
+        try builder.param("Field", try builder.identRaw("type"), .{ .qualifier = .@"comptime" }),
+        try builder.param("trace_cur", const_rows, .{ .qualifier = .@"noalias" }),
+        try builder.param("trace_next", const_rows, .{ .qualifier = .@"noalias" }),
         try builder.param(
             "out",
             try builder.sliceType(row_array, .{}),
-            .{ .is_noalias = true },
+            .{ .qualifier = .@"noalias" },
         ),
         try builder.param("tag", try builder.ident("PacketTag"), .{}),
         try builder.param("maybe_scale", try builder.optType(field_type), .{}),
@@ -1104,9 +1104,9 @@ test "seeded bounded property generator preserves parser and format AST parity" 
         stmts[stmt_count] = try builder.stmtReturn(try gen.genExpr(3, true));
 
         const func_desc = try builder.func(&.{
-            try builder.param("alpha", null, .{ .is_anytype = true }),
-            try builder.param("beta", null, .{ .is_anytype = true }),
-            try builder.param("gamma", null, .{ .is_anytype = true }),
+            try builder.param("alpha", null, .{}),
+            try builder.param("beta", null, .{}),
+            try builder.param("gamma", null, .{}),
         }, null, stmts);
 
         var diagnostic: ?zast.Diagnostics.Diagnostic = null;

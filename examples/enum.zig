@@ -15,13 +15,15 @@ const zast = @import("zast");
 const printDeclaration = @import("support.zig").printDeclaration;
 
 pub fn main(init: std.process.Init) !void {
-    var arena = std.heap.ArenaAllocator.init(init.gpa);
-    defer arena.deinit();
     const fields = [_]zast.Field{
         .{ .name = "unknown", .value = .{ .integer_literal = "0" } },
         .{ .name = "ok", .value = .{ .integer_literal = "1" } },
         .{ .name = "warning", .value = .{ .integer_literal = "2" } },
     };
-    const declaration = try zast.EnumDeclaration.init(arena.allocator(), "u8", true, &fields);
-    try printDeclaration(init, declaration, "Status", .public);
+    const declaration: zast.EnumDeclaration = .{
+        .backing_type = "u8",
+        .non_exhaustive = true,
+        .fields = &fields,
+    };
+    try printDeclaration(init, &declaration, "Status", .public);
 }

@@ -219,8 +219,8 @@ test "direct, indirect, slice, block, statement, and control-flow cycles fail wi
 
     // Direct self-cycle: a -> a.
     var self_cycle: Expression = .{ .identifier = "placeholder" };
-    self_cycle = .{ .negate = &self_cycle };
-    try expectValidateFail(&self_cycle, .{}, error.CycleDetected, .cycle_detected, "negate");
+    self_cycle = .{ .unary = .{ .operator = .negation, .operand = &self_cycle } };
+    try expectValidateFail(&self_cycle, .{}, error.CycleDetected, .cycle_detected, "unary.operand");
 
     // Indirect cycle: node_a -> node_b -> node_c -> node_a.
     var node_a: Expression = .{ .identifier = "placeholder" };
@@ -302,14 +302,16 @@ test "direct, indirect, slice, block, statement, and control-flow cycles fail wi
         .{},
         error.CycleDetected,
         .cycle_detected,
-        "statements[0] -> while.continue -> negate -> negate",
+        "statements[0] -> while.continue -> unary.operand -> unary.operand",
     );
 }
 
 test "linear chains and deeper shared-subgraph references enforce max_depth" {
     var chain: [5]Expression = undefined;
     chain[0] = .{ .identifier = "base" };
-    for (1..chain.len) |index| chain[index] = .{ .negate = &chain[index - 1] };
+    for (1..chain.len) |index| {
+        chain[index] = .{ .unary = .{ .operator = .negation, .operand = &chain[index - 1] } };
+    }
 
     const ok_report = try Validation.validate(
         testing.allocator,
@@ -323,7 +325,7 @@ test "linear chains and deeper shared-subgraph references enforce max_depth" {
         .{ .max_depth = 3 },
         error.DepthLimitExceeded,
         .depth_limit_exceeded,
-        "negate -> negate -> negate -> negate",
+        "unary.operand -> unary.operand -> unary.operand -> unary.operand",
     );
 
     // Shared subgraph (depth 2) visited at depth 1 (total 3 <= 3), then depth 2 (total 4 > 3).
@@ -407,7 +409,7 @@ test "token spelling checks report exact diagnostic codes and paths, with opt-ou
         .right = &bad_right,
     } };
     const func: FunctionDeclaration = .{
-        .parameters = &.{.{ .name = "_", .type_expression = .{ .identifier = "u32" } }},
+        .parameters = &.{.{ .name = "_", .type_spec = .{ .explicit = .{ .identifier = "u32" } } }},
         .body = .{ .statements = &.{.{ .assignment = .{ .target = good_id, .value = sum } }} },
     };
     try expectDeclFail(
@@ -443,7 +445,7 @@ test "token spelling checks report exact diagnostic codes and paths, with opt-ou
     _ = try Validation.validate(allocator, &ok_for_block, .{}, null);
 
     const bad_param_fn: FunctionDeclaration = .{
-        .parameters = &.{.{ .name = "u32", .type_expression = .{ .identifier = "u32" } }},
+        .parameters = &.{.{ .name = "u32", .type_spec = .{ .explicit = .{ .identifier = "u32" } } }},
     };
     try expectValidateFail(
         &bad_param_fn,
@@ -519,19 +521,9 @@ test "structural validation covers pointers, enums, unions, structs, functions, 
         .invalid_descriptor,
         "members[2]",
     );
-    try expectValidateFail(
-        FunctionDeclaration{ .parameters = &.{
-            .{ .name = "bad", .is_anytype = true, .type_expression = byte_type },
-        } },
-        .{},
-        error.ConflictingParameterType,
-        .invalid_descriptor,
-        "parameters[0]",
-    );
-
     // Member order: method parameter errors before a later typeless field match raw emit order.
     const broken_fn: FunctionDeclaration = .{
-        .parameters = &.{.{ .type_expression = byte_type }},
+        .parameters = &.{.{ .type_spec = .{ .explicit = byte_type } }},
     };
     const mixed_struct: StructDeclaration = .{ .members = &.{
         .{ .function = .{ .name = "broken", .declaration = &broken_fn } },
@@ -641,7 +633,7 @@ test "emitCheckedWithOptions preserves context on preflight failure and poisons 
     var ctx = try AstContext.init(allocator);
     defer ctx.deinit(allocator);
     var cyclic: Expression = .{ .identifier = "placeholder" };
-    cyclic = .{ .negate = &cyclic };
+    cyclic = .{ .unary = .{ .operator = .negation, .operand = &cyclic } };
     try expectEmitFail(
         &ctx,
         Declaration{ .value = cyclic },
@@ -649,7 +641,7 @@ test "emitCheckedWithOptions preserves context on preflight failure and poisons 
         .public,
         error.CycleDetected,
         .cycle_detected,
-        "declaration(\"badCycle\") -> value -> negate -> negate",
+        "declaration(\"badCycle\") -> value -> unary.operand -> unary.operand",
     );
     try expectUntouchedContext(&ctx);
 
@@ -1059,7 +1051,7 @@ fn allocationScenario(backing_allocator: std.mem.Allocator) !void {
     const leaf: Expression = .{ .identifier = "x" };
     const shared: Expression = .{ .binary = .{ .operator = .add, .left = &leaf, .right = &leaf } };
     const ok_fn: FunctionDeclaration = .{
-        .parameters = &.{.{ .name = "x", .type_expression = .{ .identifier = "u32" } }},
+        .parameters = &.{.{ .name = "x", .type_spec = .{ .explicit = .{ .identifier = "u32" } } }},
         .return_type = .{ .identifier = "u32" },
         .body = .{ .statements = &.{.{ .return_value = shared }} },
     };

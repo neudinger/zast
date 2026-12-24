@@ -29,34 +29,42 @@ fn expectRendered(description: anytype, name: []const u8, expected_source: [:0]c
     try helpers.expectFormattedSource(allocator, expected_source, rendered);
 }
 
-test "function initialization borrows parameters and selects pointer constness" {
+test "function declaration borrows parameters and supports deferred assignment" {
     const allocator = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const builder_allocator = arena.allocator();
     const statements = [_]zast.Block.Statement{.{ .return_value = .{ .identifier = "changed" } }};
     var parameters: std.ArrayList(zast.FunctionDeclaration.Parameter) = .empty;
-    try parameters.append(builder_allocator, .{ .name = "original", .type_expression = .{ .identifier = "u32" } });
-    const fixed_function = try zast.FunctionDeclaration.init(builder_allocator, parameters.items, .{ .identifier = "u32" }, .{ .statements = &statements });
-    try std.testing.expect(@TypeOf(fixed_function) == *const zast.FunctionDeclaration);
+    try parameters.append(builder_allocator, .{
+        .name = "original",
+        .type_spec = .{ .explicit = .{ .identifier = "u32" } },
+    });
+    const fixed_function: zast.FunctionDeclaration = .{
+        .parameters = parameters.items,
+        .return_type = .{ .identifier = "u32" },
+        .body = .{ .statements = &statements },
+    };
     try std.testing.expect(fixed_function.parameters.ptr == parameters.items.ptr);
     parameters.items[0].name = "changed";
-    try expectRendered(fixed_function, "identity", "pub fn identity(changed: u32) u32 { return changed; }");
+    try expectRendered(&fixed_function, "identity", "pub fn identity(changed: u32) u32 { return changed; }");
 
-    const mutable_function = try zast.FunctionDeclaration.init(builder_allocator, null, .{ .identifier = "u32" }, .{ .statements = &statements });
-    try std.testing.expect(@TypeOf(mutable_function) == *zast.FunctionDeclaration);
+    var mutable_function: zast.FunctionDeclaration = .{
+        .return_type = .{ .identifier = "u32" },
+        .body = .{ .statements = &statements },
+    };
     mutable_function.parameters = parameters.items;
-    try expectRendered(mutable_function, "identity", "pub fn identity(changed: u32) u32 { return changed; }");
-    const empty_function = try zast.FunctionDeclaration.init(builder_allocator, &.{}, .{ .identifier = "void" }, .{});
-    try std.testing.expect(@TypeOf(empty_function) == *const zast.FunctionDeclaration);
+    try expectRendered(&mutable_function, "identity", "pub fn identity(changed: u32) u32 { return changed; }");
+    const empty_function: zast.FunctionDeclaration = .{};
+    try expectRendered(&empty_function, "noop", "pub fn noop() void {}");
 }
 
 test "zero through three typed parameters render simple and multi prototypes" {
     const byte_type: zast.Expression = .{ .identifier = "u8" };
     const parameters = [_]zast.FunctionDeclaration.Parameter{
-        .{ .name = "_", .type_expression = .{ .identifier = "u32" } },
-        .{ .name = "_", .type_expression = .{ .identifier = "bool" } },
-        .{ .name = "_", .type_expression = .{ .pointer_type = .{ .child_type = &byte_type, .is_const = true } } },
+        .{ .name = "_", .type_spec = .{ .explicit = .{ .identifier = "u32" } } },
+        .{ .name = "_", .type_spec = .{ .explicit = .{ .identifier = "bool" } } },
+        .{ .name = "_", .type_spec = .{ .explicit = .{ .pointer_type = .{ .child_type = &byte_type, .is_const = true } } } },
     };
     const expected_sources = [_][:0]const u8{
         "pub fn noop() void {}",
@@ -75,11 +83,15 @@ test "function return expressions compose with parameters and pointer types" {
     const amount: zast.Expression = .{ .identifier = "amount" };
     const shift_function: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = "value", .type_expression = .{ .identifier = "u32" } },
-            .{ .name = "amount", .type_expression = .{ .identifier = "u5" } },
+            .{ .name = "value", .type_spec = .{ .explicit = .{ .identifier = "u32" } } },
+            .{ .name = "amount", .type_spec = .{ .explicit = .{ .identifier = "u5" } } },
         },
         .return_type = .{ .identifier = "u32" },
-        .body = .{ .statements = &.{.{ .return_value = .{ .shift_left = .{ .left = &value, .right = &amount } } }} },
+        .body = .{ .statements = &.{.{ .return_value = .{ .binary = .{
+            .operator = .shl,
+            .left = &value,
+            .right = &amount,
+        } } }} },
     };
     try expectRendered(&shift_function, "shift", "pub fn shift(value: u32, amount: u5) u32 { return value << amount; }");
 
@@ -87,7 +99,7 @@ test "function return expressions compose with parameters and pointer types" {
     const pointer_type: zast.Expression = .{ .pointer_type = .{ .child_type = &integer_type, .is_const = true } };
     const optional_pointer: zast.Expression = .{ .optional_type = &pointer_type };
     const pointer_function: zast.FunctionDeclaration = .{
-        .parameters = &.{.{ .name = "value", .type_expression = optional_pointer }},
+        .parameters = &.{.{ .name = "value", .type_spec = .{ .explicit = optional_pointer } }},
         .return_type = optional_pointer,
         .body = .{ .statements = &.{.{ .return_value = value }} },
     };
@@ -136,7 +148,11 @@ test "nested blocks preserve outer ranges and trailing brace variants" {
     const base: zast.Expression = .{ .identifier = "base" };
     const amount: zast.Expression = .{ .identifier = "amount" };
     const nested_body: zast.Block = .{ .statements = &.{
-        .{ .declaration = .{ .name = "shifted", .declaration = .{ .value = .{ .shift_left = .{ .left = &base, .right = &amount } } } } },
+        .{ .declaration = .{ .name = "shifted", .declaration = .{ .value = .{ .binary = .{
+            .operator = .shl,
+            .left = &base,
+            .right = &amount,
+        } } } } },
         .{ .declaration = .{ .name = "copied", .declaration = .{ .value = .{ .identifier = "shifted" } } } },
         .{ .return_value = .{ .identifier = "copied" } },
     } };
@@ -169,7 +185,7 @@ test "nested blocks preserve outer ranges and trailing brace variants" {
 
 test "void functions support expression statements and bare returns" {
     const declaration: zast.FunctionDeclaration = .{
-        .parameters = &.{.{ .name = "nothing", .type_expression = .{ .identifier = "void" } }},
+        .parameters = &.{.{ .name = "nothing", .type_spec = .{ .explicit = .{ .identifier = "void" } } }},
         .body = .{ .statements = &.{
             .{ .expression = .{ .identifier = "nothing" } },
             .{ .return_value = null },
@@ -181,9 +197,13 @@ test "void functions support expression statements and bare returns" {
 test "try preserves prefix and suffix precedence inside function returns" {
     const decode_function: zast.Expression = .{ .identifier = "decode" };
     const decode_call: zast.Expression = .{ .call = .{ .callee = &decode_function } };
-    const unwrapped: zast.Expression = .{ .@"try" = &decode_call };
+    const unwrapped: zast.Expression = .{ .unary = .{ .operator = .@"try", .operand = &decode_call } };
     const shift_amount: zast.Expression = .{ .integer_literal = "1" };
-    const shifted: zast.Expression = .{ .shift_left = .{ .left = &decode_call, .right = &shift_amount } };
+    const shifted: zast.Expression = .{ .binary = .{
+        .operator = .shl,
+        .left = &decode_call,
+        .right = &shift_amount,
+    } };
     const member: zast.Expression = .{ .field_access = .{ .base = &decode_call, .name = "value" } };
     const result_type: zast.Expression = .{ .identifier = "u32" };
     const error_type: zast.Expression = .{ .identifier = "anyerror" };
@@ -191,10 +211,10 @@ test "try preserves prefix and suffix precedence inside function returns" {
         .{ .expression = unwrapped, .spelling = "try decode()" },
         .{ .expression = .{ .field_access = .{ .base = &unwrapped, .name = "value" } }, .spelling = "(try decode()).value" },
         .{ .expression = .{ .call = .{ .callee = &unwrapped } }, .spelling = "(try decode())()" },
-        .{ .expression = .{ .negate = &unwrapped }, .spelling = "-try decode()" },
-        .{ .expression = .{ .@"try" = &shifted }, .spelling = "try (decode() << 1)" },
-        .{ .expression = .{ .@"try" = &unwrapped }, .spelling = "try try decode()" },
-        .{ .expression = .{ .@"try" = &member }, .spelling = "try decode().value" },
+        .{ .expression = .{ .unary = .{ .operator = .negation, .operand = &unwrapped } }, .spelling = "-try decode()" },
+        .{ .expression = .{ .unary = .{ .operator = .@"try", .operand = &shifted } }, .spelling = "try (decode() << 1)" },
+        .{ .expression = .{ .unary = .{ .operator = .@"try", .operand = &unwrapped } }, .spelling = "try try decode()" },
+        .{ .expression = .{ .unary = .{ .operator = .@"try", .operand = &member } }, .spelling = "try decode().value" },
     };
     // Unresolved decode signatures deliberately exercise distinct parse shapes.
     for (cases) |case| {
@@ -218,7 +238,7 @@ test "assignments link target and try nodes in inline and ranged blocks" {
     } };
     const assignment: zast.Block.Statement = .{ .assignment = .{
         .target = .{ .field_access = .{ .base = &builder, .name = "force_defaults" } },
-        .value = .{ .@"try" = &decode_call },
+        .value = .{ .unary = .{ .operator = .@"try", .operand = &decode_call } },
     } };
     const statements: [3]zast.Block.Statement = @splat(assignment);
     for (1..4) |statement_count| {
@@ -280,14 +300,27 @@ test "generic functions compose try in declarations assignments statements and r
         .arguments = &.{.{ .identifier = "result" }},
     } };
     const declaration: zast.FunctionDeclaration = .{
-        .parameters = &.{.{ .name = "Value", .is_comptime = true, .type_expression = .{ .identifier = "type" } }},
+        .parameters = &.{.{
+            .name = "Value",
+            .qualifier = .@"comptime",
+            .type_spec = .{ .explicit = .{ .identifier = "type" } },
+        }},
         .return_type = .{ .error_union_type = .{ .error_set = &error_type, .payload_type = &value_type } },
         .body = .{ .statements = &.{
-            .{ .declaration = .{ .name = "result", .declaration = .{ .kind = .variable, .value = .{ .@"try" = &decode_call } } } },
-            .{ .assignment = .{ .target = .{ .identifier = "result" }, .value = .{ .@"try" = &decode_call } } },
-            .{ .assignment = .{ .target = .{ .identifier = "_" }, .value = .{ .@"try" = &decode_call } } },
-            .{ .expression = .{ .@"try" = &check_call } },
-            .{ .return_value = .{ .@"try" = &decode_call } },
+            .{ .declaration = .{ .name = "result", .declaration = .{
+                .kind = .variable,
+                .value = .{ .unary = .{ .operator = .@"try", .operand = &decode_call } },
+            } } },
+            .{ .assignment = .{
+                .target = .{ .identifier = "result" },
+                .value = .{ .unary = .{ .operator = .@"try", .operand = &decode_call } },
+            } },
+            .{ .assignment = .{
+                .target = .{ .identifier = "_" },
+                .value = .{ .unary = .{ .operator = .@"try", .operand = &decode_call } },
+            } },
+            .{ .expression = .{ .unary = .{ .operator = .@"try", .operand = &check_call } } },
+            .{ .return_value = .{ .unary = .{ .operator = .@"try", .operand = &decode_call } } },
         } },
     };
     try expectRendered(&declaration, "read",
@@ -307,13 +340,28 @@ test "comptime field names determine later parameter types in setters" {
     const field_name: zast.Expression = .{ .identifier = "field" };
     const declaration: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = "Record", .is_comptime = true, .type_expression = .{ .identifier = "type" } },
-            .{ .name = "record", .type_expression = .{ .pointer_type = .{ .child_type = &record_type } } },
-            .{ .name = "field", .is_comptime = true, .type_expression = .{ .slice_type = .{ .child_type = &byte_type, .is_const = true } } },
-            .{ .name = "value", .type_expression = .{ .builtin_call = .{
+            .{
+                .name = "Record",
+                .qualifier = .@"comptime",
+                .type_spec = .{ .explicit = .{ .identifier = "type" } },
+            },
+            .{
+                .name = "record",
+                .type_spec = .{ .explicit = .{ .pointer_type = .{ .child_type = &record_type } } },
+            },
+            .{
+                .name = "field",
+                .qualifier = .@"comptime",
+                .type_spec = .{ .explicit = .{ .pointer_type = .{
+                    .kind = .{ .slice = null },
+                    .child_type = &byte_type,
+                    .is_const = true,
+                } } },
+            },
+            .{ .name = "value", .type_spec = .{ .explicit = .{ .builtin_call = .{
                 .name = "@FieldType",
                 .arguments = &.{ record_type, field_name },
-            } } },
+            } } } },
         },
         .body = .{ .statements = &.{.{ .assignment = .{
             .target = .{ .builtin_call = .{
@@ -334,9 +382,12 @@ test "try and assignments propagate child emission errors" {
     const invalid: zast.EnumDeclaration = .{ .backing_type = null, .non_exhaustive = true };
     const invalid_expression = zast.Expression.fromType(&invalid);
     const statements = [_]zast.Block.Statement{
-        .{ .expression = .{ .@"try" = &invalid_expression } },
+        .{ .expression = .{ .unary = .{ .operator = .@"try", .operand = &invalid_expression } } },
         .{ .assignment = .{ .target = invalid_expression, .value = .{ .integer_literal = "0" } } },
-        .{ .assignment = .{ .target = .{ .identifier = "result" }, .value = .{ .@"try" = &invalid_expression } } },
+        .{ .assignment = .{
+            .target = .{ .identifier = "result" },
+            .value = .{ .unary = .{ .operator = .@"try", .operand = &invalid_expression } },
+        } },
     };
     for (statements) |statement| {
         var context: zast.AstContext = .{};
@@ -368,14 +419,14 @@ const FunctionType = struct {
 test "emitType embeds anonymous prototypes with named or unnamed parameters" {
     const unnamed: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .type_expression = .{ .identifier = "u32" } },
-            .{ .type_expression = .{ .identifier = "bool" } },
+            .{ .type_spec = .{ .explicit = .{ .identifier = "u32" } } },
+            .{ .type_spec = .{ .explicit = .{ .identifier = "bool" } } },
         },
         .return_type = .{ .identifier = "u32" },
     };
     try expectRendered(FunctionType{ .declaration = &unnamed }, "Callback", "pub const Callback = fn (u32, bool) u32;");
     const named: zast.FunctionDeclaration = .{
-        .parameters = &.{.{ .name = "value", .type_expression = .{ .identifier = "u32" } }},
+        .parameters = &.{.{ .name = "value", .type_spec = .{ .explicit = .{ .identifier = "u32" } } }},
         .return_type = .{ .identifier = "u32" },
     };
     try expectRendered(FunctionType{ .declaration = &named }, "Callback", "pub const Callback = fn (value: u32) u32;");
@@ -388,12 +439,19 @@ test "emitNode embeds a method whose prototype and body both use extra data" {
     const amount: zast.Expression = .{ .identifier = "amount" };
     const declaration: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = "self", .type_expression = .{ .pointer_type = .{ .child_type = &reading_type, .is_const = true } } },
-            .{ .name = "amount", .type_expression = .{ .identifier = "u5" } },
+            .{
+                .name = "self",
+                .type_spec = .{ .explicit = .{ .pointer_type = .{ .child_type = &reading_type, .is_const = true } } },
+            },
+            .{ .name = "amount", .type_spec = .{ .explicit = .{ .identifier = "u5" } } },
         },
         .return_type = .{ .identifier = "u32" },
         .body = .{ .statements = &.{
-            .{ .declaration = .{ .name = "shifted", .declaration = .{ .value = .{ .shift_left = .{ .left = &field_value, .right = &amount } } } } },
+            .{ .declaration = .{ .name = "shifted", .declaration = .{ .value = .{ .binary = .{
+                .operator = .shl,
+                .left = &field_value,
+                .right = &amount,
+            } } } } },
             .{ .declaration = .{ .name = "result", .declaration = .{ .value = .{ .identifier = "shifted" } } } },
             .{ .return_value = .{ .identifier = "result" } },
         } },
@@ -420,7 +478,10 @@ test "emitNode embeds a method whose prototype and body both use extra data" {
 
 test "missing definition parameter names are rejected before any AST writes" {
     const allocator = std.testing.allocator;
-    var parameters = [_]zast.FunctionDeclaration.Parameter{.{ .name = "value", .type_expression = .{ .identifier = "u32" } }};
+    var parameters = [_]zast.FunctionDeclaration.Parameter{.{
+        .name = "value",
+        .type_spec = .{ .explicit = .{ .identifier = "u32" } },
+    }};
     const declaration: zast.FunctionDeclaration = .{ .parameters = &parameters };
     parameters[0].name = null;
     var context: zast.AstContext = .{};
@@ -439,12 +500,10 @@ fn allocationScenario(backing_allocator: std.mem.Allocator) !void {
     // Force growing buffers to relocate while parent child ranges are live.
     var allocator_state = std.testing.FailingAllocator.init(backing_allocator, .{ .resize_fail_index = 0 });
     const allocator = allocator_state.allocator();
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
     const parameters = [_]zast.FunctionDeclaration.Parameter{
-        .{ .name = "value", .type_expression = .{ .identifier = "u32" } },
-        .{ .name = "_", .is_comptime = true, .type_expression = .{ .identifier = "bool" } },
-        .{ .name = "_", .type_expression = .{ .identifier = "void" } },
+        .{ .name = "value", .type_spec = .{ .explicit = .{ .identifier = "u32" } } },
+        .{ .name = "_", .qualifier = .@"comptime", .type_spec = .{ .explicit = .{ .identifier = "bool" } } },
+        .{ .name = "_", .type_spec = .{ .explicit = .{ .identifier = "void" } } },
     };
     const decode_call: zast.Expression = .{ .call = .{
         .callee = &.{ .identifier = "decode" },
@@ -452,14 +511,21 @@ fn allocationScenario(backing_allocator: std.mem.Allocator) !void {
     } };
     const inner: zast.Block = .{ .statements = &.{
         .{ .declaration = .{ .name = "first", .declaration = .{ .kind = .variable, .value = .{ .identifier = "value" } } } },
-        .{ .assignment = .{ .target = .{ .identifier = "first" }, .value = .{ .@"try" = &decode_call } } },
+        .{ .assignment = .{
+            .target = .{ .identifier = "first" },
+            .value = .{ .unary = .{ .operator = .@"try", .operand = &decode_call } },
+        } },
         .{ .declaration = .{ .name = "second", .declaration = .{ .value = .{ .identifier = "first" } } } },
         .{ .return_value = .{ .identifier = "second" } },
     } };
-    const declaration = try zast.FunctionDeclaration.init(arena.allocator(), &parameters, .{ .identifier = "u32" }, .{ .statements = &.{.{ .block = &inner }} });
-    const rendered = try helpers.renderNamedDescription(allocator, declaration, "identity", .public);
+    const declaration: zast.FunctionDeclaration = .{
+        .parameters = &parameters,
+        .return_type = .{ .identifier = "u32" },
+        .body = .{ .statements = &.{.{ .block = &inner }} },
+    };
+    const rendered = try helpers.renderNamedDescription(allocator, &declaration, "identity", .public);
     defer allocator.free(rendered);
-    const rendered_type = try helpers.renderNamedDescription(allocator, FunctionType{ .declaration = declaration }, "Callback", .public);
+    const rendered_type = try helpers.renderNamedDescription(allocator, FunctionType{ .declaration = &declaration }, "Callback", .public);
     defer allocator.free(rendered_type);
 }
 
@@ -484,7 +550,7 @@ test "function modifiers emit valid ASTs at root scope and as struct members" {
     const testing = std.testing;
     const word_type: zast.Expression = .{ .identifier = "u32" };
     const one_param = [_]zast.FunctionDeclaration.Parameter{
-        .{ .name = "value", .type_expression = word_type },
+        .{ .name = "value", .type_spec = .{ .explicit = word_type } },
     };
     const return_value: zast.Block = .{
         .statements = &.{.{ .return_value = .{ .identifier = "value" } }},
@@ -721,9 +787,17 @@ test "noalias parameters and inferred vs explicit error union return types match
     const inferred_fn: zast.FunctionDeclaration = .{
         .modifier = .@"inline",
         .parameters = &.{
-            .{ .name = "T", .is_comptime = true, .type_expression = .{ .identifier = "type" } },
-            .{ .name = "src", .is_noalias = true, .type_expression = const_ptr },
-            .{ .name = "ctx", .is_noalias = true, .is_anytype = true },
+            .{
+                .name = "T",
+                .qualifier = .@"comptime",
+                .type_spec = .{ .explicit = .{ .identifier = "type" } },
+            },
+            .{
+                .name = "src",
+                .qualifier = .@"noalias",
+                .type_spec = .{ .explicit = const_ptr },
+            },
+            .{ .name = "ctx", .qualifier = .@"noalias", .type_spec = .@"anytype" },
         },
         .return_type = elem_type,
         .inferred_error_set = true,
@@ -747,7 +821,11 @@ test "noalias parameters and inferred vs explicit error union return types match
     );
 
     const explicit_fn: zast.FunctionDeclaration = .{
-        .parameters = &.{.{ .name = "dst", .is_noalias = true, .type_expression = mut_ptr }},
+        .parameters = &.{.{
+            .name = "dst",
+            .qualifier = .@"noalias",
+            .type_spec = .{ .explicit = mut_ptr },
+        }},
         .return_type = explicit_err_ret,
         .body = .{ .statements = &.{.{ .return_value = .{ .deref = &.{ .identifier = "dst" } } }} },
     };
@@ -779,8 +857,8 @@ test "noalias parameters and inferred vs explicit error union return types match
     // Anonymous function type with unnamed noalias typed and noalias anytype parameters.
     const anon_sig: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .is_noalias = true, .type_expression = mut_ptr },
-            .{ .is_noalias = true, .is_anytype = true },
+            .{ .qualifier = .@"noalias", .type_spec = .{ .explicit = mut_ptr } },
+            .{ .qualifier = .@"noalias", .type_spec = .@"anytype" },
         },
         .return_type = .{ .identifier = "void" },
     };
@@ -810,20 +888,20 @@ test "align and callconv select fn_proto_simple, fn_proto_multi, fn_proto_one, a
 
     const params_zero: []const zast.FunctionDeclaration.Parameter = &.{};
     const params_one = [_]zast.FunctionDeclaration.Parameter{
-        .{ .name = "first", .type_expression = word_type },
+        .{ .name = "first", .type_spec = .{ .explicit = word_type } },
     };
     const params_one_sparse = [_]zast.FunctionDeclaration.Parameter{
-        .{ .name = "first", .type_expression = word_type },
-        .{ .name = "extra", .is_anytype = true },
+        .{ .name = "first", .type_spec = .{ .explicit = word_type } },
+        .{ .name = "extra", .type_spec = .@"anytype" },
     };
     const params_two = [_]zast.FunctionDeclaration.Parameter{
-        .{ .name = "first", .type_expression = word_type },
-        .{ .name = "second", .type_expression = word_type },
+        .{ .name = "first", .type_spec = .{ .explicit = word_type } },
+        .{ .name = "second", .type_spec = .{ .explicit = word_type } },
     };
     const params_three = [_]zast.FunctionDeclaration.Parameter{
-        .{ .name = "first", .type_expression = word_type },
-        .{ .name = "second", .type_expression = word_type },
-        .{ .name = "third", .type_expression = word_type },
+        .{ .name = "first", .type_spec = .{ .explicit = word_type } },
+        .{ .name = "second", .type_spec = .{ .explicit = word_type } },
+        .{ .name = "third", .type_spec = .{ .explicit = word_type } },
     };
 
     const ProtoLayoutCase = struct {
@@ -941,10 +1019,12 @@ test "align and callconv select fn_proto_simple, fn_proto_multi, fn_proto_one, a
     }
 
     // Anonymous function types select fn_proto_one and fn_proto for callconv (no align/!T in Zig).
-    const unnamed_one = [_]zast.FunctionDeclaration.Parameter{.{ .type_expression = word_type }};
+    const unnamed_one = [_]zast.FunctionDeclaration.Parameter{.{
+        .type_spec = .{ .explicit = word_type },
+    }};
     const unnamed_two = [_]zast.FunctionDeclaration.Parameter{
-        .{ .type_expression = word_type },
-        .{ .type_expression = word_type },
+        .{ .type_spec = .{ .explicit = word_type } },
+        .{ .type_spec = .{ .explicit = word_type } },
     };
     const type_cases = [_]struct {
         params: []const zast.FunctionDeclaration.Parameter,
@@ -1026,43 +1106,9 @@ fn expectAstGenClean(allocator: std.mem.Allocator, tree: std.zig.Ast) !void {
 test "modifier and parameter errors fail pre-write with Validation and Diagnostics parity" {
     const allocator = std.testing.allocator;
     const testing = std.testing;
-    const word_type: zast.Expression = .{ .identifier = "u32" };
     const callconv_c: zast.Expression = .{ .enum_literal = "c" };
 
-    // 1. comptime + noalias -> ConflictingParameterModifier across all emitters & Validation.
-    const conflict_params = [_]zast.FunctionDeclaration.Parameter{
-        .{
-            .name = "value",
-            .is_comptime = true,
-            .is_noalias = true,
-            .type_expression = word_type,
-        },
-        .{ .name = "value", .is_comptime = true, .is_noalias = true, .is_anytype = true },
-    };
-    for (conflict_params) |bad_param| {
-        const bad_fn: zast.FunctionDeclaration = .{ .parameters = &.{bad_param} };
-        try testing.expectError(error.ConflictingParameterModifier, bad_fn.validateParameters());
-
-        var raw_ctx = try zast.AstContext.init(allocator);
-        defer raw_ctx.deinit(allocator);
-        try testing.expectError(
-            error.ConflictingParameterModifier,
-            bad_param.emit(allocator, &raw_ctx),
-        );
-        try testing.expectError(
-            error.ConflictingParameterModifier,
-            bad_fn.emitType(allocator, &raw_ctx),
-        );
-        try helpers.expectUntouchedContext(&raw_ctx);
-        try expectNamedHeaderRejected(
-            &bad_fn,
-            error.ConflictingParameterModifier,
-            "parameters[0]",
-            "member(\"bad\") -> parameters[0]",
-        );
-    }
-
-    // 2. inline + callconv and extern + !T report exact diagnostic slot paths.
+    // inline + callconv and extern + !T report exact diagnostic slot paths.
     try expectNamedHeaderRejected(
         &.{ .modifier = .@"inline", .calling_convention = callconv_c },
         error.InvalidFunctionModifier,
@@ -1160,10 +1206,10 @@ test "modifier, !T, align, and callconv matrix matches Zig AstGen" {
     const align_16: zast.Expression = .{ .integer_literal = "16" };
     const callconv_c: zast.Expression = .{ .enum_literal = "c" };
     const named_param = [_]zast.FunctionDeclaration.Parameter{
-        .{ .name = "value", .type_expression = word_type },
+        .{ .name = "value", .type_spec = .{ .explicit = word_type } },
     };
     const unnamed_param = [_]zast.FunctionDeclaration.Parameter{
-        .{ .type_expression = word_type },
+        .{ .type_spec = .{ .explicit = word_type } },
     };
     const return_value: zast.Block = .{
         .statements = &.{.{ .return_value = .{ .identifier = "value" } }},
@@ -1375,9 +1421,9 @@ test "Builder.funcWithOptions formats extern libraries, noalias, !T, align, and 
         try builder.uint(0),
     );
     const inline_fn = try builder.funcWithOptions(&.{
-        try builder.param("T", type_id, .{ .is_comptime = true }),
-        try builder.param("src", src_type, .{ .is_noalias = true }),
-        try builder.param("dst", dst_type, .{ .is_noalias = true }),
+        try builder.param("T", type_id, .{ .qualifier = .@"comptime" }),
+        try builder.param("src", src_type, .{ .qualifier = .@"noalias" }),
+        try builder.param("dst", dst_type, .{ .qualifier = .@"noalias" }),
     }, elem_type, &.{
         try builder.stmtReturn(src_first),
     }, .{
@@ -1463,7 +1509,7 @@ fn modifierAllocationScenario(backing_allocator: std.mem.Allocator) !void {
     const word_type = try builder.identRaw("u32");
     const ptr_type = try builder.ptrType(word_type, .{ .is_const = true });
     const inline_fn = try builder.funcWithOptions(&.{
-        try builder.param("src", ptr_type, .{ .is_noalias = true }),
+        try builder.param("src", ptr_type, .{ .qualifier = .@"noalias" }),
         try builder.param("scale", word_type, .{}),
     }, word_type, &.{
         try builder.stmtReturn(try builder.binary(

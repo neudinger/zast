@@ -26,8 +26,11 @@ pub fn main(init: std.process.Init) !void {
     const state_type: zast.Expression = .{ .builtin_call = .{ .name = "@This" } };
     const value_type: zast.Expression = .{ .identifier = "u32" };
     const parameters = [_]zast.FunctionDeclaration.Parameter{
-        .{ .name = "self", .type_expression = .{ .pointer_type = .{ .child_type = &state_type } } },
-        .{ .name = "value", .type_expression = value_type },
+        .{
+            .name = "self",
+            .type_spec = .{ .explicit = .{ .pointer_type = .{ .child_type = &state_type } } },
+        },
+        .{ .name = "value", .type_spec = .{ .explicit = value_type } },
     };
     const self: zast.Expression = .{ .identifier = "self" };
     const value: zast.Expression = .{ .identifier = "value" };

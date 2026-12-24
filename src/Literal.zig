@@ -12,7 +12,7 @@
 //! `Builder.allocator()` or a caller-managed `std.heap.ArenaAllocator`) so descriptor
 //! allocations are released together after emission.
 //!
-//! `boolean`, `nullValue`, `undefinedValue`, and all `validate*` functions allocate nothing.
+//! `boolean`, `null_value`, `undefined_value`, and all `validate*` functions allocate nothing.
 //! Non-allocation validation errors use `errors.LiteralError` (aliased here as `Error`).
 //!
 //! ## Example
@@ -173,15 +173,11 @@ pub fn boolean(value: bool) Expression {
     return .{ .identifier = if (value) "true" else "false" };
 }
 
-/// Return a zero-allocation `null` expression.
-pub fn nullValue() Expression {
-    return .{ .identifier = "null" };
-}
+/// Zero-allocation `null` expression.
+pub const null_value: Expression = .{ .identifier = "null" };
 
-/// Return a zero-allocation `undefined` expression.
-pub fn undefinedValue() Expression {
-    return .{ .identifier = "undefined" };
-}
+/// Zero-allocation `undefined` expression.
+pub const undefined_value: Expression = .{ .identifier = "undefined" };
 
 /// Verify that `spelling` is a single valid Zig integer or float literal consuming all bytes.
 ///

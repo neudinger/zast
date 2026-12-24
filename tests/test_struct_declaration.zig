@@ -28,7 +28,7 @@ fn expectRendered(description: anytype, name: []const u8, expected_source: [:0]c
     try helpers.expectFormattedSource(allocator, expected_source, rendered);
 }
 
-test "struct initialization borrows members and selects pointer constness" {
+test "struct declaration borrows members and supports deferred assignment" {
     const allocator = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -37,19 +37,16 @@ test "struct initialization borrows members and selects pointer constness" {
         .name = "count",
         .type_expression = .{ .identifier = "u32" },
     } });
-    const fixed_structure = try zast.StructDeclaration.init(arena.allocator(), .automatic, members.items);
-    try std.testing.expect(@TypeOf(fixed_structure) == *const zast.StructDeclaration);
+    const fixed_structure: zast.StructDeclaration = .{ .members = members.items };
     try std.testing.expect(fixed_structure.members.ptr == members.items.ptr);
     members.items[0].field.name = "changed";
-    try expectRendered(fixed_structure, "Generated", "pub const Generated = struct { changed: u32, };");
+    try expectRendered(&fixed_structure, "Generated", "pub const Generated = struct { changed: u32, };");
 
-    const deferred_structure = try zast.StructDeclaration.init(arena.allocator(), .automatic, null);
-    try std.testing.expect(@TypeOf(deferred_structure) == *zast.StructDeclaration);
+    var deferred_structure: zast.StructDeclaration = .{};
     deferred_structure.members = members.items;
-    try expectRendered(deferred_structure, "Generated", "pub const Generated = struct { changed: u32, };");
-    const empty_structure = try zast.StructDeclaration.init(arena.allocator(), .automatic, &.{});
-    try std.testing.expect(@TypeOf(empty_structure) == *const zast.StructDeclaration);
-    try expectRendered(empty_structure, "Generated", "pub const Generated = struct {};");
+    try expectRendered(&deferred_structure, "Generated", "pub const Generated = struct { changed: u32, };");
+    const empty_structure: zast.StructDeclaration = .{};
+    try expectRendered(&empty_structure, "Generated", "pub const Generated = struct {};");
 }
 
 test "empty and zero through three named struct fields render correctly" {
@@ -77,7 +74,11 @@ test "struct fields compose slice and optional pointer types with defaults" {
     const declaration: zast.StructDeclaration = .{ .members = &.{
         .{ .field = .{
             .name = "message",
-            .type_expression = .{ .slice_type = .{ .child_type = &byte_type, .is_const = true } },
+            .type_expression = .{ .pointer_type = .{
+                .kind = .{ .slice = null },
+                .child_type = &byte_type,
+                .is_const = true,
+            } },
             .value = .{ .string_literal = "\"hello\"" },
         } },
         .{ .field = .{
@@ -182,7 +183,10 @@ test "emitType returns an unregistered struct expression for another construct" 
 
 test "struct errors are rejected before any AST writes even through borrowed aliases" {
     const allocator = std.testing.allocator;
-    var parameters = [_]zast.FunctionDeclaration.Parameter{.{ .name = "value", .type_expression = .{ .identifier = "u32" } }};
+    var parameters = [_]zast.FunctionDeclaration.Parameter{.{
+        .name = "value",
+        .type_spec = .{ .explicit = .{ .identifier = "u32" } },
+    }};
     const method: zast.FunctionDeclaration = .{ .parameters = &parameters };
     const invalid_structures = [_]zast.StructDeclaration{
         .{ .members = &.{.{ .field = .{ .name = "missing" } }} },
@@ -219,24 +223,30 @@ test "struct and field names support escaped Zig identifiers" {
 }
 
 fn allocationScenario(allocator: std.mem.Allocator) !void {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
     const value: zast.Expression = .{ .identifier = "value" };
     const amount: zast.Expression = .{ .identifier = "amount" };
-    const method = try zast.FunctionDeclaration.init(arena.allocator(), &[_]zast.FunctionDeclaration.Parameter{
-        .{ .name = "value", .type_expression = .{ .identifier = "u32" } },
-        .{ .name = "amount", .type_expression = .{ .identifier = "u5" } },
-    }, .{ .identifier = "u32" }, .{ .statements = &.{
-        .{ .declaration = .{ .name = "shifted", .declaration = .{ .value = .{ .shift_left = .{ .left = &value, .right = &amount } } } } },
-        .{ .declaration = .{ .name = "result", .declaration = .{ .value = .{ .identifier = "shifted" } } } },
-        .{ .return_value = .{ .identifier = "result" } },
-    } });
+    const method: zast.FunctionDeclaration = .{
+        .parameters = &.{
+            .{ .name = "value", .type_spec = .{ .explicit = .{ .identifier = "u32" } } },
+            .{ .name = "amount", .type_spec = .{ .explicit = .{ .identifier = "u5" } } },
+        },
+        .return_type = .{ .identifier = "u32" },
+        .body = .{ .statements = &.{
+            .{ .declaration = .{ .name = "shifted", .declaration = .{ .value = .{ .binary = .{
+                .operator = .shl,
+                .left = &value,
+                .right = &amount,
+            } } } } },
+            .{ .declaration = .{ .name = "result", .declaration = .{ .value = .{ .identifier = "shifted" } } } },
+            .{ .return_value = .{ .identifier = "result" } },
+        } },
+    };
     const members = [_]zast.StructDeclaration.Member{
         .{ .field = .{ .name = "answer", .type_expression = .{ .identifier = "u32" }, .value = .{ .integer_literal = "65" } } },
-        .{ .function = .{ .name = "shift", .declaration = method, .visibility = .public } },
+        .{ .function = .{ .name = "shift", .declaration = &method, .visibility = .public } },
     };
-    const declaration = try zast.StructDeclaration.init(arena.allocator(), .automatic, &members);
-    const rendered = try helpers.renderNamedDescription(allocator, declaration, "Reading", .public);
+    const declaration: zast.StructDeclaration = .{ .members = &members };
+    const rendered = try helpers.renderNamedDescription(allocator, &declaration, "Reading", .public);
     defer allocator.free(rendered);
 }
 
@@ -262,7 +272,7 @@ test "packed structs with explicit backing types match parser and container_decl
         .arguments = &.{.{ .identifier = "self" }},
     } };
     const as_raw: zast.FunctionDeclaration = .{
-        .parameters = &.{.{ .name = "self", .type_expression = this_type }},
+        .parameters = &.{.{ .name = "self", .type_spec = .{ .explicit = this_type } }},
         .return_type = wide_type,
         .body = .{ .statements = &.{.{ .return_value = bitcast_self }} },
     };

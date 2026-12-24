@@ -137,8 +137,8 @@ test "borrowed function types omit bodies and group before suffix expressions" {
     const invalid_body_type: zast.EnumDeclaration = .{ .backing_type = null, .non_exhaustive = true };
     const callback: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .type_expression = .{ .identifier = "u32" } },
-            .{ .type_expression = .{ .identifier = "bool" } },
+            .{ .type_spec = .{ .explicit = .{ .identifier = "u32" } } },
+            .{ .type_spec = .{ .explicit = .{ .identifier = "bool" } } },
         },
         .return_type = .{ .identifier = "u32" },
         .body = .{ .statements = &.{.{ .return_value = zast.Expression.fromType(&invalid_body_type) }} },
@@ -167,8 +167,8 @@ test "comptime parameters preserve modifiers and nested type nodes in multi-para
     } }} };
     const callback: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = "capacity", .is_comptime = true, .type_expression = .{ .identifier = "usize" } },
-            .{ .name = "options", .type_expression = zast.Expression.fromType(&options) },
+            .{ .name = "capacity", .qualifier = .@"comptime", .type_spec = .{ .explicit = .{ .identifier = "usize" } } },
+            .{ .name = "options", .type_spec = .{ .explicit = zast.Expression.fromType(&options) } },
         },
         .return_type = .{ .identifier = "type" },
     };
@@ -259,7 +259,7 @@ fn nestedTypeAllocationScenario(allocator: std.mem.Allocator) !void {
         .{ .field = .{ .name = "extra", .type_expression = .{ .identifier = "LocalAlias" }, .value = .{ .identifier = "undefined" } } },
     } };
     const factory: zast.FunctionDeclaration = .{
-        .parameters = &.{.{ .name = "capacity", .is_comptime = true, .type_expression = .{ .identifier = "usize" } }},
+        .parameters = &.{.{ .name = "capacity", .qualifier = .@"comptime", .type_spec = .{ .explicit = .{ .identifier = "usize" } } }},
         .return_type = .{ .identifier = "type" },
         .body = .{ .statements = &.{
             .{ .declaration = .{ .name = "Local", .declaration = .{ .value = zast.Expression.fromType(&local) } } },

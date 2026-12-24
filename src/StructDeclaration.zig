@@ -143,7 +143,6 @@ const std = @import("std");
 const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
-const InitResult = @import("InitResult.zig");
 const Expression = @import("Expression.zig").Expression;
 const Field = @import("Field.zig");
 const Declaration = @import("Declaration.zig");
@@ -215,51 +214,6 @@ layout: Layout = .automatic,
 backing_type: ?Expression = null,
 /// Borrowed ordered members. All fields must form one consecutive group.
 members: []const Member = &.{},
-
-/// Allocate a descriptor in a parent arena without emitting or validating syntax.
-///
-/// ### Ownership
-///
-/// `members` accepts literal `null` or a value coercible to `[]const Member`, including
-/// `&member_array`, `member_slice`, or `member_list.items`. Use explicitly typed arrays:
-/// `[_]StructDeclaration.Member`; `anytype` does not infer nonempty anonymous arrays.
-///
-/// - `null` returns `*StructDeclaration` so `members`, `layout`, or `backing_type`
-///   can be assigned later.
-/// - A supplied slice or array pointer, even empty, returns `*const StructDeclaration`.
-///
-/// Constness is shallow. Borrowed storage must survive emission without being
-/// freed or reallocated; `init` does not copy it. Only allocation can fail here.
-///
-/// ### Example
-///
-/// ```zig
-/// const struct_decl = try StructDeclaration.init(
-///     builder_allocator, .automatic, null,
-/// ); // *StructDeclaration, despite the const pointer binding
-/// struct_decl.members = &.{.{ .field = .{
-///     .name = "count", .type_expression = .{ .identifier = "u32" },
-/// } }};
-/// try struct_decl.emit(allocator, &context, "Counter", .private);
-/// ```
-///
-/// ### Expected output
-///
-/// ```zig
-/// const Counter = struct {
-///     count: u32,
-/// };
-/// ```
-pub fn init(
-    allocator: std.mem.Allocator,
-    layout: Layout,
-    members: anytype,
-) !InitResult.InitResult(Self, @TypeOf(members)) {
-    return InitResult.create(allocator, @TypeOf(members), Self{
-        .layout = layout,
-        .members = InitResult.sliceOrEmpty(Member, members),
-    });
-}
 
 /// Check backing-type layout, field types/grouping, and method headers/parameters.
 /// Recheck borrowed members at emission because aliases may have changed them.

@@ -283,13 +283,13 @@ fn baseNodeLayout(tag: Ast.Node.Tag) ?NodeLayout {
         .root => .{ .kind = .invalid },
         .identifier, .number_literal, .string_literal, .char_literal => .{ .kind = .none },
         .enum_literal, .anyframe_literal, .unreachable_literal, .error_value => .{ .kind = .none },
-        .@"try", .optional_type, .deref, .@"errdefer", .@"defer" => .{ .kind = .node },
+        .optional_type, .deref, .@"errdefer", .@"defer" => .{ .kind = .node },
         .@"suspend", .@"resume", .@"comptime", .@"nosuspend" => .{ .kind = .node },
         .@"return" => .{ .kind = .opt_node },
         .assign, .fn_decl, .array_type, .array_init_one, .error_union => .{
             .kind = .node_and_node,
         },
-        .@"orelse", .@"catch", .array_access, .if_simple, .while_simple => .{
+        .@"catch", .array_access, .if_simple, .while_simple => .{
             .kind = .node_and_node,
         },
         .for_simple, .slice_open, .switch_range, .container_field_align => .{
@@ -845,10 +845,13 @@ const Validator = struct {
                 try self.pushPath(.{ .indexed = .{ "parameters", index } });
                 defer self.popPath();
                 try self.checkName(.parameter, item.name.?);
-                if (item.type_expression) |type_expr| {
-                    try self.pushPath(.{ .slot = "type_expression" });
-                    defer self.popPath();
-                    slice_metrics.merge(try self.visitValue(type_expr, child_depth), 0);
+                switch (item.type_spec) {
+                    .explicit => |type_expr| {
+                        try self.pushPath(.{ .slot = "type_expression" });
+                        defer self.popPath();
+                        slice_metrics.merge(try self.visitValue(type_expr, child_depth), 0);
+                    },
+                    .@"anytype" => {},
                 }
             },
             Expression.InitializerField => {

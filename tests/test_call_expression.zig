@@ -134,7 +134,11 @@ test "calls preserve callee precedence and compose with suffix and prefix expres
     const empty_call: zast.Expression = .{ .call = .{ .callee = &read_function } };
     const read_call: zast.Expression = .{ .call = .{ .callee = &read_function, .arguments = &byte_arguments } };
     const shift_amount: zast.Expression = .{ .integer_literal = "1" };
-    const shifted_callee: zast.Expression = .{ .shift_left = .{ .left = &read_function, .right = &shift_amount } };
+    const shifted_callee: zast.Expression = .{ .binary = .{
+        .operator = .shl,
+        .left = &read_function,
+        .right = &shift_amount,
+    } };
     const method: zast.Expression = .{ .field_access = .{ .base = &empty_call, .name = "decode" } };
     const imported_namespace: zast.Expression = .{ .builtin_call = .{
         .name = "@import",
@@ -155,7 +159,10 @@ test "calls preserve callee precedence and compose with suffix and prefix expres
             .expression = .{ .call = .{ .callee = &shifted_callee, .arguments = &byte_arguments } },
             .source = "pub const Generated = (read << 1)(bytes);",
         },
-        .{ .expression = .{ .negate = &read_call }, .source = "pub const Generated = -read(bytes);" },
+        .{
+            .expression = .{ .unary = .{ .operator = .negation, .operand = &read_call } },
+            .source = "pub const Generated = -read(bytes);",
+        },
         .{
             .expression = .{ .field_access = .{ .base = &read_call, .name = "value" } },
             .source = "pub const Generated = read(bytes).value;",

@@ -196,7 +196,7 @@ test "expectConstructedAst validates parity and normalizes inline vs out-of-line
     const right_expr: zast.Expression = .{ .integer_literal = "3" };
     var shift_tree = try emitDeclarationTree(
         allocator,
-        .{ .value = .{ .shift_left = .{ .left = &left_expr, .right = &right_expr } } },
+        .{ .value = .{ .binary = .{ .operator = .shl, .left = &left_expr, .right = &right_expr } } },
         "mask",
     );
     defer shift_tree.deinit(allocator);

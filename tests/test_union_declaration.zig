@@ -27,7 +27,7 @@ fn expectRenderedUnion(declaration: *const zast.UnionDeclaration, expected_sourc
     try helpers.expectFormattedSource(allocator, expected_source, rendered);
 }
 
-test "union initializer borrows ArrayList fields through a const pointer" {
+test "union declaration borrows ArrayList fields" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const builder_allocator = arena.allocator();
@@ -37,26 +37,28 @@ test "union initializer borrows ArrayList fields through a const pointer" {
         .name = "number",
         .type_expression = .{ .identifier = "u32" },
     });
-    const union_decl = try zast.UnionDeclaration.init(builder_allocator, .inferred, union_fields.items);
-    try std.testing.expect(@TypeOf(union_decl) == *const zast.UnionDeclaration);
+    const union_decl: zast.UnionDeclaration = .{
+        .tag_type = .inferred,
+        .fields = union_fields.items,
+    };
     try std.testing.expect(union_decl.fields.ptr == union_fields.items.ptr);
 
     union_fields.items[0].name = "changed";
-    try expectRenderedUnion(union_decl, "pub const Generated = union(enum) { changed, number: u32, };");
+    try expectRenderedUnion(&union_decl, "pub const Generated = union(enum) { changed, number: u32, };");
 }
 
-test "union initializer borrows a fixed field array through a const pointer" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
+test "union declaration borrows a fixed field array" {
     const union_fields = [_]zast.Field{
         .{ .name = "none" },
         .{ .name = "number", .type_expression = .{ .identifier = "u32" } },
         .{ .name = "boolean", .type_expression = .{ .identifier = "bool" } },
     };
-    const union_decl = try zast.UnionDeclaration.init(arena.allocator(), .inferred, &union_fields);
-    try std.testing.expect(@TypeOf(union_decl) == *const zast.UnionDeclaration);
+    const union_decl: zast.UnionDeclaration = .{
+        .tag_type = .inferred,
+        .fields = &union_fields,
+    };
     try std.testing.expect(union_decl.fields.ptr == union_fields[0..].ptr);
-    try expectRenderedUnion(union_decl,
+    try expectRenderedUnion(&union_decl,
         \\pub const Generated = union(enum) {
         \\    none,
         \\    number: u32,
@@ -65,33 +67,21 @@ test "union initializer borrows a fixed field array through a const pointer" {
     );
 }
 
-test "null union fields return a mutable pointer for deferred assignment" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const union_decl = try zast.UnionDeclaration.init(arena.allocator(), .inferred, null);
-    try std.testing.expect(@TypeOf(union_decl) == *zast.UnionDeclaration);
+test "union declaration supports deferred field assignment" {
+    var union_decl: zast.UnionDeclaration = .{ .tag_type = .inferred };
     union_decl.fields = &.{
         .{ .name = "none" },
         .{ .name = "number", .type_expression = .{ .identifier = "u32" } },
     };
-    try expectRenderedUnion(union_decl, "pub const Generated = union(enum) { none, number: u32, };");
+    try expectRenderedUnion(&union_decl, "pub const Generated = union(enum) { none, number: u32, };");
 }
 
-test "empty union descriptions accept null and an empty field slice" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const mutable_union = try zast.UnionDeclaration.init(arena.allocator(), .inferred, null);
-    try std.testing.expect(@TypeOf(mutable_union) == *zast.UnionDeclaration);
-    try expectRenderedUnion(mutable_union, "pub const Generated = union(enum) {};");
-
-    const fixed_union = try zast.UnionDeclaration.init(arena.allocator(), .inferred, &.{});
-    try std.testing.expect(@TypeOf(fixed_union) == *const zast.UnionDeclaration);
-    try expectRenderedUnion(fixed_union, "pub const Generated = union(enum) {};");
+test "empty union descriptions render cleanly" {
+    const empty_union: zast.UnionDeclaration = .{ .tag_type = .inferred };
+    try expectRenderedUnion(&empty_union, "pub const Generated = union(enum) {};");
 }
 
 test "borrowed fields preserve all four union tag syntaxes" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
     const namespace_expression: zast.Expression = .{ .identifier = "tags" };
     const union_fields = [_]zast.Field{
         .{ .name = "none", .type_expression = .{ .identifier = "void" } },
@@ -110,20 +100,24 @@ test "borrowed fields preserve all four union tag syntaxes" {
         "pub const Generated = union(tags.Kind) { none: void, number: u32, };",
     };
     for (tag_types, expected_sources) |tag_type, expected_source| {
-        const union_decl = try zast.UnionDeclaration.init(arena.allocator(), tag_type, &union_fields);
-        try expectRenderedUnion(union_decl, expected_source);
+        const union_decl: zast.UnionDeclaration = .{
+            .tag_type = tag_type,
+            .fields = &union_fields,
+        };
+        try expectRenderedUnion(&union_decl, expected_source);
     }
 }
 
 test "untagged unions validate current borrowed fields before emitting any syntax" {
     const allocator = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
     var union_fields = [_]zast.Field{
         .{ .name = "number", .type_expression = .{ .identifier = "u32" } },
     };
-    const union_decl = try zast.UnionDeclaration.init(arena.allocator(), .untagged, &union_fields);
-    try expectRenderedUnion(union_decl, "pub const Generated = union { number: u32, };");
+    const union_decl: zast.UnionDeclaration = .{
+        .tag_type = .untagged,
+        .fields = &union_fields,
+    };
+    try expectRenderedUnion(&union_decl, "pub const Generated = union { number: u32, };");
 
     // A const declaration still borrows fields that another reference can change.
     union_fields[0].type_expression = null;

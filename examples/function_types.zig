@@ -20,8 +20,8 @@ pub fn main(init: std.process.Init) !void {
     const amount_type: zast.Expression = .{ .identifier = "u5" };
     const signature: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .type_expression = value_type },
-            .{ .type_expression = amount_type },
+            .{ .type_spec = .{ .explicit = value_type } },
+            .{ .type_spec = .{ .explicit = amount_type } },
         },
         .return_type = value_type,
     };
@@ -30,11 +30,12 @@ pub fn main(init: std.process.Init) !void {
     const amount: zast.Expression = .{ .identifier = "amount" };
     const shift: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = "value", .type_expression = value_type },
-            .{ .name = "amount", .type_expression = amount_type },
+            .{ .name = "value", .type_spec = .{ .explicit = value_type } },
+            .{ .name = "amount", .type_spec = .{ .explicit = amount_type } },
         },
         .return_type = value_type,
-        .body = .{ .statements = &.{.{ .return_value = .{ .shift_left = .{
+        .body = .{ .statements = &.{.{ .return_value = .{ .binary = .{
+            .operator = .shl,
             .left = &value,
             .right = &amount,
         } } }} },

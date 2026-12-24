@@ -25,14 +25,8 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !zast.AstConte
             .name = "ok",
         });
 
-        const enum_decl: *const zast.EnumDeclaration = try zast.EnumDeclaration.init(
-            builder_allocator,
-            null,
-            false,
-            enum_fields.items,
-        );
-
-        try context.emitChecked(allocator, enum_decl, "Status", .public);
+        const enum_decl: zast.EnumDeclaration = .{ .fields = enum_fields.items };
+        try context.emitChecked(allocator, &enum_decl, "Status", .public);
     }
 
     {
@@ -40,72 +34,52 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !zast.AstConte
             .{ .name = "unknown" },
             .{ .name = "ok" },
         };
-        const enum_decl: *const zast.EnumDeclaration = try zast.EnumDeclaration.init(
-            builder_allocator,
-            null,
-            false,
-            &enum_fields,
-        );
-
-        try context.emitChecked(allocator, enum_decl, "enumName0", .public);
+        const enum_decl: zast.EnumDeclaration = .{ .fields = &enum_fields };
+        try context.emitChecked(allocator, &enum_decl, "enumName0", .public);
     }
 
     {
         const literal_one: zast.Expression = .{ .integer_literal = "1" };
         const shift_amount: zast.Expression = .{ .integer_literal = "4" };
         const shifted_value: zast.Expression = .{
-            .shift_left = .{
+            .binary = .{
+                .operator = .shl,
                 .left = &literal_one,
                 .right = &shift_amount,
             },
         };
 
-        var enum_decl: *zast.EnumDeclaration = try zast.EnumDeclaration.init(
-            builder_allocator,
-            "i16",
-            false,
-            null,
-        );
-
-        // try enum_decl.add(builder_allocator, "negative", .{ .negate = &literal_one });
-        // try enum_decl.add(builder_allocator, "flag", shifted_value);
-        // try enum_decl.add(builder_allocator, "negative_flag", .{ .negate = &shifted_value });
-        enum_decl.fields = &.{
-            .{ .name = "negative", .value = .{ .negate = &literal_one } },
-            .{ .name = "flag", .value = shifted_value },
-            .{ .name = "negative_flag", .value = .{ .negate = &shifted_value } },
+        const enum_decl: zast.EnumDeclaration = .{
+            .backing_type = "i16",
+            .fields = &.{
+                .{
+                    .name = "negative",
+                    .value = .{ .unary = .{ .operator = .negation, .operand = &literal_one } },
+                },
+                .{ .name = "flag", .value = shifted_value },
+                .{
+                    .name = "negative_flag",
+                    .value = .{ .unary = .{ .operator = .negation, .operand = &shifted_value } },
+                },
+            },
         };
 
-        try context.emitChecked(allocator, enum_decl, "ComputedStatus", .public);
+        try context.emitChecked(allocator, &enum_decl, "ComputedStatus", .public);
     }
 
     {
-        const enum_decl: *const zast.EnumDeclaration = try zast.EnumDeclaration.init(
-            builder_allocator,
-            null,
-            false,
-            null,
-        );
-
-        try context.emitChecked(allocator, enum_decl, "enumName1", .public);
+        const enum_decl: zast.EnumDeclaration = .{};
+        try context.emitChecked(allocator, &enum_decl, "enumName1", .public);
     }
 
     {
-        var enum_decl: *zast.EnumDeclaration = try zast.EnumDeclaration.init(
-            builder_allocator,
-            null,
-            false,
-            null,
-        );
-
-        // try enum_decl.add(builder_allocator, "unknown", null);
-        // try enum_decl.add(builder_allocator, "ok", null);
-        enum_decl.fields = &.{
-            .{ .name = "unknown" },
-            .{ .name = "ok" },
+        const enum_decl: zast.EnumDeclaration = .{
+            .fields = &.{
+                .{ .name = "unknown" },
+                .{ .name = "ok" },
+            },
         };
-
-        try context.emitChecked(allocator, enum_decl, "enumName", .public);
+        try context.emitChecked(allocator, &enum_decl, "enumName", .public);
     }
 
     {
@@ -114,36 +88,34 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !zast.AstConte
             .{ .name = "number", .type_expression = .{ .identifier = "u32" } },
             .{ .name = "boolean", .type_expression = .{ .identifier = "bool" } },
         };
-        const union_decl = try zast.UnionDeclaration.init(builder_allocator, .inferred, &union_fields);
-
-        try context.emitChecked(allocator, union_decl, "Payload", .public);
+        const union_decl: zast.UnionDeclaration = .{
+            .tag_type = .inferred,
+            .fields = &union_fields,
+        };
+        try context.emitChecked(allocator, &union_decl, "Payload", .public);
     }
 
     for (schema.enums) |schema_enum| {
         if (schema_enum.is_union or schema_enum.underlying_type.base_type != .UByte)
             return error.UnsupportedEnum;
 
-        // No unnamed values remain when all 256 u8 values have names.
-        var enum_decl: *zast.EnumDeclaration = try zast.EnumDeclaration.init(
-            builder_allocator,
-            "u8",
-            schema_enum.values.len < 256,
-            null,
-        );
-
         var enum_fields: std.ArrayList(zast.Field) = .empty;
         defer enum_fields.deinit(allocator);
         for (schema_enum.values) |enum_value| {
             const value_spelling = try std.fmt.allocPrint(builder_allocator, "{d}", .{enum_value.value});
-            // try enum_decl.add(builder_allocator, enum_value.name, .{ .integer_literal = value_spelling });
             try enum_fields.append(
                 allocator,
                 .{ .name = enum_value.name, .value = .{ .integer_literal = value_spelling } },
             );
         }
-        enum_decl.fields = enum_fields.items;
+        // No unnamed values remain when all 256 u8 values have names.
+        const enum_decl: zast.EnumDeclaration = .{
+            .backing_type = "u8",
+            .non_exhaustive = schema_enum.values.len < 256,
+            .fields = enum_fields.items,
+        };
 
-        try context.emitChecked(allocator, enum_decl, schema_enum.name, .public);
+        try context.emitChecked(allocator, &enum_decl, schema_enum.name, .public);
     }
 
     for (schema.objects) |object| {
@@ -161,35 +133,27 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !zast.AstConte
                 .value = .{ .integer_literal = default_spelling },
             } });
         }
-        const method = try zast.FunctionDeclaration.init(
-            builder_allocator,
-            &.{},
-            .{ .identifier = "u32" },
-            .{ .statements = &.{.{ .return_value = .{ .integer_literal = "84" } }} },
-        );
+        const method: zast.FunctionDeclaration = .{
+            .return_type = .{ .identifier = "u32" },
+            .body = .{ .statements = &.{.{ .return_value = .{ .integer_literal = "84" } }} },
+        };
         try struct_members.append(builder_allocator, .{ .function = .{
             .name = "answerFunc",
-            .declaration = method,
+            .declaration = &method,
             .visibility = .public,
         } });
-        const struct_decl = try zast.StructDeclaration.init(
-            builder_allocator,
-            .automatic,
-            struct_members.items,
-        );
+        const struct_decl: zast.StructDeclaration = .{ .members = struct_members.items };
         const object_name = try zast.Identifier.escape(builder_allocator, object.name);
-        try context.emitChecked(allocator, struct_decl, object_name, .public);
+        try context.emitChecked(allocator, &struct_decl, object_name, .public);
     }
 
-    const function_decl = try zast.FunctionDeclaration.init(
-        builder_allocator,
-        &.{},
-        .{ .identifier = "u32" },
-        .{ .statements = &.{
+    const function_decl: zast.FunctionDeclaration = .{
+        .return_type = .{ .identifier = "u32" },
+        .body = .{ .statements = &.{
             .{ .return_value = .{ .integer_literal = "42" } },
         } },
-    );
-    try context.emitChecked(allocator, function_decl, "answer", .public);
+    };
+    try context.emitChecked(allocator, &function_decl, "answer", .public);
 
     std.debug.print("{s}\n", .{context.source.items});
     return context.finishOwned(allocator);

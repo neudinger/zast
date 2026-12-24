@@ -42,7 +42,11 @@ pub fn main(init: std.process.Init) !void {
         .value = .{ .identifier = "undefined" },
     } }} };
     const storage: zast.FunctionDeclaration = .{
-        .parameters = &.{.{ .name = "capacity", .is_comptime = true, .type_expression = .{ .identifier = "usize" } }},
+        .parameters = &.{.{
+            .name = "capacity",
+            .qualifier = .@"comptime",
+            .type_spec = .{ .explicit = .{ .identifier = "usize" } },
+        }},
         .return_type = .{ .identifier = "type" },
         .body = .{ .statements = &.{.{ .return_value = zast.Expression.fromType(&storage_type) }} },
     };

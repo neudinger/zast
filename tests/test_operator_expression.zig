@@ -2,9 +2,10 @@
 //!
 //! ## Coverage
 //!
-//! - Comptime-exhaustive tables for all 27 `BinaryOperator` and 5 `UnaryOperator`
+//! - Comptime-exhaustive tables for all 28 `BinaryOperator` and 6 `UnaryOperator`
 //!   variants, verifying precedence, AST layouts, token tags, and `%` remainder fidelity.
-//! - Legacy `.shift_left`, `.negate`, and `.address_of` parity with `.binary`/`.unary`.
+//! - Canonical `.binary` (`.shl`, `.@"orelse"`) and `.unary` (`.negation`, `.address_of`,
+//!   `.@"try"`) operator grouping and composition.
 //! - Precedence, associativity, comparison and bitwise left-grouping, unary stacking,
 //!   spacing hazards, suffix and `TypeExpr` boundaries, floor behavior, and `.grouped`.
 //! - All 4 `TypeExpr` annotation paths (`Declaration`, `Field`, `FunctionDeclaration.Parameter`,
@@ -68,6 +69,7 @@ const binary_cases = [_]struct {
     .{ .mul_wrap, "*%", .asterisk_percent, .mul_wrap, .multiplication },
     .{ .mul_sat, "*|", .asterisk_pipe, .mul_sat, .multiplication },
     .{ .merge_error_sets, "||", .pipe_pipe, .merge_error_sets, .multiplication },
+    .{ .@"orelse", "orelse", .keyword_orelse, .@"orelse", .bitwise },
 };
 
 const unary_cases = [_]struct { UnaryOperator, []const u8, Token.Tag, Ast.Node.Tag }{
@@ -76,6 +78,7 @@ const unary_cases = [_]struct { UnaryOperator, []const u8, Token.Tag, Ast.Node.T
     .{ .bool_not, "!", .bang, .bool_not },
     .{ .bit_not, "~", .tilde, .bit_not },
     .{ .address_of, "&", .ampersand, .address_of },
+    .{ .@"try", "try", .keyword_try, .@"try" },
 };
 
 // Shared leaf and type expressions reused across syntax, precedence, and allocation tests.
@@ -90,8 +93,13 @@ const four: Expression = .{ .integer_literal = "4" };
 const byte_type: Expression = .{ .identifier = "u8" };
 const int_type: Expression = .{ .identifier = "u32" };
 const optional_u32: Expression = .{ .optional_type = &int_type };
-const const_bytes: Expression = .{ .slice_type = .{ .child_type = &byte_type, .is_const = true } };
-const try_get_type: Expression = .{ .@"try" = ref(.{ .call = .{ .callee = ident("getType") } }) };
+const const_bytes: Expression = .{
+    .pointer_type = .{ .kind = .{ .slice = null }, .child_type = &byte_type, .is_const = true },
+};
+const try_get_type: Expression = .{ .unary = .{
+    .operator = .@"try",
+    .operand = ref(.{ .call = .{ .callee = ident("getType") } }),
+} };
 
 fn assertExhaustiveEnumTable(comptime EnumType: type, comptime entries: anytype) void {
     var seen: std.EnumSet(EnumType) = .{};
@@ -127,13 +135,6 @@ fn unary(comptime operator: UnaryOperator, comptime operand: *const Expression) 
 
 fn grouped(comptime operand: *const Expression) *const Expression {
     return ref(.{ .grouped = operand });
-}
-
-fn shift(
-    comptime left_expr: *const Expression,
-    comptime right_expr: *const Expression,
-) *const Expression {
-    return ref(.{ .shift_left = .{ .left = left_expr, .right = right_expr } });
 }
 
 fn emitNamedTree(allocator: Allocator, description: anytype, name: []const u8) !OwnedAst {
@@ -204,7 +205,7 @@ fn verifyOp(allocator: Allocator, expr: Expression, case: anytype, expected: []c
 test "binary operator table covers every Zig 0.17.0 operator and AST layout" {
     comptime {
         std.debug.assert(zast.BinaryOperator == Expression.BinaryOperator);
-        std.debug.assert(std.meta.tags(BinaryOperator).len == 27);
+        std.debug.assert(std.meta.tags(BinaryOperator).len == 28);
         assertExhaustiveEnumTable(BinaryOperator, binary_cases);
     }
 
@@ -252,7 +253,7 @@ test "binary operator table covers every Zig 0.17.0 operator and AST layout" {
 test "unary operator table covers every Zig 0.17.0 operator and AST layout" {
     comptime {
         std.debug.assert(zast.UnaryOperator == Expression.UnaryOperator);
-        std.debug.assert(std.meta.tags(UnaryOperator).len == 5);
+        std.debug.assert(std.meta.tags(UnaryOperator).len == 6);
         assertExhaustiveEnumTable(UnaryOperator, unary_cases);
     }
 
@@ -264,7 +265,8 @@ test "unary operator table covers every Zig 0.17.0 operator and AST layout" {
         const expr: Expression = .{ .unary = .{ .operator = case[0], .operand = &operand } };
         try testing.expectEqual(Expression.Precedence.prefix, expr.precedence());
 
-        const expected = try std.fmt.allocPrint(allocator, "{s}operand", .{case[1]});
+        const sep = if (case[0] == .@"try") " " else "";
+        const expected = try std.fmt.allocPrint(allocator, "{s}{s}operand", .{ case[1], sep });
         defer allocator.free(expected);
         var owned = try verifyOp(allocator, expr, case, expected);
         defer owned.deinit(allocator);
@@ -276,78 +278,43 @@ test "unary operator table covers every Zig 0.17.0 operator and AST layout" {
     }
 }
 
-test "legacy operator shorthands match general binary and unary emission" {
+test "canonical binary and unary operators compose with calls, types, and try" {
     const allocator = testing.allocator;
     const opt_error = comptime ref(.{ .optional_type = ident("ReadError") });
     const decode_call = comptime ref(.{ .call = .{ .callee = ident("decode") } });
-    const try_decode = comptime ref(.{ .@"try" = decode_call });
+    const try_decode = comptime unary(.@"try", decode_call);
     const count_ref = comptime ref(.{
         .field_access = .{ .base = ident("reading"), .name = "count" },
     });
     const options_init = comptime ref(.{ .struct_init = .{ .type_expression = ident("Options") } });
     const bytes_arg = [_]Expression{.{ .identifier = "bytes" }};
 
-    const parity_cases = [_]struct { Expression, Expression, []const u8 }{
+    const composition_cases = [_]struct { Expression, []const u8 }{
+        .{ unary(.negation, binary(.shl, &one, &four)).*, "-(1 << 4)" },
+        .{ binary(.shl, &lhs, binary(.shl, &mid, &rhs)).*, "lhs << (mid << rhs)" },
+        .{ binary(.shl, binary(.shl, &lhs, &mid), &rhs).*, "lhs << mid << rhs" },
         .{
-            .{ .negate = shift(&one, &four) },
-            unary(.negation, binary(.shl, &one, &four)).*,
-            "-(1 << 4)",
-        },
-        .{
-            shift(&lhs, shift(&mid, &rhs)).*,
-            binary(.shl, &lhs, binary(.shl, &mid, &rhs)).*,
-            "lhs << (mid << rhs)",
-        },
-        .{
-            shift(shift(&lhs, &mid), &rhs).*,
-            binary(.shl, binary(.shl, &lhs, &mid), &rhs).*,
-            "lhs << mid << rhs",
-        },
-        .{
-            .{ .call = .{ .callee = shift(ident("read"), &one), .arguments = &bytes_arg } },
             .{ .call = .{ .callee = binary(.shl, ident("read"), &one), .arguments = &bytes_arg } },
             "(read << 1)(bytes)",
         },
         .{
             .{ .error_union_type = .{
                 .error_set = opt_error,
-                .payload_type = shift(&byte_type, &four),
-            } },
-            .{ .error_union_type = .{
-                .error_set = opt_error,
                 .payload_type = binary(.shl, &byte_type, &four),
             } },
             "(?ReadError)!(u8 << 4)",
         },
-        .{ .{ .negate = try_decode }, unary(.negation, try_decode).*, "-try decode()" },
-        .{ .{ .address_of = count_ref }, unary(.address_of, count_ref).*, "&reading.count" },
-        .{ .{ .address_of = options_init }, unary(.address_of, options_init).*, "&(Options{})" },
+        .{ unary(.negation, try_decode).*, "-try decode()" },
+        .{ unary(.address_of, count_ref).*, "&reading.count" },
+        .{ unary(.address_of, options_init).*, "&(Options{})" },
     };
 
-    for (parity_cases) |case| {
-        const legacy_expr, const general_expr, const expected_expr = case;
-        errdefer std.debug.print("Parity case: {s}\n", .{expected_expr});
-        try testing.expectEqual(legacy_expr.precedence(), general_expr.precedence());
-
-        var legacy_owned = try emitValueTree(allocator, legacy_expr);
-        defer legacy_owned.deinit(allocator);
-        var general_owned = try emitValueTree(allocator, general_expr);
-        defer general_owned.deinit(allocator);
-
-        try expectGenerated(allocator, &legacy_owned.tree, expected_expr);
-        try expectGenerated(allocator, &general_owned.tree, expected_expr);
-        try testing.expectEqualSlices(
-            Token.Tag,
-            legacy_owned.tree.tokens.items(.tag),
-            general_owned.tree.tokens.items(.tag),
-        );
-        try helpers.compareNormalizedAst(allocator, &legacy_owned.tree, &general_owned.tree);
-
-        const legacy_rendered = try legacy_owned.renderAlloc(allocator);
-        defer allocator.free(legacy_rendered);
-        const general_rendered = try general_owned.renderAlloc(allocator);
-        defer allocator.free(general_rendered);
-        try testing.expectEqualStrings(legacy_rendered, general_rendered);
+    for (composition_cases) |case| {
+        const expr, const expected_expr = case;
+        errdefer std.debug.print("Composition case: {s}\n", .{expected_expr});
+        var owned = try emitValueTree(allocator, expr);
+        defer owned.deinit(allocator);
+        try expectGenerated(allocator, &owned.tree, expected_expr);
     }
 }
 
@@ -476,7 +443,7 @@ test "unary stacking, spacing hazards, suffix, type-prefix, floor, and grouping"
         .{ .{ .optional_type = neg_val }, "?(-val)" },
         .{ .{ .array_type = .{ .length = &four, .child_type = not_item } }, "[4](!ItemType)" },
         .{ .{ .pointer_type = .{ .child_type = not_item } }, "*(!ItemType)" },
-        .{ .{ .slice_type = .{ .child_type = not_item } }, "[](!ItemType)" },
+        .{ .{ .pointer_type = .{ .kind = .{ .slice = null }, .child_type = not_item } }, "[](!ItemType)" },
         .{ .{ .struct_init = .{ .type_expression = addr_item } }, "(&ItemType){}" },
         .{
             .{ .array_init = .{ .type_expression = addr_item, .elements = &.{one} } },
@@ -636,14 +603,14 @@ test "TypeExpr annotation paths group lower-precedence operators and preserve no
         .{
             "accept",
             false,
-            &.{.{ .name = "value", .type_expression = merged_errors }},
+            &.{.{ .name = "value", .type_spec = .{ .explicit = merged_errors } }},
             "pub fn accept(value: (First || Second)) void {}",
             &.{.{ .merge_error_sets, true }},
         },
         .{
             "Accept",
             true,
-            &.{.{ .type_expression = merged_errors }},
+            &.{.{ .type_spec = .{ .explicit = merged_errors } }},
             "pub const Accept = fn ((First || Second)) void;",
             &.{.{ .merge_error_sets, true }},
         },
@@ -651,9 +618,9 @@ test "TypeExpr annotation paths group lower-precedence operators and preserve no
             "acceptNormal",
             false,
             &.{
-                .{ .name = "result", .type_expression = error_union_u32 },
-                .{ .name = "maybe", .type_expression = optional_u32 },
-                .{ .name = "bytes", .type_expression = const_bytes },
+                .{ .name = "result", .type_spec = .{ .explicit = error_union_u32 } },
+                .{ .name = "maybe", .type_spec = .{ .explicit = optional_u32 } },
+                .{ .name = "bytes", .type_spec = .{ .explicit = const_bytes } },
             },
             "pub fn acceptNormal(result: ErrorSet!u32, maybe: ?u32, bytes: []const u8) void {}",
             &.{
@@ -778,21 +745,20 @@ test "Expression.Precedence ordering is strictly monotonic across all thirteen t
         .{ binary(.bool_and, &lhs, &rhs).*, .bool_and },
         .{ binary(.equal_equal, &lhs, &rhs).*, .comparison },
         .{ binary(.bit_and, &lhs, &rhs).*, .bitwise },
+        .{ binary(.@"orelse", &lhs, &rhs).*, .bitwise },
         .{ binary(.shl, &lhs, &rhs).*, .shift },
-        .{ .{ .shift_left = .{ .left = &lhs, .right = &rhs } }, .shift },
         .{ binary(.add, &lhs, &rhs).*, .addition },
         .{ binary(.mul, &lhs, &rhs).*, .multiplication },
         .{ binary(.merge_error_sets, &lhs, &rhs).*, .multiplication },
         .{ .{ .struct_init = .{ .type_expression = &lhs } }, .initializer },
         .{ .{ .array_init = .{ .type_expression = &lhs } }, .initializer },
         .{ unary(.negation, &lhs).*, .prefix },
-        .{ .{ .negate = &lhs }, .prefix },
-        .{ .{ .address_of = &lhs }, .prefix },
-        .{ .{ .@"try" = &lhs }, .prefix },
+        .{ unary(.address_of, &lhs).*, .prefix },
+        .{ unary(.@"try", &lhs).*, .prefix },
         .{ .{ .optional_type = &lhs }, .type_prefix },
         .{ .{ .array_type = .{ .length = &one, .child_type = &lhs } }, .type_prefix },
         .{ .{ .pointer_type = .{ .child_type = &lhs } }, .type_prefix },
-        .{ .{ .slice_type = .{ .child_type = &lhs } }, .type_prefix },
+        .{ .{ .pointer_type = .{ .kind = .{ .slice = null }, .child_type = &lhs } }, .type_prefix },
         .{ .{ .error_union_type = .{ .error_set = &lhs, .payload_type = &rhs } }, .type_prefix },
         .{ Expression.fromType(&empty_struct), .type_prefix },
         .{ .{ .field_access = .{ .base = &lhs, .name = "value" } }, .suffix },

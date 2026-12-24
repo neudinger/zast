@@ -29,7 +29,9 @@ pub fn main(init: std.process.Init) !void {
     const get_count: zast.FunctionDeclaration = .{
         .parameters = &.{.{
             .name = "self",
-            .type_expression = .{ .pointer_type = .{ .child_type = &counter_type, .is_const = true } },
+            .type_spec = .{ .explicit = .{
+                .pointer_type = .{ .child_type = &counter_type, .is_const = true },
+            } },
         }},
         .return_type = .{ .identifier = "u32" },
         .body = .{ .statements = &.{.{ .return_value = .{

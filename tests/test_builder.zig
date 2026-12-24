@@ -275,8 +275,8 @@ test "Literal handles wide ints, signed minInt, bigint strings, strings, chars, 
     // Zero-allocation primitive literals.
     try testing.expectEqualStrings("true", Literal.boolean(true).identifier);
     try testing.expectEqualStrings("false", Literal.boolean(false).identifier);
-    try testing.expectEqualStrings("null", Literal.nullValue().identifier);
-    try testing.expectEqualStrings("undefined", Literal.undefinedValue().identifier);
+    try testing.expectEqualStrings("null", Literal.null_value.identifier);
+    try testing.expectEqualStrings("undefined", Literal.undefined_value.identifier);
 
     // Validators accept legal forms and reject malformed tokens.
     try Literal.validateNumberLiteral("3.14e-2");
@@ -462,7 +462,7 @@ fn buildDynamicFunctionInLoop(
 
     const slice_in = try builder.sliceType(field_ty, .{ .is_const = true });
     var temp_params = [_]zast.FunctionDeclaration.Parameter{
-        try builder.param("Field", type_ty, .{ .is_comptime = true }),
+        try builder.param("Field", type_ty, .{ .qualifier = .@"comptime" }),
         try builder.param("input", slice_in, .{}),
     };
     const result = try builder.func(&temp_params, field_ty, stmts.items);
@@ -597,7 +597,7 @@ test "Builder constructs types, operators, access, control flow, and declaration
     const kitchen_fn = try builder.func(&.{
         try builder.param("items", items_ty, .{}),
         try builder.param("maybe_out", opt_ptr_ty, .{}),
-        try builder.param("reader", null, .{ .is_anytype = true }),
+        try builder.param("reader", null, .{}),
         try builder.param("_", usize_ty, .{}),
     }, ret_ty, &.{
         try builder.stmtDecl(.variable, "total", usize_ty, zero),
@@ -773,7 +773,7 @@ fn buildFromMutableStackBuffers(builder: *Builder) !struct {
         .{ .block = &stack_nested_block },
     };
     var stack_params = [_]zast.FunctionDeclaration.Parameter{
-        .{ .name = &param_buf, .type_expression = stack_type },
+        .{ .name = &param_buf, .type_spec = .{ .explicit = stack_type } },
     };
 
     const copied_fn = try builder.func(&stack_params, &stack_type, &stack_body_stmts);
@@ -819,7 +819,7 @@ fn buildFromMutableStackBuffers(builder: *Builder) !struct {
     stack_inner_stmts[0] = .{ .@"continue" = .{} };
     stack_nested_block = .{ .statements = &.{} };
     stack_body_stmts[0] = .{ .@"continue" = .{} };
-    stack_params[0] = .{ .name = "CLOBBER", .type_expression = null, .is_anytype = true };
+    stack_params[0] = .{ .name = "CLOBBER", .type_spec = .@"anytype" };
     stack_decl = .{ .kind = .variable, .value = .{ .integer_literal = "0" } };
     stack_members[0] = .{ .field = .{ .name = "CLOBBER" } };
     stack_union_fields[0] = .{ .name = "CLOBBER" };
@@ -882,12 +882,16 @@ test "Builder aggregate constructors validate supplied identifier spellings" {
     for ([_][]const u8{ "a-b", "const", "u32", "a; b" }) |bad_param| {
         try testing.expectError(
             error.InvalidIdentifier,
-            builder.func(&.{.{ .name = bad_param, .type_expression = u32_ty.* }}, null, &.{}),
+            builder.func(
+                &.{.{ .name = bad_param, .type_spec = .{ .explicit = u32_ty.* } }},
+                null,
+                &.{},
+            ),
         );
     }
     try testing.expectError(
         error.EmptyIdentifier,
-        builder.func(&.{.{ .name = "", .type_expression = u32_ty.* }}, null, &.{}),
+        builder.func(&.{.{ .name = "", .type_spec = .{ .explicit = u32_ty.* } }}, null, &.{}),
     );
 
     // Raw statement declaration and capture validation in block / func.

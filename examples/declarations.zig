@@ -22,7 +22,8 @@ const printDeclaration = @import("support.zig").printDeclaration;
 pub fn main(init: std.process.Init) !void {
     const integer_type: zast.Expression = .{ .identifier = "u32" };
     const byte_type: zast.Expression = .{ .identifier = "u8" };
-    const text_type: zast.Expression = .{ .slice_type = .{
+    const text_type: zast.Expression = .{ .pointer_type = .{
+        .kind = .{ .slice = null },
         .child_type = &byte_type,
         .is_const = true,
     } };
@@ -64,7 +65,7 @@ pub fn main(init: std.process.Init) !void {
         // The binding is const, but *u32 still allows updating counter.
         .{ .name = "counter_pointer", .visibility = .private, .description = .{
             .type_expression = .{ .pointer_type = .{ .child_type = &integer_type } },
-            .value = .{ .address_of = &counter_reference },
+            .value = .{ .unary = .{ .operator = .address_of, .operand = &counter_reference } },
         } },
     };
     for (declarations) |declaration| {

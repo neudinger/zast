@@ -23,10 +23,8 @@ const helpers = @import("helpers.zig");
 
 fn expectRenderedFields(fields: []const zast.Field, expected_source: [:0]const u8) !void {
     const allocator = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const union_decl = try zast.UnionDeclaration.init(arena.allocator(), .inferred, fields);
-    const rendered = try helpers.renderDescription(allocator, union_decl);
+    const union_decl: zast.UnionDeclaration = .{ .tag_type = .inferred, .fields = fields };
+    const rendered = try helpers.renderDescription(allocator, &union_decl);
     defer allocator.free(rendered);
     try helpers.expectFormattedSource(allocator, expected_source, rendered);
 }
@@ -158,7 +156,9 @@ test "address-of links the ampersand token to the referenced field expression" {
     const field_reference: zast.Expression = .{
         .field_access = .{ .base = &object_reference, .name = "count" },
     };
-    const field_address: zast.Expression = .{ .address_of = &field_reference };
+    const field_address: zast.Expression = .{
+        .unary = .{ .operator = .address_of, .operand = &field_reference },
+    };
     const address_node = try field_address.emit(allocator, &context);
     const address_index = @backingInt(address_node);
     try std.testing.expectEqual(.address_of, context.nodes.items(.tag)[address_index]);
@@ -179,7 +179,9 @@ fn pointerAllocationScenario(allocator: std.mem.Allocator) !void {
     const optional_pointer: zast.Expression = .{ .optional_type = &pointer_type };
     _ = try optional_pointer.emit(allocator, &context);
     const counter_reference: zast.Expression = .{ .identifier = "counter" };
-    const counter_address: zast.Expression = .{ .address_of = &counter_reference };
+    const counter_address: zast.Expression = .{
+        .unary = .{ .operator = .address_of, .operand = &counter_reference },
+    };
     _ = try counter_address.emit(allocator, &context);
 }
 
@@ -200,7 +202,9 @@ test "arrays support lengths, sentinels, nested types, and computed lengths" {
     const length: zast.Expression = .{ .integer_literal = "4" };
     const zero: zast.Expression = .{ .integer_literal = "0" };
     const single: zast.Expression = .{ .integer_literal = "1" };
-    const computed_length: zast.Expression = .{ .shift_left = .{ .left = &single, .right = &length } };
+    const computed_length: zast.Expression = .{
+        .binary = .{ .operator = .shl, .left = &single, .right = &length },
+    };
     const terminated_array: zast.Expression = .{
         .array_type = .{ .length = &length, .child_type = &byte_type, .sentinel = &zero },
     };
@@ -259,9 +263,9 @@ test "pointer and slice forms support every const volatile allowzero combination
                         .alignment = if (has_alignment) &alignment else null,
                     },
                 } else .{
-                    .slice_type = .{
+                    .pointer_type = .{
+                        .kind = .{ .slice = if (form_index == 5) &sentinel else null },
                         .child_type = &byte_type,
-                        .sentinel = if (form_index == 5) &sentinel else null,
                         .is_const = is_const,
                         .is_volatile = is_volatile,
                         .is_allowzero = is_allowzero,
@@ -404,12 +408,16 @@ test "error unions preserve prefix payload and left operand grouping" {
     const errors: zast.Expression = .{ .identifier = "ReadError" };
     const inline_errors: zast.Expression = .{ .error_set_type = &.{ "InvalidData", "Truncated" } };
     const empty_errors: zast.Expression = .{ .error_set_type = &.{} };
-    const byte_slice: zast.Expression = .{ .slice_type = .{ .child_type = &byte_type, .is_const = true } };
+    const byte_slice: zast.Expression = .{
+        .pointer_type = .{ .kind = .{ .slice = null }, .child_type = &byte_type, .is_const = true },
+    };
     const optional_slice: zast.Expression = .{ .optional_type = &byte_slice };
     const result_type: zast.Expression = .{ .error_union_type = .{ .error_set = &errors, .payload_type = &byte_slice } };
     const optional_errors: zast.Expression = .{ .optional_type = &errors };
     const shift_amount: zast.Expression = .{ .integer_literal = "4" };
-    const shifted_payload: zast.Expression = .{ .shift_left = .{ .left = &byte_type, .right = &shift_amount } };
+    const shifted_payload: zast.Expression = .{
+        .binary = .{ .operator = .shl, .left = &byte_type, .right = &shift_amount },
+    };
     const examples = [_]struct {
         expression: zast.Expression,
         source: [:0]const u8,
@@ -494,7 +502,11 @@ fn compoundTypeAllocationScenario(allocator: std.mem.Allocator) !void {
         },
     };
     const pointer_slice: zast.Expression = .{
-        .slice_type = .{ .child_type = &pointer_type, .sentinel = &zero, .alignment = &length },
+        .pointer_type = .{
+            .kind = .{ .slice = &zero },
+            .child_type = &pointer_type,
+            .alignment = &length,
+        },
     };
     const errors: zast.Expression = .{ .error_set_type = &.{ "InvalidData", "@\"error\"" } };
     const declaration: zast.Declaration = .{

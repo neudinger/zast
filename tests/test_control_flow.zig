@@ -435,7 +435,7 @@ test "value if expressions group safely across operators, suffixes, nesting, and
             .source = "pub const Generated = !(if (cond) left else right);",
         },
         .{
-            .expression = .{ .@"try" = simple_if },
+            .expression = unr(.@"try", simple_if).*,
             .source = "pub const Generated = try (if (cond) left else right);",
         },
         .{
@@ -495,7 +495,7 @@ test "value if expressions group safely across operators, suffixes, nesting, and
     try expectNamed(
         allocator,
         FunctionDeclaration{
-            .parameters = &.{.{ .name = "arg", .type_expression = simple_if.* }},
+            .parameters = &.{.{ .name = "arg", .type_spec = .{ .explicit = simple_if.* } }},
             .return_type = simple_if.*,
         },
         "choose",

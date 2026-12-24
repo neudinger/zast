@@ -54,7 +54,6 @@ const std = @import("std");
 const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
-const InitResult = @import("InitResult.zig");
 const Container = @import("Container.zig");
 const Declaration = @import("Declaration.zig");
 
@@ -64,7 +63,6 @@ const Expression = @import("Expression.zig").Expression;
 const Visibility = Declaration.Visibility;
 /// Shared field description; union payload types use `type_expression`.
 const Field = @import("Field.zig");
-/// This file's struct type; allocated descriptors are returned by `init`.
 const Self = @This();
 
 /// Select one of the four supported union headers.
@@ -134,61 +132,6 @@ tag_type: TagType,
 /// through a mutable descriptor. Leave `value` null: these fields declare payload
 /// types, not payload values. Other field combinations are left to Zig.
 fields: []const Field = &.{},
-
-/// Allocate a union descriptor without emitting or validating any Zig syntax.
-///
-/// ### Ownership
-///
-/// Supply a parent arena's allocator; only the descriptor is allocated here.
-/// `fields` accepts literal `null` or a value coercible to `[]const Field`,
-/// such as `&field_array`, `field_slice`, or `field_list.items`. No copy is made:
-/// do not free or reallocate the backing field storage before emission finishes.
-/// Declare supplied arrays as `[_]Field`; `anytype` does not infer that
-/// element type for a nonempty anonymous `&.{ ... }` argument.
-///
-/// - Literal `null` creates an empty mutable `*UnionDeclaration`; assign `.fields` later.
-/// - A field slice or array pointer, even empty, returns a `*const UnionDeclaration`.
-///
-/// This is shallow constness: another alias can still change the borrowed data.
-/// The descriptor has no per-declaration `deinit`.
-///
-/// ### Errors
-///
-/// Untagged union fields require explicit payload types. `emit`/`emitType` report
-/// `MissingFieldType` for violations; `init` itself reports only allocation
-/// failure. Other validity checks, such as tag compatibility, remain with Zig.
-///
-/// ### Example
-///
-/// ```zig
-/// const raw_union = try UnionDeclaration.init(
-///     builder_allocator, .untagged, null,
-/// ); // *UnionDeclaration, even though the pointer binding is const
-/// raw_union.fields = &.{
-///     .{ .name = "number", .type_expression = .{ .identifier = "u32" } },
-///     .{ .name = "boolean", .type_expression = .{ .identifier = "bool" } },
-/// };
-/// try raw_union.emit(allocator, &context, "RawPayload", .private);
-/// ```
-///
-/// ### Expected output
-///
-/// ```zig
-/// const RawPayload = union {
-///     number: u32,
-///     boolean: bool,
-/// };
-/// ```
-pub fn init(
-    allocator: std.mem.Allocator,
-    tag_type: TagType,
-    fields: anytype,
-) !InitResult.InitResult(Self, @TypeOf(fields)) {
-    return InitResult.create(allocator, @TypeOf(fields), Self{
-        .tag_type = tag_type,
-        .fields = InitResult.sliceOrEmpty(Field, fields),
-    });
-}
 
 /// Reject untagged union fields without an explicit payload type.
 /// Tagged unions allow implicit void fields. Check again at emission because

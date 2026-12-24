@@ -24,8 +24,12 @@ pub fn main(init: std.process.Init) !void {
     const value: zast.Expression = .{ .identifier = "value" };
     const function: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = "Value", .is_comptime = true, .type_expression = .{ .identifier = "type" } },
-            .{ .name = "value", .type_expression = result_type },
+            .{
+                .name = "Value",
+                .qualifier = .@"comptime",
+                .type_spec = .{ .explicit = .{ .identifier = "type" } },
+            },
+            .{ .name = "value", .type_spec = .{ .explicit = result_type } },
         },
         .return_type = result_type,
         .body = .{ .statements = &.{
@@ -36,7 +40,7 @@ pub fn main(init: std.process.Init) !void {
             } } },
             .{ .assignment = .{
                 .target = .{ .identifier = "result" },
-                .value = .{ .@"try" = &value },
+                .value = .{ .unary = .{ .operator = .@"try", .operand = &value } },
             } },
             .{ .return_value = .{ .identifier = "result" } },
         } },
