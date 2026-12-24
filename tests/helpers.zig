@@ -224,9 +224,7 @@ pub fn expectValidationRejected(
     const info = diag orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(expected_code, info.code);
     try std.testing.expect(info.detail.len > 0);
-    const rendered_path = try info.formatPathAlloc(allocator);
-    defer allocator.free(rendered_path);
-    try std.testing.expectEqualStrings(expected_path, rendered_path);
+    try std.testing.expectEqualStrings(expected_path, info.path);
 }
 
 /// Assert that `AstContext.emitChecked` rejects `description` with `expected_error`,

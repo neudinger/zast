@@ -6,9 +6,8 @@
 //!
 //! ## Ownership and errors
 //!
-//! `Diagnostic` owns all memory it references, including cloned `path` slices,
-//! cloned string payloads inside `PathSegment` variants, and `detail`. Callers
-//! may release descriptor arenas immediately after validation and retain the
+//! `Diagnostic` owns its formatted `path` and `detail` strings. Callers may
+//! release descriptor arenas immediately after validation and retain the
 //! `Diagnostic` until calling `deinit(allocator)` with the same allocator.
 //!
 //! Allocation failures (`error.OutOfMemory`) always propagate directly and are
@@ -23,32 +22,26 @@
 //! const std = @import("std");
 //! const Diagnostics = @import("zast").Diagnostics;
 //!
-//! test "format a validation diagnostic path" {
+//! test "format a validation diagnostic" {
 //!     const allocator = std.testing.allocator;
 //!     var diag = try Diagnostics.Diagnostic.init(
 //!         allocator,
 //!         .invalid_identifier,
-//!         &.{
-//!             .{ .declaration = "evaluate" },
-//!             .{ .statement = 2 },
-//!             .{ .slot = "binary.right" },
-//!         },
+//!         "declaration(\"evaluate\") -> statements[2] -> binary.right",
 //!         "invalid identifier spelling",
 //!     );
 //!     defer diag.deinit(allocator);
 //!
-//!     const path_text = try diag.formatPathAlloc(allocator);
-//!     defer allocator.free(path_text);
 //!     try std.testing.expectEqualStrings(
 //!         "declaration(\"evaluate\") -> statements[2] -> binary.right",
-//!         path_text,
+//!         diag.path,
 //!     );
 //! }
 //! ```
 //!
 //! ### Expected result
 //!
-//! No text is printed. `path_text` equals
+//! No text is printed. `diag.path` equals
 //! `declaration("evaluate") -> statements[2] -> binary.right`.
 
 const std = @import("std");
@@ -85,156 +78,56 @@ pub const Code = enum {
     invalid_ast_invariant,
 };
 
-/// One step along a descriptor graph path from the validated root to a failing site.
-///
-/// String payloads are borrowed when constructing slices for `Diagnostic.init` and
-/// deep-cloned inside an owned `Diagnostic`.
-pub const PathSegment = union(enum) {
-    /// Named top-level or nested declaration (formats as `declaration("name")`).
-    declaration: []const u8,
-    /// Named struct member (formats as `member("name")`).
-    member: []const u8,
-    /// Positional index in `StructDeclaration.members` (formats as `members[i]`).
-    member_index: usize,
-    /// Named container or initializer field (formats as `field("name")`).
-    field: []const u8,
-    /// Positional index in `fields` (formats as `fields[i]`).
-    field_index: usize,
-    /// Positional index in `FunctionDeclaration.parameters` (formats as `parameters[i]`).
-    parameter: usize,
-    /// Positional index in `Block.statements` (formats as `statements[i]`).
-    statement: usize,
-    /// Positional index in call or builtin `arguments` (formats as `arguments[i]`).
-    argument: usize,
-    /// Positional index in `array_init.elements` (formats as `elements[i]`).
-    element: usize,
-    /// Positional index in `ControlFlow.For.inputs` (formats as `inputs[i]`).
-    for_input: usize,
-    /// Positional index in `ControlFlow.For.captures` (formats as `captures[i]`).
-    for_capture: usize,
-    /// Positional index in `Expression.error_set_type` (formats as `error_set[i]`).
-    error_name: usize,
-    /// Positional index in `ControlFlow.Switch.prongs` (formats as `prongs[i]`).
-    switch_prong: usize,
-    /// Positional index in `ControlFlow.SwitchProng.items` (formats as `items[i]`).
-    switch_item: usize,
-    /// Named structural child slot (for example `binary.right` or `return_type`).
-    slot: []const u8,
-
-    /// Format this segment for human-readable diagnostic paths via `{f}`.
-    pub fn format(self: PathSegment, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        switch (self) {
-            inline .declaration, .member, .field => |name, tag| try writer.print(
-                @tagName(tag) ++ "(\"{f}\")",
-                .{std.zig.fmtString(name)},
-            ),
-            .slot => |name| try writer.writeAll(name),
-            inline else => |index, tag| try writer.print(
-                comptime indexPrefix(tag) ++ "[{d}]",
-                .{index},
-            ),
-        }
-    }
-
-    fn indexPrefix(comptime tag: std.meta.Tag(PathSegment)) []const u8 {
-        return switch (tag) {
-            .member_index => "members",
-            .field_index => "fields",
-            .for_input => "inputs",
-            .for_capture => "captures",
-            .error_name => "error_set",
-            .switch_prong => "prongs",
-            .switch_item => "items",
-            else => @tagName(tag) ++ "s",
-        };
-    }
-
-    fn clone(self: PathSegment, allocator: Allocator) Allocator.Error!PathSegment {
-        return switch (self) {
-            inline .declaration, .member, .field, .slot => |text, tag| @unionInit(
-                PathSegment,
-                @tagName(tag),
-                try allocator.dupe(u8, text),
-            ),
-            else => self,
-        };
-    }
-
-    fn deinit(self: PathSegment, allocator: Allocator) void {
-        switch (self) {
-            .declaration, .member, .field, .slot => |text| allocator.free(text),
-            else => {},
-        }
-    }
-};
-
 /// Self-contained diagnostic produced when validation or checked emission fails.
 ///
-/// Owns `path`, every string inside `path`, and `detail`. Release with
-/// `deinit(allocator)` using the allocator that created it.
+/// Owns `path` and `detail`. Release with `deinit(allocator)` using the allocator
+/// that created it.
 pub const Diagnostic = struct {
     /// Machine-readable diagnostic category.
     code: Code,
-    /// Ordered descriptor path from the validated root to the failing site.
-    path: []const PathSegment,
+    /// Formatted descriptor path from the validated root to the failing site.
+    path: []const u8,
     /// Human-readable description of why validation failed.
     detail: []const u8,
 
-    /// Allocate a self-contained `Diagnostic` by cloning `path`, its strings, and `detail`.
+    /// Allocate a self-contained `Diagnostic` by cloning `path` and `detail`.
     ///
     /// Leaves no allocations behind on `error.OutOfMemory`. Free the returned
     /// diagnostic with `deinit(allocator)`.
     pub fn init(
         allocator: Allocator,
         code: Code,
-        path: []const PathSegment,
+        path: []const u8,
         detail: []const u8,
     ) Allocator.Error!Diagnostic {
-        const owned_path = try allocator.alloc(PathSegment, path.len);
-        var cloned_count: usize = 0;
-        errdefer {
-            for (owned_path[0..cloned_count]) |segment| segment.deinit(allocator);
-            allocator.free(owned_path);
-        }
-        for (path, owned_path) |segment, *slot| {
-            slot.* = try segment.clone(allocator);
-            cloned_count += 1;
-        }
+        const owned_path = try allocator.dupe(u8, path);
+        errdefer allocator.free(owned_path);
+        return initOwned(allocator, code, owned_path, detail);
+    }
+
+    /// Construct a `Diagnostic` taking ownership of `owned_path` on success and cloning `detail`.
+    pub fn initOwned(
+        allocator: Allocator,
+        code: Code,
+        owned_path: []const u8,
+        detail: []const u8,
+    ) Allocator.Error!Diagnostic {
         return .{ .code = code, .path = owned_path, .detail = try allocator.dupe(u8, detail) };
     }
 
-    /// Release all path segments, cloned strings, and `detail` with `allocator`.
+    /// Release `path` and `detail` with `allocator`.
     ///
     /// Call at most once; invalidates `self.* = undefined`.
     pub fn deinit(self: *Diagnostic, allocator: Allocator) void {
-        for (self.path) |segment| segment.deinit(allocator);
         allocator.free(self.path);
         allocator.free(self.detail);
         self.* = undefined;
     }
 
-    /// Write the formatted path (`a -> b -> c`, or `<root>` when empty) to `writer`.
-    pub fn formatPath(self: Diagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        if (self.path.len == 0) {
-            try writer.writeAll("<root>");
-            return;
-        }
-        for (self.path, 0..) |segment, index| {
-            if (index != 0) try writer.writeAll(" -> ");
-            try segment.format(writer);
-        }
-    }
-
     /// Format this diagnostic as `[code] path: detail` via `{f}`.
     pub fn format(self: Diagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        try writer.print("[{s}] ", .{@tagName(self.code)});
-        try self.formatPath(writer);
-        try writer.print(": {s}", .{self.detail});
-    }
-
-    /// Allocate and return the formatted path string owned by the caller.
-    pub fn formatPathAlloc(self: Diagnostic, allocator: Allocator) Allocator.Error![]u8 {
-        return std.fmt.allocPrint(allocator, "{f}", .{std.fmt.alt(self, .formatPath)});
+        const display_path = if (self.path.len == 0) "<root>" else self.path;
+        try writer.print("[{s}] {s}: {s}", .{ @tagName(self.code), display_path, self.detail });
     }
 
     /// Allocate and return the complete formatted diagnostic (`[code] path: detail`).
@@ -243,25 +136,73 @@ pub const Diagnostic = struct {
     }
 };
 
-/// Map any non-allocation `zast` error to its corresponding `Diagnostics.Code`.
+/// Map any `zast` or custom error to its corresponding `Diagnostics.Code`.
 ///
-/// Note that capture validation failures return `IdentifierError` alongside a
-/// `Diagnostic` whose `code` is `.invalid_capture`.
-pub fn codeFromError(err: errors.Error) Code {
+/// Unknown custom errors map to `.invalid_descriptor`. Note that capture
+/// validation failures return `IdentifierError` alongside a `Diagnostic` whose
+/// `code` is `.invalid_capture`.
+pub fn codeFromError(err: anyerror) Code {
+    inline for (@typeInfo(errors.Error).error_set.error_names.?) |err_name| {
+        if (err == @field(errors.Error, err_name)) {
+            return switch (@field(errors.Error, err_name)) {
+                error.EmptyIdentifier, error.InvalidIdentifier => .invalid_identifier,
+                error.InvalidLiteral => .invalid_literal,
+                error.CycleDetected => .cycle_detected,
+                error.DepthLimitExceeded => .depth_limit_exceeded,
+                error.NodeBudgetExceeded => .node_budget_exceeded,
+                error.IndexOverflow => .index_overflow,
+                error.InvalidLifecycle,
+                error.MissingRootNode,
+                error.InvalidRootNode,
+                => .invalid_lifecycle,
+                error.OpaqueDescriptorUnchecked => .opaque_descriptor_unchecked,
+                error.InvalidAstInvariant => .invalid_ast_invariant,
+                error.UnsupportedPointerQualifier => .unsupported_descriptor,
+                error.UnexpectedEnumFieldType, error.MissingTokenSpelling => .invalid_descriptor,
+                else => |desc_err| switch (@as(errors.DescriptorError, desc_err)) {
+                    else => .invalid_descriptor,
+                },
+            };
+        }
+    }
+    return .invalid_descriptor;
+}
+
+/// Map any `zast` error to a human-readable diagnostic detail string.
+pub fn errorDetail(err: anyerror) []const u8 {
     return switch (err) {
-        error.EmptyIdentifier, error.InvalidIdentifier => .invalid_identifier,
-        error.InvalidLiteral => .invalid_literal,
-        error.CycleDetected => .cycle_detected,
-        error.DepthLimitExceeded => .depth_limit_exceeded,
-        error.NodeBudgetExceeded => .node_budget_exceeded,
-        error.IndexOverflow => .index_overflow,
-        error.InvalidLifecycle, error.MissingRootNode, error.InvalidRootNode => .invalid_lifecycle,
-        error.OpaqueDescriptorUnchecked => .opaque_descriptor_unchecked,
-        error.InvalidAstInvariant => .invalid_ast_invariant,
-        error.UnsupportedPointerQualifier => .unsupported_descriptor,
-        error.UnexpectedEnumFieldType, error.MissingTokenSpelling => .invalid_descriptor,
-        else => |desc_err| switch (@as(errors.DescriptorError, desc_err)) {
-            else => .invalid_descriptor,
-        },
+        error.IndexOverflow => "AST index or count exceeds u32 bounds",
+        error.MissingRootNode => "context has no root node (nodes.len == 0)",
+        error.InvalidRootNode => "node zero is not .root",
+        error.InvalidLifecycle => "context is not in .building state or already has .eof",
+        error.MissingTokenSpelling => "token tag requires an explicit spelling",
+        error.InvalidAstInvariant => "built AST buffers violate a structural invariant",
+        error.InvalidComptimeDeclaration => "comptime var is only allowed on private local vars",
+        error.MissingBackingType => "enum requires an explicit backing_type",
+        error.MissingFieldType => "field requires a type_expression",
+        error.MissingParameterName => "named function parameter requires a non-null name",
+        error.MissingParameterType => "function parameter requires type_expression or is_anytype",
+        error.ConflictingParameterType => "anytype parameter cannot also set type_expression",
+        error.ConflictingParameterModifier => "parameter cannot combine comptime and noalias",
+        error.InvalidFunctionModifier => "invalid function modifier or prototype clause",
+        error.UnexpectedFunctionBody => "extern function declaration cannot specify a body",
+        error.ParameterCountMismatch => "emitted parameter count diverged from reserved count",
+        error.NonContiguousFields => "struct fields must form one contiguous group",
+        error.UnexpectedBackingType => "only packed structs may specify a backing_type",
+        error.EmptyForInputs => "for loop requires at least one input",
+        error.CaptureCountMismatch => "for loop capture count must match input count",
+        error.InvalidBranchStatement => "invalid statement kind in control-flow branch",
+        error.InvalidSwitchProng => "switch prong items slice must be null or non-empty",
+        error.EmptyIdentifier => "identifier spelling must not be empty",
+        error.InvalidIdentifier => "invalid Zig identifier or builtin spelling",
+        error.InvalidLiteral => "invalid Zig literal spelling",
+        error.CycleDetected => "cycle detected in descriptor graph",
+        error.DepthLimitExceeded => "descriptor nesting exceeds max_depth",
+        error.NodeBudgetExceeded => "estimated emitted AST nodes exceed max_emitted_nodes",
+        error.OpaqueDescriptorUnchecked => "opaque Expression.fromType descriptor " ++
+            "cannot be validated under reject policy",
+        error.UnsupportedPointerQualifier => "C pointers ([*c]T) reject allowzero",
+        error.UnexpectedEnumFieldType => "enum fields cannot specify a type_expression",
+        else => @errorName(err),
     };
 }

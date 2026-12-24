@@ -11,14 +11,30 @@ const token_check = @import("token_check.zig");
 const Block = @import("Block.zig");
 const ControlFlow = @import("ControlFlow.zig");
 const Declaration = @import("Declaration.zig");
-const Diagnostics = @import("Diagnostics.zig");
 const Expression = @import("Expression.zig").Expression;
 const Field = @import("Field.zig");
 const FunctionDeclaration = @import("FunctionDeclaration.zig");
 const Identifier = @import("Identifier.zig");
 const StructDeclaration = @import("StructDeclaration.zig");
 const UnionDeclaration = @import("UnionDeclaration.zig");
-const PathSegment = Diagnostics.PathSegment;
+
+/// One step along a descriptor graph path formatted by `Validation`.
+pub const Segment = union(enum) {
+    named: struct { []const u8, []const u8 },
+    indexed: struct { []const u8, usize },
+    slot: []const u8,
+
+    /// Format this segment for human-readable diagnostic paths via `{f}`.
+    pub fn format(self: Segment, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self) {
+            .named => |pair| try writer.print("{s}(\"{f}\")", .{
+                pair[0], std.zig.fmtString(pair[1]),
+            }),
+            .indexed => |pair| try writer.print("{s}[{d}]", .{ pair[0], pair[1] }),
+            .slot => |name| try writer.writeAll(name),
+        }
+    }
+};
 
 fn typeKey(comptime Child: type, comptime is_slice: bool) usize {
     const Marker = struct {
@@ -94,12 +110,7 @@ pub fn stringFieldRole(comptime ParentType: type, comptime field_name: []const u
 /// Zero-overhead diagnostic sink used by raw emitters to return narrow domain errors.
 pub const FastSink = struct {
     pub const Error = error{};
-    pub inline fn fail(
-        _: FastSink,
-        _: []const PathSegment,
-        err: anytype,
-        _: []const u8,
-    ) @TypeOf(err) {
+    pub inline fn fail(_: FastSink, _: []const Segment, err: anytype) @TypeOf(err) {
         return err;
     }
 };
@@ -119,18 +130,13 @@ fn PrefixedSink(comptime Inner: type) type {
     return struct {
         pub const Error = Impl.Error;
         inner: Inner,
-        prefix: PathSegment,
+        prefix: Segment,
 
-        pub fn fail(
-            self: @This(),
-            segs: []const PathSegment,
-            err: anytype,
-            detail: []const u8,
-        ) Impl.Error {
-            var path_buf: [4]PathSegment = undefined;
+        pub fn fail(self: @This(), segs: []const Segment, err: anytype) Impl.Error {
+            var path_buf: [4]Segment = undefined;
             path_buf[0] = self.prefix;
             @memcpy(path_buf[1 .. 1 + segs.len], segs);
-            return self.inner.fail(path_buf[0 .. 1 + segs.len], err, detail);
+            return self.inner.fail(path_buf[0 .. 1 + segs.len], err);
         }
     };
 }
@@ -138,28 +144,31 @@ fn PrefixedSink(comptime Inner: type) type {
 /// Wrap `sink` so any failure prepends `prefix` to its diagnostic path (no-op for `FastSink`).
 pub fn prefixSink(
     sink: anytype,
-    prefix: PathSegment,
+    prefix: Segment,
 ) if (@TypeOf(sink) == FastSink) FastSink else PrefixedSink(@TypeOf(sink)) {
     return if (@TypeOf(sink) == FastSink) .{} else .{ .inner = sink, .prefix = prefix };
 }
 
 /// Format a field path segment by name when non-empty, or by positional index otherwise.
-pub fn fieldSegment(name: []const u8, index: usize) PathSegment {
-    return if (name.len != 0) .{ .field = name } else .{ .field_index = index };
+pub fn fieldSegment(name: []const u8, index: usize) Segment {
+    return if (name.len != 0) .{ .named = .{ "field", name } } else .{
+        .indexed = .{ "fields", index },
+    };
 }
 
 /// Format a struct member path segment by name when non-empty, or by positional index otherwise.
-pub fn memberSegment(name: []const u8, index: usize) PathSegment {
-    return if (name.len != 0) .{ .member = name } else .{ .member_index = index };
+pub fn memberSegment(name: []const u8, index: usize) Segment {
+    return if (name.len != 0) .{ .named = .{ "member", name } } else .{
+        .indexed = .{ "members", index },
+    };
 }
 
 inline fn failSlot(
     sink: anytype,
     comptime slot: []const u8,
     err: anytype,
-    detail: []const u8,
 ) SinkError(@TypeOf(sink), @TypeOf(err)) {
-    return sink.fail(&.{.{ .slot = slot }}, err, detail);
+    return sink.fail(&.{.{ .slot = slot }}, err);
 }
 
 /// Validate `Declaration.is_comptime`: only private local `.variable` bindings
@@ -172,12 +181,7 @@ pub fn comptimeDeclaration(
 ) SinkError(@TypeOf(sink), errors.DeclarationError)!void {
     if (!declaration.is_comptime) return;
     if (!allow_local_comptime or declaration.kind != .variable or visibility != .private) {
-        return failSlot(
-            sink,
-            "is_comptime",
-            error.InvalidComptimeDeclaration,
-            "comptime var is only allowed on private local variable declarations",
-        );
+        return failSlot(sink, "is_comptime", error.InvalidComptimeDeclaration);
     }
 }
 
@@ -189,18 +193,11 @@ pub fn enumBacking(
     sink: anytype,
 ) SinkError(@TypeOf(sink), errors.EnumError)!void {
     if (backing_type != null) return;
-    if (non_exhaustive) return failSlot(
-        sink,
-        "non_exhaustive",
-        error.MissingBackingType,
-        "non-exhaustive enum requires an explicit backing_type",
-    );
+    if (non_exhaustive) return failSlot(sink, "non_exhaustive", error.MissingBackingType);
     for (fields, 0..) |field, index| {
-        if (field.value != null or std.mem.eql(u8, field.name, "_")) return sink.fail(
-            &.{.{ .field_index = index }},
-            error.MissingBackingType,
-            "explicit enum values or '_' require an explicit backing_type",
-        );
+        if (field.value != null or std.mem.eql(u8, field.name, "_")) {
+            return sink.fail(&.{.{ .indexed = .{ "fields", index } }}, error.MissingBackingType);
+        }
     }
 }
 
@@ -210,11 +207,9 @@ pub fn enumFieldType(
     index: usize,
     sink: anytype,
 ) SinkError(@TypeOf(sink), errors.ValidationError)!void {
-    if (field.type_expression != null) return sink.fail(
-        &.{.{ .field_index = index }},
-        error.UnexpectedEnumFieldType,
-        "enum fields cannot specify a type_expression",
-    );
+    if (field.type_expression != null) {
+        return sink.fail(&.{.{ .indexed = .{ "fields", index } }}, error.UnexpectedEnumFieldType);
+    }
 }
 
 /// Reject any field missing `type_expression` in an untagged union.
@@ -225,11 +220,9 @@ pub fn untaggedUnionField(
 ) SinkError(@TypeOf(sink), errors.UnionError)!void {
     if (tag_type != .untagged) return;
     for (fields, 0..) |field, index| {
-        if (field.type_expression == null) return sink.fail(
-            &.{fieldSegment(field.name, index)},
-            error.MissingFieldType,
-            "untagged union field requires a type_expression",
-        );
+        if (field.type_expression == null) {
+            return sink.fail(&.{fieldSegment(field.name, index)}, error.MissingFieldType);
+        }
     }
 }
 
@@ -239,12 +232,9 @@ pub fn structBacking(
     has_backing: bool,
     sink: anytype,
 ) SinkError(@TypeOf(sink), errors.StructError)!void {
-    if (has_backing and layout != .@"packed") return failSlot(
-        sink,
-        "backing_type",
-        error.UnexpectedBackingType,
-        "only packed structs may specify a backing_type",
-    );
+    if (has_backing and layout != .@"packed") {
+        return failSlot(sink, "backing_type", error.UnexpectedBackingType);
+    }
 }
 
 /// Check struct field types, field contiguity, and method headers/parameters in order.
@@ -256,16 +246,15 @@ pub fn structMembers(
     var fields_ended = false;
     for (members, 0..) |member, index| switch (member) {
         .field => |field| {
-            if (field.type_expression == null) return sink.fail(
-                &.{fieldSegment(field.name, index)},
-                error.MissingFieldType,
-                "struct field requires a type_expression",
-            );
-            if (fields_ended) return sink.fail(
-                &.{.{ .member_index = index }},
-                error.NonContiguousFields,
-                "struct fields must form one contiguous group",
-            );
+            if (field.type_expression == null) {
+                return sink.fail(&.{fieldSegment(field.name, index)}, error.MissingFieldType);
+            }
+            if (fields_ended) {
+                return sink.fail(
+                    &.{.{ .indexed = .{ "members", index } }},
+                    error.NonContiguousFields,
+                );
+            }
             fields_seen = true;
         },
         .declaration => |entry| {
@@ -282,7 +271,8 @@ pub fn structMembers(
             const sub = prefixSink(sink, memberSegment(entry.name, index));
             try functionHeader(entry.declaration, true, sub);
             for (entry.declaration.parameters, 0..) |param, param_index| {
-                try parameter(param, true, prefixSink(sub, .{ .parameter = param_index }));
+                const param_sink = prefixSink(sub, .{ .indexed = .{ "parameters", param_index } });
+                try parameter(param, true, param_sink);
             }
         },
     };
@@ -296,44 +286,18 @@ pub fn functionHeader(
 ) SinkError(@TypeOf(sink), errors.FunctionError)!void {
     const mod_err = error.InvalidFunctionModifier;
     if (!is_named) {
-        if (func.modifier != .none) return failSlot(
-            sink,
-            "modifier",
-            mod_err,
-            "function type cannot specify a function modifier",
-        );
-        if (func.alignment != null) return failSlot(
-            sink,
-            "alignment",
-            mod_err,
-            "function type cannot specify an alignment",
-        );
-        if (func.inferred_error_set) return failSlot(
-            sink,
-            "inferred_error_set",
-            mod_err,
-            "function prototype cannot have an inferred error set",
-        );
+        if (func.modifier != .none) return failSlot(sink, "modifier", mod_err);
+        if (func.alignment != null) return failSlot(sink, "alignment", mod_err);
+        if (func.inferred_error_set) return failSlot(sink, "inferred_error_set", mod_err);
     }
-    if (func.modifier == .@"inline" and func.calling_convention != null) return failSlot(
-        sink,
-        "calling_convention",
-        mod_err,
-        "inline function cannot specify an explicit calling_convention",
-    );
+    if (func.modifier == .@"inline" and func.calling_convention != null) {
+        return failSlot(sink, "calling_convention", mod_err);
+    }
     if (func.modifier == .@"extern") {
-        if (func.inferred_error_set) return failSlot(
-            sink,
-            "inferred_error_set",
-            mod_err,
-            "function prototype cannot have an inferred error set",
-        );
-        if (func.body.statements.len != 0 or func.body.label != null) return failSlot(
-            sink,
-            "body",
-            error.UnexpectedFunctionBody,
-            "extern function declaration cannot specify a body",
-        );
+        if (func.inferred_error_set) return failSlot(sink, "inferred_error_set", mod_err);
+        if (func.body.statements.len != 0 or func.body.label != null) {
+            return failSlot(sink, "body", error.UnexpectedFunctionBody);
+        }
     }
 }
 
@@ -361,26 +325,16 @@ pub fn parameter(
     require_name: bool,
     sink: anytype,
 ) SinkError(@TypeOf(sink), errors.FunctionError)!void {
-    if (require_name and param.name == null) return sink.fail(
-        &.{},
-        error.MissingParameterName,
-        "named function parameter requires a non-null name",
-    );
-    if (param.is_comptime and param.is_noalias) return sink.fail(
-        &.{},
-        error.ConflictingParameterModifier,
-        "function parameter cannot combine comptime and noalias",
-    );
-    if (param.is_anytype and param.type_expression != null) return sink.fail(
-        &.{},
-        error.ConflictingParameterType,
-        "anytype parameter cannot also set type_expression",
-    );
-    if (!param.is_anytype and param.type_expression == null) return sink.fail(
-        &.{},
-        error.MissingParameterType,
-        "function parameter requires type_expression or is_anytype",
-    );
+    if (require_name and param.name == null) return sink.fail(&.{}, error.MissingParameterName);
+    if (param.is_comptime and param.is_noalias) {
+        return sink.fail(&.{}, error.ConflictingParameterModifier);
+    }
+    if (param.is_anytype and param.type_expression != null) {
+        return sink.fail(&.{}, error.ConflictingParameterType);
+    }
+    if (!param.is_anytype and param.type_expression == null) {
+        return sink.fail(&.{}, error.MissingParameterType);
+    }
 }
 
 /// Validate a control-flow branch body against Zig and `zast` branch-statement rules.
@@ -395,44 +349,31 @@ pub fn branchStatement(
         .@"if", .@"for", .@"while", .@"switch", .@"comptime" => !allow_control_flow,
         else => false,
     };
-    if (invalid) return sink.fail(
-        &.{},
-        error.InvalidBranchStatement,
-        "invalid statement kind in control-flow branch",
-    );
+    if (invalid) return sink.fail(&.{}, error.InvalidBranchStatement);
 }
 
-/// Validate primary and optional `else` branches (plus `else_capture` presence).
+/// Validate primary and optional `else` branches.
 pub fn controlBranches(
     comptime prefix: []const u8,
     comptime body_slot: []const u8,
     body: ControlFlow.Body,
     else_body: ?ControlFlow.Body,
-    else_capture: ?[]const u8,
     sink: anytype,
 ) SinkError(@TypeOf(sink), errors.ControlFlowError)!void {
-    if (else_capture != null and else_body == null) return failSlot(
-        sink,
-        prefix ++ ".else_capture",
-        error.UnexpectedElseCapture,
-        "else_capture requires a non-null else_body",
-    );
     try branchStatement(body, false, prefixSink(sink, .{ .slot = prefix ++ "." ++ body_slot }));
     if (else_body) |fallback| {
         try branchStatement(fallback, true, prefixSink(sink, .{ .slot = prefix ++ ".else_body" }));
     }
 }
 
-/// Validate one `switch` prong's `is_else`/`items` consistency and target body.
+/// Validate one `switch` prong's `items` slice and target body.
 pub fn switchProng(
     prong: ControlFlow.SwitchProng,
     sink: anytype,
 ) SinkError(@TypeOf(sink), errors.ControlFlowError)!void {
-    if (prong.is_else == (prong.items.len != 0)) return sink.fail(
-        &.{},
-        error.InvalidSwitchProng,
-        "switch prong must set either is_else or non-empty items",
-    );
+    if (prong.items) |items| {
+        if (items.len == 0) return sink.fail(&.{}, error.InvalidSwitchProng);
+    }
     return branchStatement(prong.body, false, sink);
 }
 
@@ -442,24 +383,11 @@ pub fn forHeader(
     captures_len: usize,
     sink: anytype,
 ) SinkError(@TypeOf(sink), errors.ControlFlowError || errors.IndexError)!void {
-    if (inputs_len == 0) return failSlot(
-        sink,
-        "for.inputs",
-        error.EmptyForInputs,
-        "for loop requires at least one input",
-    );
-    if (captures_len != inputs_len) return failSlot(
-        sink,
-        "for.captures",
-        error.CaptureCountMismatch,
-        "for loop capture count must match input count",
-    );
-    if (inputs_len > std.math.maxInt(u31)) return failSlot(
-        sink,
-        "for.inputs",
-        error.IndexOverflow,
-        "for loop input count exceeds u31 AST limit",
-    );
+    if (inputs_len == 0) return failSlot(sink, "for.inputs", error.EmptyForInputs);
+    if (captures_len != inputs_len) {
+        return failSlot(sink, "for.captures", error.CaptureCountMismatch);
+    }
+    if (inputs_len > std.math.maxInt(u31)) return failSlot(sink, "for.inputs", error.IndexOverflow);
 }
 
 /// Reject unsupported pointer qualifier combinations (`[*c]allowzero`).
@@ -467,10 +395,7 @@ pub fn pointerType(
     ptr_desc: @FieldType(Expression, "pointer_type"),
     sink: anytype,
 ) SinkError(@TypeOf(sink), errors.ValidationError)!void {
-    if (ptr_desc.kind == .c and ptr_desc.is_allowzero) return failSlot(
-        sink,
-        "pointer_type.is_allowzero",
-        error.UnsupportedPointerQualifier,
-        "C pointers ([*c]T) already allow address zero and reject allowzero",
-    );
+    if (ptr_desc.kind == .c and ptr_desc.is_allowzero) {
+        return failSlot(sink, "pointer_type.is_allowzero", error.UnsupportedPointerQualifier);
+    }
 }

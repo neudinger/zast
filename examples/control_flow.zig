@@ -106,9 +106,9 @@ pub fn main(init: std.process.Init) !void {
     const else_if_limit: zast.Block.Statement = .{ .@"if" = .{
         .condition = &limit_is_zero,
         .then_body = .{ .block = .{ .statements = &.{.{ .return_value = zero }} } },
-        .else_body = add_one_body,
+        .else_branch = .{ .body = add_one_body },
     } };
-    const skip_first: zast.Block.Statement = .{ .@"continue" = {} };
+    const skip_first: zast.Block.Statement = .{ .@"continue" = .{} };
     const advance_count: zast.ControlFlow.ContinueExpression = .{ .assignment = .{
         .target = count,
         .value = .{ .binary = .{ .operator = .add, .left = &count, .right = &one } },
@@ -134,16 +134,18 @@ pub fn main(init: std.process.Init) !void {
                 .condition = &seed,
                 .payload_capture = .{ .name = "bonus" },
                 .then_body = .{ .block = .{ .statements = &.{addToTotal(&total, &bonus)} } },
-                .else_body = .{ .statement = &else_if_limit },
+                .else_branch = .{ .body = .{ .statement = &else_if_limit } },
             } },
             .{ .@"if" = .{
                 .condition = &step,
                 .payload_capture = .{ .name = "extra" },
                 .then_body = .{ .block = .{ .statements = &.{addToTotal(&total, &extra)} } },
-                .else_capture = "err",
-                .else_body = .{ .block = .{ .statements = &.{
-                    .{ .return_value = .{ .identifier = "err" } },
-                } } },
+                .else_branch = .{
+                    .capture = "err",
+                    .body = .{ .block = .{ .statements = &.{
+                        .{ .return_value = .{ .identifier = "err" } },
+                    } } },
+                },
             } },
             .{ .@"for" = .{
                 .inputs = &.{
@@ -182,10 +184,12 @@ pub fn main(init: std.process.Init) !void {
                 .continue_expression = &advance_count,
                 .body = .{ .block = .{ .statements = &.{.{ .@"if" = .{
                     .condition = &count_is_four,
-                    .then_body = .{ .block = .{ .statements = &.{.{ .@"break" = null }} } },
-                    .else_body = .{ .block = .{ .statements = &.{addToTotal(&total, &count)} } },
+                    .then_body = .{ .block = .{ .statements = &.{.{ .@"break" = .{} }} } },
+                    .else_branch = .{ .body = .{ .block = .{
+                        .statements = &.{addToTotal(&total, &count)},
+                    } } },
                 } }} } },
-                .else_body = add_one_body,
+                .else_branch = .{ .body = add_one_body },
             } },
             .{ .return_value = total },
         } },

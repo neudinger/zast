@@ -319,11 +319,13 @@ const smoke_functions = [_]struct { []const u8, FunctionDeclaration }{
         .{ .@"if" = .{
             .condition = bin(.less_than, ident("value"), zero),
             .then_body = stmtBody(.{ .return_value = one.* }),
-            .else_body = stmtBody(.{ .@"if" = .{
+            .else_branch = .{ .body = stmtBody(.{ .@"if" = .{
                 .condition = bin(.equal_equal, ident("value"), zero),
                 .then_body = blkBody(&.{.{ .return_value = two.* }}),
-                .else_body = blkBody(&.{.{ .return_value = .{ .integer_literal = "3" } }}),
-            } }),
+                .else_branch = .{
+                    .body = blkBody(&.{.{ .return_value = .{ .integer_literal = "3" } }}),
+                },
+            } }) },
         } },
     }) },
     .{ "optionalFallback", fnBody(
@@ -333,7 +335,7 @@ const smoke_functions = [_]struct { []const u8, FunctionDeclaration }{
             .condition = opt,
             .payload_capture = .{ .name = "found" },
             .then_body = stmtBody(.{ .return_value = ident("found").* }),
-            .else_body = stmtBody(.{ .return_value = ident("fallback").* }),
+            .else_branch = .{ .body = stmtBody(.{ .return_value = ident("fallback").* }) },
         } }},
     ) },
     .{ "errorFallback", fnBody(
@@ -343,10 +345,12 @@ const smoke_functions = [_]struct { []const u8, FunctionDeclaration }{
             .condition = ident("result"),
             .payload_capture = .{ .name = "found" },
             .then_body = blkBody(&.{.{ .return_value = ident("found").* }}),
-            .else_capture = "err",
-            .else_body = blkBody(&.{
-                .{ .return_value = bin(.add, ident("fallback"), err_name_len).* },
-            }),
+            .else_branch = .{
+                .capture = "err",
+                .body = blkBody(&.{
+                    .{ .return_value = bin(.add, ident("fallback"), err_name_len).* },
+                }),
+            },
         } }},
     ) },
     .{ "scaleInPlace", fnBody(.{.{ "values", mut_u64s }}, "void", &.{
@@ -379,11 +383,11 @@ const smoke_functions = [_]struct { []const u8, FunctionDeclaration }{
                 declStmt("elem", false, null, cur_elem),
                 .{ .@"if" = .{
                     .condition = bin(.equal_equal, ident("elem"), zero),
-                    .then_body = stmtBody(.{ .@"break" = null }),
+                    .then_body = stmtBody(.{ .@"break" = .{} }),
                 } },
                 .{ .@"if" = .{
                     .condition = bin(.bang_equal, bin(.mod, ident("elem"), two), zero),
-                    .then_body = stmtBody(.@"continue"),
+                    .then_body = stmtBody(.{ .@"continue" = .{} }),
                 } },
                 assignStmt(sum_id, bin(.add, sum_id, ident("elem"))),
             }),
@@ -397,9 +401,9 @@ const smoke_functions = [_]struct { []const u8, FunctionDeclaration }{
             .continue_expression = &index_step,
             .body = blkBody(&.{.{ .@"if" = .{
                 .condition = bin(.equal_equal, cur_elem, zero),
-                .then_body = stmtBody(.{ .@"break" = null }),
+                .then_body = stmtBody(.{ .@"break" = .{} }),
             } }}),
-            .else_body = blkBody(&.{.{ .return_value = values_len.* }}),
+            .else_branch = .{ .body = blkBody(&.{.{ .return_value = values_len.* }}) },
         } },
         .{ .return_value = idx_id.* },
     }) },

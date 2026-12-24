@@ -166,33 +166,13 @@ pub const Assignment = struct {
     }
 };
 
-/// Optional target label and payload expression for `Expression.@"break"` and
-/// `Expression.@"continue"`.
+/// Optional target label and payload expression for `Expression.@"break"`,
+/// `Expression.@"continue"`, `Block.Statement.@"break"`, and `Block.Statement.@"continue"`.
 pub const Jump = struct {
     /// Optional target block, loop, or switch label without leading `:`.
     label: ?[]const u8 = null,
     /// Optional break value or labeled-switch continue target expression.
     value: ?Expression = null,
-};
-
-/// Target label and optional payload expression for `Block.Statement.labeled_break`
-/// and `Block.Statement.labeled_continue`.
-pub const LabeledJump = struct {
-    /// Target block, loop, or switch label without leading `:`.
-    label: []const u8,
-    /// Optional break value or labeled-switch continue target expression.
-    value: ?Expression = null,
-};
-
-/// Result of emitting one statement, reporting whether its final token is `;`.
-///
-/// Used by `Block.emit` and `ControlFlow` to select `.block*_semicolon` tags
-/// accurately without double-emitting or omitting semicolons.
-pub const StatementEmitResult = struct {
-    /// Index of the emitted statement node in the target `AstContext`.
-    node: Ast.Node.Index,
-    /// `true` when the emitted statement's final token is `.semicolon`.
-    ends_with_semicolon: bool,
 };
 
 /// Grammar context controlling semicolon termination for `Statement.emitWithMode`.
@@ -246,16 +226,12 @@ pub const Statement = union(enum) {
     @"defer": ControlFlow.Body,
     /// Error-path cleanup `errdefer { ... }` or `errdefer expr;` (block-level only).
     @"errdefer": ControlFlow.Body,
-    /// `break expression;`, or `break;` when the payload is null.
-    @"break": ?Expression,
-    /// `continue;` statement without a target label.
-    @"continue": void,
-    /// `break :label [value];` targeting an enclosing labeled block or loop.
-    labeled_break: LabeledJump,
-    /// `continue :label [value];` targeting an enclosing labeled loop or switch.
-    labeled_continue: LabeledJump,
+    /// `break [:label] [value];` targeting an enclosing block, loop, or switch.
+    @"break": Jump,
+    /// `continue [:label] [value];` targeting an enclosing loop or labeled switch.
+    @"continue": Jump,
 
-    /// Emit this statement for `mode`, reporting whether its final token is `;`.
+    /// Emit this statement for `mode` and return its node index.
     ///
     /// Rejects statement kinds disallowed outside `.block_statement` with
     /// `error.InvalidBranchStatement` before writing syntax.
@@ -264,27 +240,22 @@ pub const Statement = union(enum) {
         allocator: std.mem.Allocator,
         context: *AstContext,
         mode: StatementMode,
-    ) anyerror!StatementEmitResult {
+    ) anyerror!Ast.Node.Index {
         if (mode != .block_statement) {
             const fast = descriptor_check.fast_sink;
             try descriptor_check.branchStatement(.{ .statement = &statement }, false, fast);
         }
         const emitter = context.emitter(allocator);
         const node = switch (statement) {
-            .block => |body| return .{
-                .node = try body.emit(allocator, context),
-                .ends_with_semicolon = false,
-            },
-            .declaration => |binding| return .{
-                .node = try binding.declaration.emitNode(
-                    allocator,
-                    context,
-                    binding.name,
-                    .private,
-                ),
-                .ends_with_semicolon = true,
-            },
-            inline .@"if", .@"for", .@"while", .@"switch" => |control| return control.emitStatement(
+            .block => |body| return body.emit(allocator, context),
+            .declaration => |binding| return binding.declaration.emitNode(
+                allocator,
+                context,
+                binding.name,
+                .private,
+            ),
+            inline .@"if", .@"for", .@"while", .@"switch" => |control| return ControlFlow.emit(
+                control,
                 allocator,
                 context,
             ),
@@ -294,15 +265,12 @@ pub const Statement = union(enum) {
                     @field(std.zig.Token.Tag, "keyword_" ++ @tagName(kind)),
                     null,
                 );
-                const body_res = try body.emitBranch(allocator, context, .single_branch);
-                return .{
-                    .node = try emitter.addNode(
-                        @field(Ast.Node.Tag, @tagName(kind)),
-                        keyword_token,
-                        .{ .node = body_res.node },
-                    ),
-                    .ends_with_semicolon = body_res.ends_with_semicolon,
-                };
+                const body_node = try ControlFlow.emitBody(body, emitter, .single_branch);
+                return emitter.addNode(
+                    @field(Ast.Node.Tag, @tagName(kind)),
+                    keyword_token,
+                    .{ .node = body_node },
+                );
             },
             .expression => |expr| expr_blk: {
                 const grouped = expression_module.needsStatementGrouping(expr);
@@ -317,57 +285,26 @@ pub const Statement = union(enum) {
                     .single_branch => expr == .block,
                     .unterminated => unreachable,
                 });
-                if (omit_semi) return .{ .node = expr_node, .ends_with_semicolon = false };
+                if (omit_semi) return expr_node;
                 break :expr_blk expr_node;
             },
             .assignment => |payload| try payload.emit(allocator, context),
             .return_value => |val| try emitJump(allocator, context, .@"return", null, val),
-            .@"break" => |val| try emitJump(allocator, context, .@"break", null, val),
-            .@"continue" => try emitJump(allocator, context, .@"continue", null, null),
-            inline .labeled_break, .labeled_continue => |jmp, kind| try emitJump(
+            inline .@"break", .@"continue" => |jmp, kind| try emitJump(
                 allocator,
                 context,
-                if (kind == .labeled_break) .@"break" else .@"continue",
+                if (kind == .@"break") .@"break" else .@"continue",
                 jmp.label,
                 jmp.value,
             ),
         };
-        const terminate = mode != .unterminated;
-        if (terminate) try emitter.syntax(.semicolon);
-        return .{ .node = node, .ends_with_semicolon = terminate };
+        if (mode != .unterminated) try emitter.syntax(.semicolon);
+        return node;
     }
 
-    /// Emit this statement and report whether its final token is `;`.
+    /// Append this statement in `.block_statement` mode and return its node.
     ///
-    /// Pass `terminate = true` for normal statements and `else` branches, or
-    /// `terminate = false` for unbraced `then` branches preceding `else` and
-    /// `switch` prong bodies (where `.declaration`, `.@"defer"`, `.@"errdefer"`,
-    /// `.@"comptime"`, and nested control-flow statements are rejected with
-    /// `error.InvalidBranchStatement` before writing syntax).
-    ///
-    /// ### Errors
-    ///
-    /// Returns `error.InvalidBranchStatement` when `terminate == false` on
-    /// forbidden statement kinds, or when `comptime`/`defer`/`errdefer` wraps a
-    /// disallowed statement. Allocation, context, and child validation errors
-    /// propagate and may leave partial output.
-    pub fn emitInternal(
-        statement: Statement,
-        allocator: std.mem.Allocator,
-        context: *AstContext,
-        terminate: bool,
-    ) anyerror!StatementEmitResult {
-        return statement.emitWithMode(
-            allocator,
-            context,
-            if (terminate) .block_statement else .unterminated,
-        );
-    }
-
-    /// Append this statement and return its node for the enclosing block.
-    ///
-    /// Compatible wrapper around `emitInternal`. Performs no name resolution,
-    /// return-type checks, or reachability checks.
+    /// Performs no name resolution, return-type checks, or reachability checks.
     ///
     /// ### Errors
     ///
@@ -378,7 +315,7 @@ pub const Statement = union(enum) {
         allocator: std.mem.Allocator,
         context: *AstContext,
     ) anyerror!Ast.Node.Index {
-        return (try statement.emitInternal(allocator, context, true)).node;
+        return statement.emitWithMode(allocator, context, .block_statement);
     }
 };
 

@@ -1,5 +1,5 @@
 //! Run with `zig build run-validation`.
-//! `Validation.validate` and `Validation.validateDeclaration` measure shared
+//! `Validation.validate` measures shared
 //! expression DAGs and opaque custom types, `emitCheckedWithOptions` rejects
 //! cycles, depth/node-budget limits, opaque descriptors under `.reject`, and
 //! malformed spellings with `Diagnostics.Diagnostic` without mutating
@@ -51,27 +51,28 @@ fn printRejected(
         )) return error.UnexpectedValidationSuccess else |err| {
             if (err == error.OutOfMemory) return err;
         }
-    } else if (zast.Validation.validateDeclaration(
-        allocator,
-        description,
-        name,
-        options,
-        &diagnostic,
-    )) |_| return error.UnexpectedValidationSuccess else |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => |zast_err| {
-            const record = diagnostic orelse return err;
-            std.debug.assert(zast.Diagnostics.codeFromError(zast_err) == record.code);
-        },
+    } else {
+        var named_options = options;
+        named_options.declaration_name = name;
+        if (zast.Validation.validate(
+            allocator,
+            description,
+            named_options,
+            &diagnostic,
+        )) |_| return error.UnexpectedValidationSuccess else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |zast_err| {
+                const record = diagnostic orelse return err;
+                std.debug.assert(zast.Diagnostics.codeFromError(zast_err) == record.code);
+            },
+        }
     }
 
     const record = diagnostic orelse return error.UnexpectedValidationSuccess;
-    const path_text = try record.formatPathAlloc(allocator);
-    defer allocator.free(path_text);
     const message = try std.fmt.allocPrint(
         allocator,
         "// [{s}] {s}\n//   detail: {s}\n",
-        .{ @tagName(record.code), path_text, record.detail },
+        .{ @tagName(record.code), record.path, record.detail },
     );
     defer allocator.free(message);
     try std.Io.File.stdout().writeStreamingAll(init.io, message);
@@ -96,11 +97,10 @@ pub fn main(init: std.process.Init) !void {
 
     const empty_struct: zast.StructDeclaration = .{};
     const opaque_alias: zast.Declaration = .{ .value = zast.Expression.fromType(&empty_struct) };
-    const opaque_report = try zast.Validation.validateDeclaration(
+    const opaque_report = try zast.Validation.validate(
         allocator,
         opaque_alias,
-        "alias",
-        .{ .opaque_policy = .allow_trusted },
+        .{ .declaration_name = "alias", .opaque_policy = .allow_trusted },
         null,
     );
 

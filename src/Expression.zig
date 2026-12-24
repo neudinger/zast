@@ -322,10 +322,17 @@ pub fn emitGroupedIf(
             var children = try ChildNodes.init(allocator, context, inv.arguments.len, cap);
             try children.appendCommaSeparated(out, inv.arguments, Expression.emit);
             try out.syntax(.r_paren);
-            if (is_builtin) return children.finishDirect(out, main, .builtin_call_two, .builtin_call);
+            if (is_builtin) {
+                return children.finishDirect(out, main, .builtin_call_two, .builtin_call);
+            }
             return children.finishWithNode(out, main, callee.?, .call_one, .call, false);
         },
-        inline .@"if", .@"switch", .block => |node_ptr| return node_ptr.emit(allocator, context),
+        inline .@"if", .@"switch" => |node_ptr| return ControlFlow.emit(
+            node_ptr.*,
+            allocator,
+            context,
+        ),
+        .block => |node_ptr| return node_ptr.emit(allocator, context),
         inline .@"return", .@"break", .@"continue" => |payload, kind| return emitJump(
             allocator,
             context,

@@ -190,10 +190,19 @@ pub const Member = union(enum) {
     /// The enclosing struct validates the complete member list before emission.
     /// Fields supply commas; functions and bindings supply their own terminators.
     /// Pass the context's buffer allocator; child errors can leave partial output.
-    pub fn emit(member: Member, allocator: std.mem.Allocator, context: *AstContext) !std.zig.Ast.Node.Index {
+    pub fn emit(
+        member: Member,
+        allocator: std.mem.Allocator,
+        context: *AstContext,
+    ) !std.zig.Ast.Node.Index {
         return switch (member) {
             .field => |field| field.emit(allocator, context),
-            inline .function, .declaration => |binding| binding.declaration.emitNode(allocator, context, binding.name, binding.visibility),
+            inline .function, .declaration => |binding| binding.declaration.emitNode(
+                allocator,
+                context,
+                binding.name,
+                binding.visibility,
+            ),
         };
     }
 };
@@ -362,7 +371,13 @@ pub fn emitType(
 ///     }
 /// };
 /// ```
-pub fn emit(self: *const Self, allocator: std.mem.Allocator, context: *AstContext, name: []const u8, visibility: Declaration.Visibility) !void {
+pub fn emit(
+    self: *const Self,
+    allocator: std.mem.Allocator,
+    context: *AstContext,
+    name: []const u8,
+    visibility: Declaration.Visibility,
+) !void {
     try self.validateMembers();
-    return Declaration.emitTypeDeclaration(allocator, context, self, name, visibility);
+    return Declaration.emitRootType(allocator, context, self, name, visibility);
 }

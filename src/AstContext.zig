@@ -298,7 +298,7 @@ fn validateReady(self: *const Self) Error!void {
 /// ### Preconditions and errors
 ///
 /// `description` must implement `emit(allocator, *AstContext, name, visibility)`.
-/// Readiness checks and `Validation.validateDeclaration` run before any buffer
+/// Readiness checks and `Validation.validate` run before any buffer
 /// writes; errors from readiness or preflight leave `state` (`.building`) and
 /// all context buffers untouched so the context remains usable. Default
 /// preflight enforces `max_depth = 512`, `max_emitted_nodes = 1_000_000`,
@@ -343,8 +343,8 @@ pub fn emitChecked(
 /// ### Ownership and errors
 ///
 /// Resets `diagnostic_out.*` to `null` when provided. Readiness checks and
-/// `Validation.validateDeclaration` run before any buffer mutation; failures
-/// there leave `state` and buffers untouched and populate `diagnostic_out` on
+/// `Validation.validate` run before any buffer mutation; failures there leave
+/// `state` and buffers untouched and populate `diagnostic_out` on
 /// non-allocation errors. Once `description.emit` begins, any error transitions
 /// `state` to `.failed` (and populates `diagnostic_out` for non-OOM failures).
 ///
@@ -362,56 +362,39 @@ pub fn emitCheckedWithOptions(
 ) !void {
     if (diagnostic_out) |slot| slot.* = null;
     context.validateReady() catch |err| {
-        if (diagnostic_out) |slot| {
-            slot.* = try Diagnostics.Diagnostic.init(
-                allocator,
-                Diagnostics.codeFromError(err),
-                &.{.{ .declaration = name }},
-                readinessDetail(err),
-            );
-        }
+        try recordDeclDiagnostic(allocator, diagnostic_out, name, err);
         return err;
     };
-    _ = try Validation.validateDeclaration(
-        allocator,
-        description,
-        name,
-        options,
-        diagnostic_out,
-    );
+    var decl_options = options;
+    decl_options.declaration_name = name;
+    _ = try Validation.validate(allocator, description, decl_options, diagnostic_out);
     errdefer context.state = .failed;
     description.emit(allocator, context, name, visibility) catch |err| {
         const any_err: anyerror = err;
-        if (diagnostic_out) |slot| {
-            if (any_err != error.OutOfMemory) {
-                slot.* = try Diagnostics.Diagnostic.init(
-                    allocator,
-                    codeFromAnyError(any_err),
-                    &.{.{ .declaration = name }},
-                    @errorName(any_err),
-                );
-            }
+        if (any_err != error.OutOfMemory) {
+            try recordDeclDiagnostic(allocator, diagnostic_out, name, any_err);
         }
         return err;
     };
 }
 
-fn readinessDetail(err: Error) []const u8 {
-    return switch (err) {
-        error.MissingRootNode => "context has no root node (nodes.len == 0)",
-        error.InvalidRootNode => "node zero is not .root",
-        error.InvalidLifecycle => "context is not in .building state or already has .eof",
-        else => @errorName(err),
-    };
-}
-
-fn codeFromAnyError(err: anyerror) Diagnostics.Code {
-    inline for (@typeInfo(errors.Error).error_set.error_names.?) |err_name| {
-        if (err == @field(errors.Error, err_name)) {
-            return Diagnostics.codeFromError(@field(errors.Error, err_name));
-        }
-    }
-    return .invalid_descriptor;
+fn recordDeclDiagnostic(
+    allocator: Allocator,
+    diagnostic_out: ?*?Diagnostics.Diagnostic,
+    name: []const u8,
+    err: anyerror,
+) Allocator.Error!void {
+    const slot = diagnostic_out orelse return;
+    const path = try std.fmt.allocPrint(allocator, "declaration(\"{f}\")", .{
+        std.zig.fmtString(name),
+    });
+    errdefer allocator.free(path);
+    slot.* = try Diagnostics.Diagnostic.initOwned(
+        allocator,
+        Diagnostics.codeFromError(err),
+        path,
+        Diagnostics.errorDetail(err),
+    );
 }
 
 /// Connect root declarations, append `.eof`, and transfer storage into `OwnedAst`.

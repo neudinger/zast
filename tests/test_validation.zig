@@ -59,7 +59,7 @@ const CustomRootEmitter = struct {
 };
 
 fn expectDiagnostic(
-    allocator: std.mem.Allocator,
+    _: std.mem.Allocator,
     maybe_diag: ?Diagnostics.Diagnostic,
     expected_code: Diagnostics.Code,
     expected_path: []const u8,
@@ -67,9 +67,7 @@ fn expectDiagnostic(
     const diag = maybe_diag orelse return error.TestExpectedDiagnostic;
     try testing.expectEqual(expected_code, diag.code);
     try testing.expect(diag.detail.len > 0);
-    const rendered_path = try diag.formatPathAlloc(allocator);
-    defer allocator.free(rendered_path);
-    try testing.expectEqualStrings(expected_path, rendered_path);
+    try testing.expectEqualStrings(expected_path, diag.path);
 }
 
 fn expectValidateFail(
@@ -100,9 +98,11 @@ fn expectDeclFail(
     const allocator = testing.allocator;
     var diag: ?Diagnostics.Diagnostic = null;
     defer if (diag) |*item| item.deinit(allocator);
+    var named_options = options;
+    named_options.declaration_name = name;
     try testing.expectError(
         expected_err,
-        Validation.validateDeclaration(allocator, description, name, options, &diag),
+        Validation.validate(allocator, description, named_options, &diag),
     );
     try expectDiagnostic(allocator, diag, expected_code, expected_path);
 }
@@ -261,11 +261,11 @@ test "direct, indirect, slice, block, statement, and control-flow cycles fail wi
     );
 
     // ControlFlow.Body statement pointer cycle.
-    var cyclic_stmt: Block.Statement = .{ .@"continue" = {} };
+    var cyclic_stmt: Block.Statement = .{ .@"continue" = .{} };
     cyclic_stmt = .{ .@"if" = .{
         .condition = &flag,
         .then_body = .{ .block = .{} },
-        .else_body = .{ .statement = &cyclic_stmt },
+        .else_branch = .{ .body = .{ .statement = &cyclic_stmt } },
     } };
     const wrapper: Block = .{ .statements = &.{cyclic_stmt} };
     try expectValidateFail(
@@ -570,15 +570,6 @@ test "structural validation covers pointers, enums, unions, structs, functions, 
             "statements[0] -> if.then_body",
         },
         .{
-            .{ .@"while" = .{
-                .condition = &cond,
-                .body = .{ .block = .{} },
-                .else_capture = "err",
-            } },
-            error.UnexpectedElseCapture,
-            "statements[0] -> while.else_capture",
-        },
-        .{
             .{ .@"for" = .{ .inputs = &.{}, .captures = &.{}, .body = .{ .block = .{} } } },
             error.EmptyForInputs,
             "statements[0] -> for.inputs",
@@ -613,11 +604,10 @@ test "opaque descriptors honor allow_trusted and reject policies" {
     );
 
     const custom: CustomRootEmitter = .{};
-    const trusted_root = try Validation.validateDeclaration(
+    const trusted_root = try Validation.validate(
         allocator,
         custom,
-        "customValue",
-        .{},
+        .{ .declaration_name = "customValue" },
         null,
     );
     try testing.expectEqual(@as(usize, 1), trusted_root.opaque_nodes_seen);
@@ -1027,7 +1017,7 @@ test "Diagnostic formatting, escaping, and codeFromError cover every domain" {
     var empty_diag = try Diagnostics.Diagnostic.init(
         allocator,
         .invalid_ast_invariant,
-        &.{},
+        "",
         "corrupt tree",
     );
     defer empty_diag.deinit(allocator);
@@ -1038,23 +1028,9 @@ test "Diagnostic formatting, escaping, and codeFromError cover every domain" {
     var rich_diag = try Diagnostics.Diagnostic.init(
         allocator,
         .invalid_identifier,
-        &.{
-            .{ .declaration = "bad\"name" },
-            .{ .member = "init" },
-            .{ .member_index = 1 },
-            .{ .field = "val" },
-            .{ .field_index = 2 },
-            .{ .parameter = 3 },
-            .{ .statement = 4 },
-            .{ .argument = 5 },
-            .{ .element = 6 },
-            .{ .for_input = 7 },
-            .{ .for_capture = 8 },
-            .{ .error_name = 9 },
-            .{ .switch_prong = 10 },
-            .{ .switch_item = 11 },
-            .{ .slot = "binary.right" },
-        },
+        "declaration(\"bad\\\"name\") -> member(\"init\") -> members[1] -> field(\"val\") -> " ++
+            "fields[2] -> parameters[3] -> statements[4] -> arguments[5] -> elements[6] -> " ++
+            "inputs[7] -> captures[8] -> error_set[9] -> prongs[10] -> items[11] -> binary.right",
         "bad token",
     );
     defer rich_diag.deinit(allocator);

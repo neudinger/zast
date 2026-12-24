@@ -819,8 +819,8 @@ const PropertyGenerator = struct {
                 try self.genExpr(next_depth, false),
                 try self.oneStmtBody(next_depth),
                 .{
-                    .else_body = if (self.random.boolean())
-                        try self.oneStmtBody(next_depth)
+                    .else_branch = if (self.random.boolean())
+                        .{ .body = try self.oneStmtBody(next_depth) }
                     else
                         null,
                 },
@@ -1006,7 +1006,12 @@ test "shared DAG emits bounded diamond and rejects exponential diamond via NodeB
         const nodes = try allocDiamondDag(allocator, 8);
         defer allocator.free(nodes);
         const decl: Declaration = .{ .value = nodes[8] };
-        const report = try Validation.validateDeclaration(allocator, &decl, "diamond", .{}, null);
+        const report = try Validation.validate(
+            allocator,
+            &decl,
+            .{ .declaration_name = "diamond" },
+            null,
+        );
         try std.testing.expect(report.unique_nodes < 16);
         try std.testing.expect(report.estimated_emitted_nodes >= 511);
         _ = try runCheckedWorkload(allocator, .{ .diamond_dag = 8 }, true, false);
@@ -1106,11 +1111,10 @@ test "seeded bounded property generator preserves parser and format AST parity" 
 
         var diagnostic: ?zast.Diagnostics.Diagnostic = null;
         defer if (diagnostic) |*item| item.deinit(allocator);
-        _ = try Validation.validateDeclaration(
+        _ = try Validation.validate(
             allocator,
             func_desc,
-            "generatedProp",
-            .{},
+            .{ .declaration_name = "generatedProp" },
             &diagnostic,
         );
         try std.testing.expect(diagnostic == null);

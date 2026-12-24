@@ -224,7 +224,7 @@ test "block termination selects exact semicolon and inline variants for 0..3 sta
             .{ .@"if" = .{
                 .condition = cond_id,
                 .then_body = step_expr_body,
-                .else_body = alt_body,
+                .else_branch = .{ .body = alt_body },
             } },
             false,
             "if (cond) step() else { fallback(); }",
@@ -233,7 +233,7 @@ test "block termination selects exact semicolon and inline variants for 0..3 sta
             .{ .@"if" = .{
                 .condition = cond_id,
                 .then_body = step_body,
-                .else_body = alt_expr_body,
+                .else_branch = .{ .body = alt_expr_body },
             } },
             true,
             "if (cond) { step(); } else fallback();",
@@ -249,7 +249,7 @@ test "block termination selects exact semicolon and inline variants for 0..3 sta
             .{ .@"while" = .{
                 .condition = cond_id,
                 .body = step_body,
-                .else_body = alt_expr_body,
+                .else_branch = .{ .body = alt_expr_body },
             } },
             true,
             "while (cond) { step(); } else fallback();",
@@ -320,8 +320,10 @@ test "if statements verify exact compact, full, capture, and else-if AST layouts
                 .condition = res_id,
                 .payload_capture = .{ .name = "value" },
                 .then_body = stmtBody(assignStmt(lhs_id, val_id)),
-                .else_capture = "err",
-                .else_body = stmtBody(assignStmt(lhs_id, zero_lit)),
+                .else_branch = .{
+                    .capture = "err",
+                    .body = stmtBody(assignStmt(lhs_id, zero_lit)),
+                },
             } },
             .@"if",
             "if (result) |value| left = value else |err| left = 0;",
@@ -339,11 +341,11 @@ test "if statements verify exact compact, full, capture, and else-if AST layouts
             .{ .@"if" = .{
                 .condition = cond_id,
                 .then_body = step_body,
-                .else_body = stmtBody(.{ .@"if" = .{
+                .else_branch = .{ .body = stmtBody(.{ .@"if" = .{
                     .condition = alt_cond,
                     .then_body = alt_body,
-                    .else_body = done_body,
-                } }),
+                    .else_branch = .{ .body = done_body },
+                } }) },
             } },
             .block_two,
             "if (cond) { step(); } else if (other) { fallback(); } else { done(); }",
@@ -352,11 +354,11 @@ test "if statements verify exact compact, full, capture, and else-if AST layouts
             .{ .@"if" = .{
                 .condition = cond_id,
                 .then_body = stmtBody(.{ .return_value = zero_lit.* }),
-                .else_body = stmtBody(.{ .@"if" = .{
+                .else_branch = .{ .body = stmtBody(.{ .@"if" = .{
                     .condition = alt_cond,
                     .then_body = stmtBody(.{ .return_value = one_lit.* }),
-                    .else_body = stmtBody(.{ .return_value = two_lit.* }),
-                } }),
+                    .else_branch = .{ .body = stmtBody(.{ .return_value = two_lit.* }) },
+                } }) },
             } },
             .block_two_semicolon,
             "if (cond) return 0 else if (other) return 1 else return 2;",
@@ -365,7 +367,7 @@ test "if statements verify exact compact, full, capture, and else-if AST layouts
             .{ .@"if" = .{
                 .condition = cond_id,
                 .then_body = stmtBody(.{ .block = &step_block }),
-                .else_body = alt_body,
+                .else_branch = .{ .body = alt_body },
             } },
             .block_two,
             "if (cond) { step(); } else { fallback(); }",
@@ -531,7 +533,7 @@ test "conditional assignment targets group across all statement and loop positio
             .{ .@"if" = .{
                 .condition = alt_cond,
                 .then_body = cond_body,
-                .else_body = alt_body,
+                .else_branch = .{ .body = alt_body },
             } },
             .@"if",
             "if (other) (if (cond) left else right) = 8 else { fallback(); }",
@@ -540,7 +542,7 @@ test "conditional assignment targets group across all statement and loop positio
             .{ .@"if" = .{
                 .condition = alt_cond,
                 .then_body = step_body,
-                .else_body = cond_body,
+                .else_branch = .{ .body = cond_body },
             } },
             .@"if",
             "if (other) { step(); } else (if (cond) left else right) = 8;",
@@ -549,7 +551,7 @@ test "conditional assignment targets group across all statement and loop positio
             .{ .@"if" = .{
                 .condition = alt_cond,
                 .then_body = cond_body,
-                .else_body = cond_alt_body,
+                .else_branch = .{ .body = cond_alt_body },
             } },
             .@"if",
             "if (other) (if (cond) left else right) = 8 else (if (cond) left else right) = 2;",
@@ -578,7 +580,7 @@ test "conditional assignment targets group across all statement and loop positio
             .{ .@"while" = .{
                 .condition = alt_cond,
                 .body = cond_body,
-                .else_body = alt_body,
+                .else_branch = .{ .body = alt_body },
             } },
             .@"while",
             "while (other) (if (cond) left else right) = 8 else { fallback(); }",
@@ -587,7 +589,7 @@ test "conditional assignment targets group across all statement and loop positio
             .{ .@"while" = .{
                 .condition = alt_cond,
                 .body = step_body,
-                .else_body = cond_body,
+                .else_branch = .{ .body = cond_body },
             } },
             .@"while",
             "while (other) { step(); } else (if (cond) left else right) = 8;",
@@ -848,8 +850,7 @@ test "while and inline while verify simple, continue, capture, and else AST layo
                 .condition = res_id,
                 .payload_capture = .{ .name = "item", .by_pointer = true },
                 .body = step_body,
-                .else_capture = "err",
-                .else_body = alt_body,
+                .else_branch = .{ .capture = "err", .body = alt_body },
             } },
             .tag = .@"while",
             .has_else = true,
@@ -863,7 +864,7 @@ test "while and inline while verify simple, continue, capture, and else AST layo
                 .condition = bin(.less_than, idx_id, limit_id),
                 .continue_expression = &idx_step_cont,
                 .body = step_expr_body,
-                .else_body = alt_expr_body,
+                .else_branch = .{ .body = alt_expr_body },
             } },
             .tag = .@"while",
             .is_inline = true,
@@ -895,9 +896,9 @@ test "break, continue, and nested control flow verify exact AST layouts" {
     const allocator = testing.allocator;
 
     var owned = try emitFunc(allocator, &.{
-        .{ .@"break" = null },
-        .{ .@"break" = val_id.* },
-        .@"continue",
+        .{ .@"break" = .{} },
+        .{ .@"break" = .{ .value = val_id.* } },
+        .{ .@"continue" = .{} },
     });
     defer owned.deinit(allocator);
     var buffer: [2]Ast.Node.Index = undefined;
@@ -920,8 +921,8 @@ test "break, continue, and nested control flow verify exact AST layouts" {
 
     const nested_if: Block.Statement = .{ .@"if" = .{
         .condition = cond_id,
-        .then_body = stmtBody(.@"continue"),
-        .else_body = stmtBody(.{ .@"break" = null }),
+        .then_body = stmtBody(.{ .@"continue" = .{} }),
+        .else_branch = .{ .body = stmtBody(.{ .@"break" = .{} }) },
     } };
     const nested_for = itemsFor(.{ .block = .{ .statements = &.{nested_if} } }, null);
     var nested = try expectSingle(
@@ -967,14 +968,6 @@ test "control-flow pre-write validation rejects invalid descriptors without muta
             error.CaptureCountMismatch,
         },
         .{
-            .{ .@"if" = .{ .condition = cond_id, .then_body = step_body, .else_capture = "err" } },
-            error.UnexpectedElseCapture,
-        },
-        .{
-            .{ .@"while" = .{ .condition = cond_id, .body = step_body, .else_capture = "err" } },
-            error.UnexpectedElseCapture,
-        },
-        .{
             .{ .@"if" = .{ .condition = cond_id, .then_body = .{ .statement = &local_decl } } },
             error.InvalidBranchStatement,
         },
@@ -982,7 +975,7 @@ test "control-flow pre-write validation rejects invalid descriptors without muta
             .{ .@"if" = .{
                 .condition = cond_id,
                 .then_body = step_body,
-                .else_body = .{ .statement = &local_decl },
+                .else_branch = .{ .body = .{ .statement = &local_decl } },
             } },
             error.InvalidBranchStatement,
         },
@@ -1000,7 +993,10 @@ test "control-flow pre-write validation rejects invalid descriptors without muta
     for (cases) |case| {
         var direct_ctx = try AstContext.init(allocator);
         defer direct_ctx.deinit(allocator);
-        try testing.expectError(case[1], case[0].emitInternal(allocator, &direct_ctx, true));
+        try testing.expectError(
+            case[1],
+            case[0].emitWithMode(allocator, &direct_ctx, .block_statement),
+        );
         try testing.expectEqual(@as(usize, 0), direct_ctx.tokens.len);
         try testing.expectEqual(@as(usize, 1), direct_ctx.nodes.len);
         try testing.expectEqual(@as(usize, 0), direct_ctx.source.items.len);
@@ -1021,16 +1017,16 @@ test "control-flow pre-write validation rejects invalid descriptors without muta
         try testing.expectEqual(@as(usize, 0), checked_ctx.declarations.items.len);
     }
 
-    // emitInternal(..., false) also rejects declaration and control-flow statements pre-write.
+    // emitWithMode(..., .unterminated) also rejects declaration and control-flow statements pre-write.
     var ctx = try AstContext.init(allocator);
     defer ctx.deinit(allocator);
     try testing.expectError(
         error.InvalidBranchStatement,
-        local_decl.emitInternal(allocator, &ctx, false),
+        local_decl.emitWithMode(allocator, &ctx, .unterminated),
     );
     try testing.expectError(
         error.InvalidBranchStatement,
-        inner_if.emitInternal(allocator, &ctx, false),
+        inner_if.emitWithMode(allocator, &ctx, .unterminated),
     );
     try testing.expectEqual(@as(usize, 0), ctx.tokens.len);
 }
@@ -1100,11 +1096,10 @@ fn emitControlFlowSweep(backing_allocator: std.mem.Allocator) !void {
             .continue_expression = &idx_step_cont,
             .body = .{ .block = .{ .statements = &.{.{ .@"if" = .{
                 .condition = cond_id,
-                .then_body = stmtBody(.@"continue"),
-                .else_body = stmtBody(.{ .@"break" = null }),
+                .then_body = stmtBody(.{ .@"continue" = .{} }),
+                .else_branch = .{ .body = stmtBody(.{ .@"break" = .{} }) },
             } }} } },
-            .else_capture = "err",
-            .else_body = done_body,
+            .else_branch = .{ .capture = "err", .body = done_body },
         } },
     };
     const rendered = try helpers.renderNamedDescription(

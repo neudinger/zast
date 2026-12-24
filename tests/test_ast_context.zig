@@ -462,7 +462,7 @@ test "centralized error sets expose exact domain members and aliases" {
         .{ zast.ControlFlowError, &.{
             "EmptyForInputs",
             "CaptureCountMismatch",
-            "UnexpectedElseCapture",
+
             "InvalidBranchStatement",
             "InvalidSwitchProng",
         } },
@@ -494,7 +494,7 @@ test "centralized error sets expose exact domain members and aliases" {
             "ParameterCountMismatch",
             "EmptyForInputs",
             "CaptureCountMismatch",
-            "UnexpectedElseCapture",
+
             "InvalidBranchStatement",
             "InvalidSwitchProng",
         } },
@@ -519,7 +519,7 @@ test "centralized error sets expose exact domain members and aliases" {
             "ParameterCountMismatch",
             "EmptyForInputs",
             "CaptureCountMismatch",
-            "UnexpectedElseCapture",
+
             "InvalidBranchStatement",
             "InvalidSwitchProng",
             "EmptyIdentifier",

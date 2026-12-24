@@ -145,49 +145,20 @@ pub fn emitNode(
 ) !Ast.Node.Index {
     const fast = descriptor_check.fast_sink;
     try descriptor_check.comptimeDeclaration(declaration, true, visibility, fast);
-    return emitBinding(context.emitter(allocator), name, visibility, .{
-        .is_var = declaration.kind == .variable,
-        .is_comptime = declaration.is_comptime,
-        .type_expression = declaration.type_expression,
-    }, declaration.value);
+    return emitBinding(
+        context.emitter(allocator),
+        name,
+        visibility,
+        declaration.kind == .variable,
+        declaration.is_comptime,
+        declaration.type_expression,
+        declaration.value,
+    );
 }
 
-/// Emit `[pub] const name = type;` and register its declaration node at the root.
-///
-/// Prefer the description's public `emit` method, which performs its own
-/// validation before any writes.
-///
-/// ### Usage
-///
-/// `type_description` must provide
-/// `emitType(allocator, context) !std.zig.Ast.Node.Index`, as enum, union, struct,
-/// and function descriptions do. That method emits an anonymous type in the same
-/// context. For a function description this creates a type alias, not a definition.
-///
-/// Validate the description and reserve the root before calling: this helper
-/// writes the declaration prefix before invoking `emitType`. Names must be valid
-/// identifier spellings. The context allocator is required.
-///
-/// ### Errors
-///
-/// Errors from the type emitter propagate and may leave partial syntax.
-///
-/// ### Example
-///
-/// This empty struct has no members to validate:
-///
-/// ```zig
-/// const StructDeclaration = @import("zast").StructDeclaration;
-/// const empty: StructDeclaration = .{};
-/// try Declaration.emitTypeDeclaration(allocator, &context, &empty, "Empty", .public);
-/// ```
-///
-/// ### Expected output
-///
-/// ```zig
-/// pub const Empty = struct {};
-/// ```
-pub fn emitTypeDeclaration(
+/// Package-internal helper shared by `StructDeclaration`, `UnionDeclaration`, and
+/// `EnumDeclaration` to emit `[pub] const name = type;` and register it at root.
+pub fn emitRootType(
     allocator: std.mem.Allocator,
     context: *AstContext,
     type_description: anytype,
@@ -195,30 +166,26 @@ pub fn emitTypeDeclaration(
     visibility: Visibility,
 ) !void {
     const out = context.emitter(allocator);
-    const node = try emitBinding(out, name, visibility, .{}, type_description);
+    const node = try emitBinding(out, name, visibility, false, false, null, type_description);
     try context.addDeclaration(allocator, node);
 }
-
-const BindingHeader = struct {
-    is_var: bool = false,
-    is_comptime: bool = false,
-    type_expression: ?Expression = null,
-};
 
 fn emitBinding(
     out: AstContext.Emitter,
     name: []const u8,
     visibility: Visibility,
-    header: BindingHeader,
+    is_var: bool,
+    is_comptime: bool,
+    type_expression: ?Expression,
     value_emitter: anytype,
 ) !Ast.Node.Index {
     if (visibility == .public) try out.syntax(.keyword_pub);
-    if (header.is_comptime) try out.syntax(.keyword_comptime);
-    const keyword: std.zig.Token.Tag = if (header.is_var) .keyword_var else .keyword_const;
+    if (is_comptime) try out.syntax(.keyword_comptime);
+    const keyword: std.zig.Token.Tag = if (is_var) .keyword_var else .keyword_const;
     const decl_token = try out.token(keyword, null);
     _ = try out.token(.identifier, name);
     const type_node = try Expression.emitOptionalType(
-        header.type_expression,
+        type_expression,
         out.allocator,
         out.context,
         &.{.colon},

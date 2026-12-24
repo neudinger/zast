@@ -2,7 +2,7 @@
 //! Demonstrates `switch` expressions and statements (multi-item prongs, inclusive
 //! ranges, `inline` prongs, value and pointer captures, labeled `switch` with
 //! `continue :label value`), labeled `for` and `while` loops, labeled block
-//! statements, `labeled_continue`, `labeled_break`, and `Expression.@"break"` /
+//! statements, labeled `continue`, labeled `break`, and `Expression.@"break"` /
 //! `Expression.@"continue"` via `Builder`.
 //!
 //! Expected output:

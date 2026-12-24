@@ -280,7 +280,7 @@ test "Batch 9C: labeled blocks, loops, block expressions, and jump forms" {
 
     const val_blk: Block = .{
         .label = "val_blk",
-        .statements = &.{.{ .labeled_break = .{
+        .statements = &.{.{ .@"break" = .{
             .label = "val_blk",
             .value = .{ .binary = .{ .operator = .add_wrap, .left = &acc, .right = &rhs } },
         } }},
@@ -299,8 +299,8 @@ test "Batch 9C: labeled blocks, loops, block expressions, and jump forms" {
     } };
 
     const flag: Expression = .{ .identifier = "flag" };
-    const cont_outer: Block.Statement = .{ .labeled_continue = .{ .label = "outer_for" } };
-    const brk_outer: Block.Statement = .{ .labeled_break = .{ .label = "outer_while" } };
+    const cont_outer: Block.Statement = .{ .@"continue" = .{ .label = "outer_for" } };
+    const brk_outer: Block.Statement = .{ .@"break" = .{ .label = "outer_while" } };
 
     try expectFnBody(
         allocator,
@@ -359,7 +359,7 @@ test "Batch 9D: switch expressions, statements, ranges, inline prongs, and valid
     const one: Expression = .{ .integer_literal = "1" };
     const two: Expression = .{ .integer_literal = "2" };
     const three: Expression = .{ .integer_literal = "3" };
-    const cont_sw: Block.Statement = .{ .labeled_continue = .{
+    const cont_sw: Block.Statement = .{ .@"continue" = .{
         .label = "dispatch",
         .value = .{ .enum_literal = "gamma" },
     } };
@@ -394,7 +394,7 @@ test "Batch 9D: switch expressions, statements, ranges, inline prongs, and valid
             },
             .{
                 .is_inline = true,
-                .is_else = true,
+                .items = null,
                 .body = .{ .statement = &expr_one },
             },
         },
@@ -408,7 +408,7 @@ test "Batch 9D: switch expressions, statements, ranges, inline prongs, and valid
         .condition = &tag_expr,
         .prongs = &.{
             .{ .items = &.{.{ .expression = one }}, .body = .{ .statement = &add_one } },
-            .{ .is_else = true, .body = .{ .block = .{ .statements = &.{expr_two} } } },
+            .{ .items = null, .body = .{ .block = .{ .statements = &.{expr_two} } } },
         },
         .trailing_comma = false,
     };
@@ -443,15 +443,7 @@ test "Batch 9D: switch expressions, statements, ranges, inline prongs, and valid
     // Invalid switch prongs fail cleanly before emission and in Validation.
     const empty_prong: ControlFlow.Switch = .{
         .condition = &tag_expr,
-        .prongs = &.{.{ .body = .{ .statement = &expr_one } }},
-    };
-    const mixed_else: ControlFlow.Switch = .{
-        .condition = &tag_expr,
-        .prongs = &.{.{
-            .is_else = true,
-            .items = &.{.{ .expression = one }},
-            .body = .{ .statement = &expr_one },
-        }},
+        .prongs = &.{.{ .items = &.{}, .body = .{ .statement = &expr_one } }},
     };
     const bad_decl: Block.Statement = .{ .declaration = .{
         .name = "bad",
@@ -459,14 +451,19 @@ test "Batch 9D: switch expressions, statements, ranges, inline prongs, and valid
     } };
     const decl_prong: ControlFlow.Switch = .{
         .condition = &tag_expr,
-        .prongs = &.{.{ .is_else = true, .body = .{ .statement = &bad_decl } }},
+        .prongs = &.{.{ .items = null, .body = .{ .statement = &bad_decl } }},
     };
 
     var ctx = try AstContext.init(allocator);
     defer ctx.deinit(allocator);
-    try testing.expectError(error.InvalidSwitchProng, empty_prong.emit(allocator, &ctx));
-    try testing.expectError(error.InvalidSwitchProng, mixed_else.emit(allocator, &ctx));
-    try testing.expectError(error.InvalidBranchStatement, decl_prong.emit(allocator, &ctx));
+    try testing.expectError(
+        error.InvalidSwitchProng,
+        ControlFlow.emit(empty_prong, allocator, &ctx),
+    );
+    try testing.expectError(
+        error.InvalidBranchStatement,
+        ControlFlow.emit(decl_prong, allocator, &ctx),
+    );
     try testing.expectEqual(@as(usize, 0), ctx.tokens.len);
 
     var diag: ?Diagnostics.Diagnostic = null;
@@ -475,9 +472,7 @@ test "Batch 9D: switch expressions, statements, ranges, inline prongs, and valid
         error.InvalidSwitchProng,
         Validation.validate(allocator, Expression{ .@"switch" = &empty_prong }, .{}, &diag),
     );
-    const path = try diag.?.formatPathAlloc(allocator);
-    defer allocator.free(path);
-    try testing.expectEqualStrings("switch -> prongs[0]", path);
+    try testing.expectEqualStrings("switch -> prongs[0]", diag.?.path);
 }
 
 test "Batch 9E: orelse, catch grammar-boundary matrix, defer, and errdefer" {
@@ -608,7 +603,7 @@ test "Batch 9E: orelse, catch grammar-boundary matrix, defer, and errdefer" {
     const bad_if: Block.Statement = .{ .@"if" = .{
         .condition = &opt,
         .then_body = .{ .block = .{} },
-        .else_body = .{ .statement = &defer_stmt },
+        .else_branch = .{ .body = .{ .statement = &defer_stmt } },
     } };
     try testing.expectError(
         error.InvalidBranchStatement,
@@ -690,12 +685,12 @@ test "Regressions: control-flow binary leaks, statement-leading switch/block, an
     const prong_val: Block.Statement = .{ .expression = val };
     const sel_switch: ControlFlow.Switch = .{
         .condition = &sel,
-        .prongs = &.{.{ .is_else = true, .body = .{ .statement = &prong_val } }},
+        .prongs = &.{.{ .items = null, .body = .{ .statement = &prong_val } }},
     };
     const sw_expr: Expression = .{ .@"switch" = &sel_switch };
     const val_blk: Block = .{
         .label = "ptr_blk",
-        .statements = &.{.{ .labeled_break = .{ .label = "ptr_blk", .value = val } }},
+        .statements = &.{.{ .@"break" = .{ .label = "ptr_blk", .value = val } }},
     };
     const blk_expr: Expression = .{ .block = &val_blk };
     const sw_call: Expression = .{ .call = .{ .callee = &sw_expr, .arguments = &.{arg} } };
@@ -741,7 +736,7 @@ test "Regressions: control-flow binary leaks, statement-leading switch/block, an
             .{ .@"if" = .{
                 .condition = &flag,
                 .then_body = .{ .statement = &blk_plus_stmt },
-                .else_body = .{ .statement = &prong_val },
+                .else_branch = .{ .body = .{ .statement = &prong_val } },
             } },
         },
         \\pub fn step(acc: u32, rhs: u32) void {
@@ -811,9 +806,7 @@ test "Builder, Validation diagnostics, and OOM sweeps cover Step 9 constructs" {
         Validation.validate(allocator, Expression{ .block = &bad_blk }, .{}, &diag),
     );
     try testing.expectEqual(Diagnostics.Code.invalid_identifier, diag.?.code);
-    const bad_path = try diag.?.formatPathAlloc(allocator);
-    defer allocator.free(bad_path);
-    try testing.expectEqualStrings("block -> block.label", bad_path);
+    try testing.expectEqualStrings("block -> block.label", diag.?.path);
 
     // Cycle through Expression.@"orelse" fails with CycleDetected.
     var cyclic: Expression = .{ .identifier = "seed" };

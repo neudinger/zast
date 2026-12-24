@@ -154,14 +154,12 @@ pub const IfExprOptions = struct {
     else_capture: ?[]const u8 = null,
 };
 
-/// Optional captures and fallback branch for `stmtIf`.
+/// Optional payload capture and fallback branch for `stmtIf`.
 pub const IfOptions = struct {
     /// Optional payload capture `|name|` or `|*name|`; its name is escaped via `escapeCapture`.
     payload_capture: ?ControlFlow.Capture = null,
-    /// Optional error capture identifier after `else`; escaped via `escapeCapture`.
-    else_capture: ?[]const u8 = null,
-    /// Optional `else` branch; deeply copied into the builder arena when present.
-    else_body: ?ControlFlow.Body = null,
+    /// Optional `else` branch (capture escaped via `escapeCapture`, body deep-copied).
+    else_branch: ?ControlFlow.ElseBranch = null,
 };
 
 /// Optional label, inline flag, and fallback branch for `stmtFor`.
@@ -184,10 +182,8 @@ pub const WhileOptions = struct {
     payload_capture: ?ControlFlow.Capture = null,
     /// Optional `: (...)` continue clause; deeply copied into the builder arena when present.
     continue_expression: ?ControlFlow.ContinueExpression = null,
-    /// Optional error capture identifier after `else`; escaped via `escapeCapture`.
-    else_capture: ?[]const u8 = null,
-    /// Optional `else` branch; deeply copied into the builder arena when present.
-    else_body: ?ControlFlow.Body = null,
+    /// Optional `else` branch (capture escaped via `escapeCapture`, body deep-copied).
+    else_branch: ?ControlFlow.ElseBranch = null,
 };
 
 /// Optional label and trailing-comma setting for `switchExpr` and `stmtSwitch`.
@@ -655,7 +651,7 @@ pub fn switchElse(
     options: SwitchProngOptions,
 ) BuildError!ControlFlow.SwitchProng {
     return self.importAs(ControlFlow.SwitchProng, merge(.{
-        .is_else = true,
+        .items = @as(?[]const ControlFlow.SwitchCaseItem, null),
         .capture = rawCap(options.capture),
         .body = body,
     }, options));
@@ -804,12 +800,12 @@ pub fn stmtReturn(self: *Self, value: ?*const Expression) BuildError!Block.State
 
 /// Build a `break;` (`value == null`) or `break value;` statement, deep-copying into the arena.
 pub fn stmtBreak(self: *Self, value: ?*const Expression) BuildError!Block.Statement {
-    return self.stmt(.@"break", value);
+    return self.stmt(.@"break", .{ .value = value });
 }
 
 /// Build a `continue;` statement.
 pub fn stmtContinue() Block.Statement {
-    return .{ .@"continue" = {} };
+    return .{ .@"continue" = .{} };
 }
 
 /// Build a `break :label [value];` statement, escaping `raw_label` and deep-copying `value`.
@@ -818,7 +814,7 @@ pub fn stmtLabeledBreak(
     raw_label: []const u8,
     value: ?*const Expression,
 ) BuildError!Block.Statement {
-    return self.stmt(.labeled_break, .{ .label = raw(.ident, raw_label), .value = value });
+    return self.stmt(.@"break", .{ .label = raw(.ident, raw_label), .value = value });
 }
 
 /// Build a `continue :label [value];` statement, escaping `raw_label` and deep-copying `value`.
@@ -827,7 +823,7 @@ pub fn stmtLabeledContinue(
     raw_label: []const u8,
     value: ?*const Expression,
 ) BuildError!Block.Statement {
-    return self.stmt(.labeled_continue, .{ .label = raw(.ident, raw_label), .value = value });
+    return self.stmt(.@"continue", .{ .label = raw(.ident, raw_label), .value = value });
 }
 
 /// Allocate a statement `Block`, validating embedded names and deep-copying `statements`.
@@ -893,12 +889,12 @@ pub fn stmtIf(
     then_body: ControlFlow.Body,
     options: IfOptions,
 ) BuildError!Block.Statement {
-    return self.stmt(.@"if", merge(.{
+    return self.stmt(.@"if", .{
         .condition = condition,
         .payload_capture = rawCap(options.payload_capture),
         .then_body = then_body,
-        .else_capture = rawOpt(.capture, options.else_capture),
-    }, options));
+        .else_branch = rawElse(options.else_branch),
+    });
 }
 
 /// Build a `for` (or `inline for` via `.{ .is_inline = true }`) statement.
@@ -930,7 +926,7 @@ pub fn stmtWhile(
         .label = rawOpt(.ident, options.label),
         .condition = condition,
         .payload_capture = rawCap(options.payload_capture),
-        .else_capture = rawOpt(.capture, options.else_capture),
+        .else_branch = rawElse(options.else_branch),
         .body = body,
     }, options));
 }
@@ -1162,10 +1158,15 @@ fn rawOpt(comptime kind: RawKind, bytes: ?[]const u8) ?Raw(kind) {
 
 const RawCapture = struct { capture: ControlFlow.Capture };
 const RawCaptureSlice = struct { captures: []const ControlFlow.Capture };
+const RawElseBranch = struct { branch: ControlFlow.ElseBranch };
 const RawModifier = struct { modifier: FunctionDeclaration.Modifier };
 
 fn rawCap(capture: ?ControlFlow.Capture) ?RawCapture {
     return if (capture) |val| .{ .capture = val } else null;
+}
+
+fn rawElse(branch: ?ControlFlow.ElseBranch) ?RawElseBranch {
+    return if (branch) |val| .{ .branch = val } else null;
 }
 
 fn Merged(comptime Primary: type, comptime Options: type) type {
@@ -1299,6 +1300,10 @@ fn validateAs(
         for (value.captures) |cap| try descriptor_check.validateRawName(cap.name);
         return;
     }
+    if (ValueType == RawElseBranch) {
+        if (value.branch.capture) |cap| try descriptor_check.validateRawName(cap);
+        return self.validateAs(ControlFlow.Body, value.branch.body, seen);
+    }
     if (ValueType == RawModifier) return;
     if (ValueType == StructInitField) {
         try descriptor_check.validateRawName(value.name);
@@ -1402,18 +1407,22 @@ fn cloneAs(
     if (Target == @FieldType(Expression, "type_description")) return value;
     if (comptime isRawType(ValueType)) {
         return switch (ValueType.raw_kind) {
-            .ident => self.escapeName(value.bytes, false),
-            .capture => self.escapeName(value.bytes, true),
-            .binding, .builtin => self.dupeOwned(value.bytes),
+            .ident => try self.escapeName(value.bytes, false),
+            .capture => try self.escapeName(value.bytes, true),
+            .binding, .builtin => try self.dupeOwned(value.bytes),
         };
     }
-    if (ValueType == RawCapture) return self.escapeCapture(value.capture);
+    if (ValueType == RawCapture) return try self.escapeCapture(value.capture);
     if (ValueType == RawCaptureSlice) {
         const copied = try self.allocator().alloc(ControlFlow.Capture, value.captures.len);
         for (value.captures, copied) |cap, *slot| slot.* = try self.escapeCapture(cap);
         try self.markOwnedSlice(copied);
         return copied;
     }
+    if (ValueType == RawElseBranch) return .{
+        .capture = if (value.branch.capture) |cap| try self.escapeName(cap, true) else null,
+        .body = try self.cloneAs(ControlFlow.Body, value.branch.body, memo),
+    };
     if (ValueType == RawModifier) {
         return switch (value.modifier) {
             .@"extern" => |maybe_raw| .{

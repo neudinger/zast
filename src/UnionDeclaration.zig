@@ -322,5 +322,5 @@ pub fn emit(
     // Validate before writing the declaration prefix.
     try self.validateFields();
 
-    return Declaration.emitTypeDeclaration(allocator, context, self, name, visibility);
+    return Declaration.emitRootType(allocator, context, self, name, visibility);
 }

@@ -2,8 +2,8 @@
 //!
 //! `Validation` provides two independent safety layers:
 //!
-//! 1. **Preflight descriptor validation** (`validateDeclaration` for named root
-//!    declarations and `validate` for standalone built-in descriptors): walks
+//! 1. **Preflight descriptor validation** (`validate`, with optional
+//!    `Options.declaration_name` for named root declarations): walks
 //!    borrowed descriptor graphs in `O(|V| + |E|)` time using three-color DFS
 //!    with memoized subtree metrics. Detects pointer and slice cycles
 //!    (`CycleDetected`), excessive nesting (`DepthLimitExceeded`), exponential
@@ -79,7 +79,7 @@ const Ast = std.zig.Ast;
 const Diagnostic = Diagnostics.Diagnostic;
 const NameRole = descriptor_check.NameRole;
 const NodeKey = descriptor_check.NodeKey;
-const PathSegment = Diagnostics.PathSegment;
+const Segment = descriptor_check.Segment;
 
 /// Graph-validation error domain (`errors.ValidationError`).
 pub const Error = errors.ValidationError;
@@ -99,6 +99,10 @@ pub const OpaquePolicy = enum {
 
 /// Configuration limits and policies for preflight descriptor graph validation.
 pub const Options = struct {
+    /// Optional root declaration name; when non-null, validates the name as a
+    /// binding identifier, prefixes diagnostic paths with `declaration("<name>")`,
+    /// and treats non-declaration roots as opaque custom emitters.
+    declaration_name: ?[]const u8 = null,
     /// Maximum nesting depth from the validated root before `DepthLimitExceeded`.
     max_depth: usize = 512,
     /// Maximum estimated emitted AST node count (after shared-DAG expansion)
@@ -123,50 +127,21 @@ pub const Report = struct {
     opaque_nodes_seen: usize = 0,
 };
 
-/// Validate one named root declaration descriptor before emitting it.
-///
-/// Accepts both built-in descriptors (`Declaration`, `EnumDeclaration`,
-/// `UnionDeclaration`, `StructDeclaration`, `FunctionDeclaration`, by value or
-/// single-item pointer) and custom root emitters (governed by
-/// `options.opaque_policy`). Validates `name` as a binding identifier when
-/// `options.validate_token_spellings` is `true`.
-///
-/// Resets `diagnostic_out.*` to `null` when provided; on any non-allocation
-/// error, populates it with an owned `Diagnostic` freed via `deinit(allocator)`.
-pub fn validateDeclaration(
-    allocator: Allocator,
-    description: anytype,
-    name: []const u8,
-    options: Options,
-    diagnostic_out: ?*?Diagnostic,
-) CheckError!Report {
-    return runRoot(allocator, true, &description, name, options, diagnostic_out);
-}
-
-/// Validate a standalone built-in descriptor graph starting at `target`.
+/// Validate a descriptor graph starting at `target`.
 ///
 /// Accepts `Expression`, `Block`, `Declaration`, `EnumDeclaration`,
-/// `UnionDeclaration`, `StructDeclaration`, or `FunctionDeclaration` (by value
-/// or single-item pointer; prefer passing `&target` to preserve root pointer
-/// identity on direct self-cycles). Named function definitions require named
-/// parameters. Unsupported types are rejected at compile time.
+/// `UnionDeclaration`, `StructDeclaration`, `FunctionDeclaration` (by value or
+/// single-item pointer; prefer passing `&target` to preserve root pointer
+/// identity on direct self-cycles), or custom root emitters (governed by
+/// `options.opaque_policy`). When `options.declaration_name` is non-null,
+/// validates the name as a binding identifier and prefixes diagnostic paths
+/// with `declaration("<name>")`.
 ///
 /// Resets `diagnostic_out.*` to `null` when provided and populates an owned
 /// `Diagnostic` on any non-allocation error.
 pub fn validate(
     allocator: Allocator,
     target: anytype,
-    options: Options,
-    diagnostic_out: ?*?Diagnostic,
-) CheckError!Report {
-    return runRoot(allocator, false, &target, null, options, diagnostic_out);
-}
-
-fn runRoot(
-    allocator: Allocator,
-    comptime allow_opaque: bool,
-    raw_ptr: anytype,
-    declaration_name: ?[]const u8,
     options: Options,
     diagnostic_out: ?*?Diagnostic,
 ) CheckError!Report {
@@ -178,12 +153,13 @@ fn runRoot(
     };
     defer validator.deinit();
 
-    if (declaration_name) |name| {
-        try validator.pushPath(.{ .declaration = name });
+    if (options.declaration_name) |name| {
+        try validator.pushPath(.{ .named = .{ "declaration", name } });
         try validator.checkName(.binding, name);
     }
-    defer if (declaration_name != null) validator.popPath();
+    defer if (options.declaration_name != null) validator.popPath();
 
+    const raw_ptr = &target;
     const target_ptr = switch (@typeInfo(@TypeOf(raw_ptr.*))) {
         .pointer => |info| if (info.size == .one) raw_ptr.* else raw_ptr,
         else => raw_ptr,
@@ -196,15 +172,11 @@ fn runRoot(
         StructDeclaration,
         FunctionDeclaration,
         => try validator.visitValue(target_ptr, 0),
-        Expression, Block => if (allow_opaque)
-            try validator.visitOpaque(0, "custom root emitter")
+        Expression, Block => if (options.declaration_name != null)
+            try validator.visitOpaque(0)
         else
             try validator.visitValue(target_ptr, 0),
-        else => if (allow_opaque)
-            try validator.visitOpaque(0, "custom root emitter")
-        else
-            @compileError("Validation.validate expects a built-in descriptor, found " ++
-                @typeName(BaseType)),
+        else => try validator.visitOpaque(0),
     };
     return validator.totals;
 }
@@ -579,6 +551,17 @@ fn slotName(
     return prefix ++ field_name;
 }
 
+fn formatSegmentsAlloc(allocator: Allocator, segments: []const Segment) Allocator.Error![]u8 {
+    if (segments.len == 0) return allocator.dupe(u8, "<root>");
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    for (segments, 0..) |segment, index| {
+        if (index != 0) out.writer.writeAll(" -> ") catch return error.OutOfMemory;
+        segment.format(&out.writer) catch return error.OutOfMemory;
+    }
+    return out.toOwnedSlice();
+}
+
 const Validator = struct {
     pub const Error = CheckError;
 
@@ -586,7 +569,7 @@ const Validator = struct {
     options: Options,
     diagnostic_out: ?*?Diagnostic,
     states: std.AutoHashMapUnmanaged(NodeKey, VisitState) = .empty,
-    path: std.ArrayList(PathSegment) = .empty,
+    path: std.ArrayList(Segment) = .empty,
     totals: Report = .{},
 
     fn deinit(self: *Validator) void {
@@ -594,7 +577,7 @@ const Validator = struct {
         self.path.deinit(self.allocator);
     }
 
-    fn pushPath(self: *Validator, segment: PathSegment) Allocator.Error!void {
+    fn pushPath(self: *Validator, segment: Segment) Allocator.Error!void {
         if (self.diagnostic_out != null) try self.path.append(self.allocator, segment);
     }
 
@@ -604,48 +587,43 @@ const Validator = struct {
 
     fn failCode(
         self: *Validator,
-        segments: []const PathSegment,
+        segments: []const Segment,
         err: errors.Error,
         code: Diagnostics.Code,
-        detail: []const u8,
     ) CheckError {
         if (self.diagnostic_out) |slot| {
             const base_len = self.path.items.len;
             self.path.appendSlice(self.allocator, segments) catch |alloc| return alloc;
             defer self.path.shrinkRetainingCapacity(base_len);
-            slot.* = Diagnostic.init(self.allocator, code, self.path.items, detail) catch |alloc| {
+            const path = formatSegmentsAlloc(self.allocator, self.path.items) catch |alloc| {
                 return alloc;
             };
+            errdefer self.allocator.free(path);
+            slot.* = Diagnostic.initOwned(
+                self.allocator,
+                code,
+                path,
+                Diagnostics.errorDetail(err),
+            ) catch |alloc| return alloc;
         }
         return err;
     }
 
-    pub fn fail(
-        self: *Validator,
-        segments: []const PathSegment,
-        err: errors.Error,
-        detail: []const u8,
-    ) CheckError {
-        return self.failCode(segments, err, Diagnostics.codeFromError(err), detail);
+    pub fn fail(self: *Validator, segments: []const Segment, err: errors.Error) CheckError {
+        return self.failCode(segments, err, Diagnostics.codeFromError(err));
     }
 
     fn enterDepth(self: *Validator, current_depth: usize) CheckError!void {
-        if (current_depth > self.options.max_depth) return self.fail(
-            &.{},
-            error.DepthLimitExceeded,
-            "descriptor nesting exceeds max_depth",
-        );
+        if (current_depth > self.options.max_depth) {
+            return self.fail(&.{}, error.DepthLimitExceeded);
+        }
         self.totals.max_depth_seen = @max(self.totals.max_depth_seen, current_depth);
     }
 
     fn addEmittedNodes(self: *Validator, count: usize) CheckError!void {
         self.totals.estimated_emitted_nodes +|= count;
         if (self.totals.estimated_emitted_nodes > self.options.max_emitted_nodes) {
-            return self.fail(
-                &.{},
-                error.NodeBudgetExceeded,
-                "estimated emitted AST nodes exceed max_emitted_nodes",
-            );
+            return self.fail(&.{}, error.NodeBudgetExceeded);
         }
     }
 
@@ -658,11 +636,7 @@ const Validator = struct {
     fn beginVisit(self: *Validator, key: NodeKey, depth: usize) CheckError!?SubtreeMetrics {
         const gop = try self.states.getOrPut(self.allocator, key);
         if (gop.found_existing) switch (gop.value_ptr.*) {
-            .visiting => return self.fail(
-                &.{},
-                error.CycleDetected,
-                "cycle detected in descriptor graph",
-            ),
+            .visiting => return self.fail(&.{}, error.CycleDetected),
             .visited => |cached| {
                 try self.enterDepth(depth +| cached.max_depth);
                 try self.addEmittedNodes(cached.emitted_nodes);
@@ -684,7 +658,7 @@ const Validator = struct {
 
     fn checkNameAt(
         self: *Validator,
-        segments: []const PathSegment,
+        segments: []const Segment,
         role: NameRole,
         spelling: []const u8,
     ) CheckError!void {
@@ -692,11 +666,7 @@ const Validator = struct {
         descriptor_check.validateNameRole(role, spelling) catch |err| {
             const code: Diagnostics.Code =
                 if (role == .capture) .invalid_capture else .invalid_identifier;
-            const detail = if (err == error.EmptyIdentifier)
-                "identifier spelling must not be empty"
-            else
-                "invalid Zig identifier or builtin spelling";
-            return self.failCode(segments, err, code, detail);
+            return self.failCode(segments, err, code);
         };
     }
 
@@ -738,9 +708,9 @@ const Validator = struct {
         metrics.merge(try self.visitValue(target, depth + 1), 1);
     }
 
-    fn visitOpaque(self: *Validator, depth: usize, detail: []const u8) CheckError!SubtreeMetrics {
+    fn visitOpaque(self: *Validator, depth: usize) CheckError!SubtreeMetrics {
         if (self.options.opaque_policy == .reject) {
-            return self.fail(&.{}, error.OpaqueDescriptorUnchecked, detail);
+            return self.fail(&.{}, error.OpaqueDescriptorUnchecked);
         }
         try self.enterDepth(depth);
         var metrics = try self.beginNode(1);
@@ -775,6 +745,11 @@ const Validator = struct {
                 if (field_val) |cap| {
                     try self.checkNameAt(&.{.{ .slot = slot }}, .capture, cap.name);
                 }
+            } else if (FieldType == ?ControlFlow.ElseBranch) {
+                if (field_val) |branch| {
+                    try self.checkOptName(prefix ++ "else_capture", .capture, branch.capture);
+                    try self.mergeChild(metrics, prefix ++ "else_body", branch.body, depth);
+                }
             } else switch (@typeInfo(FieldType)) {
                 .void, .bool, .int, .float, .@"enum" => {},
                 .pointer => |info| switch (info.size) {
@@ -789,6 +764,12 @@ const Validator = struct {
                         );
                     },
                     else => @compileError("unsupported pointer: " ++ @typeName(FieldType)),
+                },
+                .optional => |opt| switch (@typeInfo(opt.child)) {
+                    .pointer => |info| if (info.size == .slice) {
+                        if (field_val) |slice| try self.mergeSlice(metrics, slice, .element, depth);
+                    } else try self.mergeChild(metrics, slot, field_val, depth),
+                    else => try self.mergeChild(metrics, slot, field_val, depth),
                 },
                 else => try self.mergeChild(metrics, slot, field_val, depth),
             }
@@ -814,27 +795,24 @@ const Validator = struct {
         var slice_metrics: SubtreeMetrics = .{};
         for (items, 0..) |*item, index| switch (ElemType) {
             Expression, Block.Statement => {
-                const seg: PathSegment = if (ElemType == Block.Statement)
-                    .{ .statement = index }
+                const kind = if (ElemType == Block.Statement)
+                    "statements"
                 else if (expr_role == .argument)
-                    .{ .argument = index }
+                    "arguments"
                 else
-                    .{ .element = index };
-                try self.pushPath(seg);
+                    "elements";
+                try self.pushPath(.{ .indexed = .{ kind, index } });
                 defer self.popPath();
                 slice_metrics.merge(try self.visitValue(item, child_depth), 0);
             },
             ControlFlow.Capture => try self.checkNameAt(
-                &.{.{ .for_capture = index }},
+                &.{.{ .indexed = .{ "captures", index } }},
                 .capture,
                 item.name,
             ),
             ControlFlow.ForInput, ControlFlow.SwitchCaseItem => {
-                const seg: PathSegment = if (ElemType == ControlFlow.ForInput)
-                    .{ .for_input = index }
-                else
-                    .{ .switch_item = index };
-                try self.pushPath(seg);
+                const kind = if (ElemType == ControlFlow.ForInput) "inputs" else "items";
+                try self.pushPath(.{ .indexed = .{ kind, index } });
                 defer self.popPath();
                 switch (item.*) {
                     .expression => |*expr| {
@@ -855,7 +833,7 @@ const Validator = struct {
                 }
             },
             ControlFlow.SwitchProng => {
-                try self.pushPath(.{ .switch_prong = index });
+                try self.pushPath(.{ .indexed = .{ "prongs", index } });
                 defer self.popPath();
                 try self.enterDepth(child_depth);
                 var prong_metrics = try self.beginNode(1);
@@ -864,7 +842,7 @@ const Validator = struct {
             },
             Field => slice_metrics.merge(try self.visitField(item.*, index, child_depth), 0),
             FunctionDeclaration.Parameter => {
-                try self.pushPath(.{ .parameter = index });
+                try self.pushPath(.{ .indexed = .{ "parameters", index } });
                 defer self.popPath();
                 try self.checkName(.parameter, item.name.?);
                 if (item.type_expression) |type_expr| {
@@ -874,7 +852,11 @@ const Validator = struct {
                 }
             },
             Expression.InitializerField => {
-                try self.checkNameAt(&.{.{ .field_index = index }}, .identifier, item.name);
+                try self.checkNameAt(
+                    &.{.{ .indexed = .{ "fields", index } }},
+                    .identifier,
+                    item.name,
+                );
                 try self.pushPath(descriptor_check.fieldSegment(item.name, index));
                 defer self.popPath();
                 slice_metrics.merge(try self.visitValue(&item.value, child_depth), 0);
@@ -884,7 +866,11 @@ const Validator = struct {
                     slice_metrics.merge(try self.visitField(field, index, child_depth), 0);
                 },
                 inline .function, .declaration => |entry| {
-                    try self.checkNameAt(&.{.{ .member_index = index }}, .binding, entry.name);
+                    try self.checkNameAt(
+                        &.{.{ .indexed = .{ "members", index } }},
+                        .binding,
+                        entry.name,
+                    );
                     try self.pushPath(descriptor_check.memberSegment(entry.name, index));
                     defer self.popPath();
                     slice_metrics.merge(try self.visitValue(entry.declaration, child_depth), 0);
@@ -916,7 +902,7 @@ const Validator = struct {
         return switch (ValueType) {
             Expression => self.visitExpr(value, depth),
             Declaration => self.visitDeclaration(value, false, depth),
-            Block, Block.Assignment, Block.Jump, Block.LabeledJump => struct_blk: {
+            Block, Block.Assignment, Block.Jump => struct_blk: {
                 try self.enterDepth(depth);
                 const has_label = @hasField(ValueType, "label");
                 if (has_label) {
@@ -1016,7 +1002,7 @@ const Validator = struct {
         depth: usize,
     ) CheckError!SubtreeMetrics {
         try self.enterDepth(depth);
-        try self.checkNameAt(&.{.{ .field_index = index }}, .identifier, field.name);
+        try self.checkNameAt(&.{.{ .indexed = .{ "fields", index } }}, .identifier, field.name);
         var metrics = try self.beginNode(1);
         try self.pushPath(descriptor_check.fieldSegment(field.name, index));
         defer self.popPath();
@@ -1033,14 +1019,14 @@ const Validator = struct {
         try self.enterDepth(depth);
         try descriptor_check.functionHeader(&function, true, self);
         if (self.options.validate_token_spellings) {
-            descriptor_check.externLibrary(function.modifier, true) catch |err| return self.fail(
-                &.{.{ .slot = "modifier.extern" }},
-                err,
-                "invalid, empty, or NUL-containing extern library string literal",
-            );
+            descriptor_check.externLibrary(function.modifier, true) catch |err| {
+                return self.fail(&.{.{ .slot = "modifier.extern" }}, err);
+            };
         }
         for (function.parameters, 0..) |param, index| {
-            const param_sink = descriptor_check.prefixSink(self, .{ .parameter = index });
+            const param_sink = descriptor_check.prefixSink(self, .{
+                .indexed = .{ "parameters", index },
+            });
             try descriptor_check.parameter(param, true, param_sink);
         }
         var metrics = try self.beginNode(if (function.modifier == .@"extern") 1 else 2);
@@ -1072,12 +1058,10 @@ const Validator = struct {
                 try self.mergeChild(&metrics, @tagName(tag), body, depth);
                 return metrics;
             },
-            .@"continue" => self.beginNode(1),
-            inline .return_value, .@"break" => |maybe_val, tag| jump_blk: {
+            .return_value => |maybe_val| ret_blk: {
                 var metrics = try self.beginNode(1);
-                const slot = if (tag == .return_value) "return" else "break";
-                try self.mergeChild(&metrics, slot, maybe_val, depth);
-                break :jump_blk metrics;
+                try self.mergeChild(&metrics, "return", maybe_val, depth);
+                break :ret_blk metrics;
             },
             inline else => |payload| self.visitValue(payload, depth),
         };
@@ -1088,14 +1072,8 @@ const Validator = struct {
         const prefix = if (is_while) "while" else "if";
         const body_slot = if (is_while) "body" else "then_body";
         const body = if (is_while) stmt.body else stmt.then_body;
-        try descriptor_check.controlBranches(
-            prefix,
-            body_slot,
-            body,
-            stmt.else_body,
-            stmt.else_capture,
-            self,
-        );
+        const else_body = if (stmt.else_branch) |branch| branch.body else null;
+        try descriptor_check.controlBranches(prefix, body_slot, body, else_body, self);
         if (is_while) try self.checkOptName("while.label", .binding, stmt.label);
         var metrics = try self.beginNode(1);
         try self.visitStructFields(&metrics, prefix ++ ".", is_while, stmt, depth);
@@ -1104,7 +1082,7 @@ const Validator = struct {
 
     fn visitFor(self: *Validator, stmt: ControlFlow.For, depth: usize) CheckError!SubtreeMetrics {
         try descriptor_check.forHeader(stmt.inputs.len, stmt.captures.len, self);
-        try descriptor_check.controlBranches("for", "body", stmt.body, stmt.else_body, null, self);
+        try descriptor_check.controlBranches("for", "body", stmt.body, stmt.else_body, self);
         try self.checkOptName("for.label", .binding, stmt.label);
         var metrics = try self.beginNode(1);
         try self.visitStructFields(&metrics, "for.", true, stmt, depth);
@@ -1119,7 +1097,9 @@ const Validator = struct {
         try self.enterDepth(depth);
         try self.checkOptName("switch.label", .binding, stmt.label);
         for (stmt.prongs, 0..) |prong, index| {
-            const prong_sink = descriptor_check.prefixSink(self, .{ .switch_prong = index });
+            const prong_sink = descriptor_check.prefixSink(self, .{
+                .indexed = .{ "prongs", index },
+            });
             try descriptor_check.switchProng(prong, prong_sink);
         }
         var metrics = try self.beginNode(1);
@@ -1128,12 +1108,7 @@ const Validator = struct {
     }
 
     fn visitExpr(self: *Validator, expr: Expression, depth: usize) CheckError!SubtreeMetrics {
-        if (expr == .type_description) {
-            return self.visitOpaque(
-                depth,
-                "opaque Expression.fromType descriptor cannot be validated under reject policy",
-            );
-        }
+        if (expr == .type_description) return self.visitOpaque(depth);
         try self.enterDepth(depth);
         var metrics = try self.beginNode(1);
         switch (expr) {
@@ -1146,12 +1121,16 @@ const Validator = struct {
                         .char_literal => Literal.validateCharLiteral(spelling),
                         else => comptime unreachable,
                     };
-                    check catch |err| return self.fail(&.{}, err, "invalid Zig literal spelling");
+                    check catch |err| return self.fail(&.{}, err);
                 }
             },
             .identifier, .enum_literal => |spelling| try self.checkName(.identifier, spelling),
             .error_set_type => |names| for (names, 0..) |err_name, index| {
-                try self.checkNameAt(&.{.{ .error_name = index }}, .identifier, err_name);
+                try self.checkNameAt(
+                    &.{.{ .indexed = .{ "error_set", index } }},
+                    .identifier,
+                    err_name,
+                );
             },
             .pointer_type => |desc| {
                 try descriptor_check.pointerType(desc, self);

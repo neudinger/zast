@@ -815,10 +815,10 @@ fn buildFromMutableStackBuffers(builder: *Builder) !struct {
     stack_type = .{ .integer_literal = "999" };
     stack_tag = .{ .integer_literal = "999" };
     stack_field_acc = .{ .integer_literal = "999" };
-    stack_inner_stmt = .{ .@"continue" = {} };
-    stack_inner_stmts[0] = .{ .@"continue" = {} };
+    stack_inner_stmt = .{ .@"continue" = .{} };
+    stack_inner_stmts[0] = .{ .@"continue" = .{} };
     stack_nested_block = .{ .statements = &.{} };
-    stack_body_stmts[0] = .{ .@"continue" = {} };
+    stack_body_stmts[0] = .{ .@"continue" = .{} };
     stack_params[0] = .{ .name = "CLOBBER", .type_expression = null, .is_anytype = true };
     stack_decl = .{ .kind = .variable, .value = .{ .integer_literal = "0" } };
     stack_members[0] = .{ .field = .{ .name = "CLOBBER" } };
