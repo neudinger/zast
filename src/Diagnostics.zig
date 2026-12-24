@@ -136,7 +136,7 @@ pub const Diagnostic = struct {
     }
 };
 
-fn knownErrorInfo(err: errors.Error) struct { Code, []const u8 } {
+fn errorInfo(err: anyerror) struct { Code, []const u8 } {
     const desc: Code = .invalid_descriptor;
     const life: Code = .invalid_lifecycle;
     const ident: Code = .invalid_identifier;
@@ -181,16 +181,17 @@ fn knownErrorInfo(err: errors.Error) struct { Code, []const u8 } {
             "C pointer rejects allowzero",
         },
         error.UnexpectedEnumFieldType => .{ desc, "enum fields cannot have type_expression" },
+        else => .{ desc, @errorName(err) },
     };
 }
 
-fn errorInfo(err: anyerror) struct { Code, []const u8 } {
-    inline for (@typeInfo(errors.Error).error_set.error_names.?) |err_name| {
-        if (err == @field(errors.Error, err_name)) {
-            return knownErrorInfo(@field(errors.Error, err_name));
+comptime {
+    for (@typeInfo(errors.Error).error_set.error_names.?) |err_name| {
+        const known: anyerror = @field(errors.Error, err_name);
+        if (std.mem.eql(u8, errorInfo(known)[1], err_name)) {
+            @compileError("Diagnostics.errorInfo missing explicit entry for error." ++ err_name);
         }
     }
-    return .{ .invalid_descriptor, @errorName(err) };
 }
 
 /// Map any `zast` or custom error to its corresponding `Diagnostics.Code`.

@@ -277,7 +277,7 @@ pub fn expr(
 ) BuildError!*const Expression {
     var memo: CloneMemo = .empty;
     defer memo.deinit(self.arena.child_allocator);
-    return self.box(try self.importExprTag(tag, payload, &memo));
+    return self.box(try self.importUnionVariant(Expression, @tagName(tag), payload, &memo));
 }
 
 /// Construct any `Block.Statement` variant by `tag`, validating and cloning `payload` into arena.
@@ -442,7 +442,7 @@ pub fn param(
         .type_spec = if (type_expression) |expr_ptr|
             ParamType{ .explicit = expr_ptr }
         else
-            ParamType.@"anytype",
+            .@"anytype",
     });
 }
 
@@ -477,8 +477,7 @@ pub fn func(
 }
 
 fn markOwnedSlice(self: *Self, slice_val: anytype) AllocError!void {
-    if (slice_val.len == 0) return;
-    try self.owned_ptrs.put(self.allocator(), NodeKey.of(slice_val), {});
+    if (slice_val.len != 0) try self.owned_ptrs.put(self.allocator(), NodeKey.of(slice_val), {});
 }
 
 fn dupeOwned(self: *Self, bytes: []const u8) AllocError![]const u8 {
@@ -513,15 +512,6 @@ fn isStringLike(comptime Candidate: type) bool {
         @typeInfo(@typeInfo(Candidate).pointer.child).array.child == u8;
 }
 
-fn isTupleValue(comptime Candidate: type) bool {
-    const Base = if (isSinglePtr(Candidate)) @typeInfo(Candidate).pointer.child else Candidate;
-    return @typeInfo(Base) == .@"struct" and @typeInfo(Base).@"struct".is_tuple;
-}
-
-fn isArrayPtr(comptime Candidate: type) bool {
-    return isSinglePtr(Candidate) and @typeInfo(@typeInfo(Candidate).pointer.child) == .array;
-}
-
 fn importAs(self: *Self, comptime Target: type, value: anytype) BuildError!Target {
     var memo: CloneMemo = .empty;
     defer memo.deinit(self.arena.child_allocator);
@@ -553,14 +543,15 @@ fn singleUnionField(comptime Target: type, comptime ValueType: type) []const u8 
     return tag_name;
 }
 
-fn importExprTag(
+fn importUnionVariant(
     self: *Self,
-    comptime tag: std.meta.Tag(Expression),
+    comptime Target: type,
+    comptime tag_name: []const u8,
     payload: anytype,
     memo: *CloneMemo,
-) BuildError!Expression {
-    const FieldType = @FieldType(Expression, @tagName(tag));
-    switch (tag) {
+) BuildError!Target {
+    const FieldType = @FieldType(Target, tag_name);
+    if (Target == Expression) switch (@field(std.meta.Tag(Expression), tag_name)) {
         .integer_literal => try Literal.validateIntegerLiteral(payload),
         .string_literal => try Literal.validateStringLiteral(payload),
         .char_literal => try Literal.validateCharLiteral(payload),
@@ -571,8 +562,10 @@ fn importExprTag(
             return .{ .error_set_type = names };
         },
         else => {},
-    }
-    return @unionInit(Expression, @tagName(tag), try self.importVal(FieldType, payload, memo));
+    };
+    const result = @unionInit(Target, tag_name, try self.importVal(FieldType, payload, memo));
+    if (Target == FunctionDeclaration.Modifier) try descriptor_check.externLibrary(result, true);
+    return result;
 }
 
 fn importStringField(
@@ -583,21 +576,21 @@ fn importStringField(
     field_value: anytype,
 ) BuildError!FieldType {
     const ValueType = @TypeOf(field_value);
-    const role = comptime descriptor_check.stringFieldRole(ParentType, field_name);
-    if (FieldType == ?[]const u8) {
-        if (ValueType == @TypeOf(null)) return null;
-        if (comptime @typeInfo(ValueType) == .optional) {
-            const spelling = field_value orelse return null;
-            try descriptor_check.validateNameRole(role, spelling);
-            return try self.dupeOwned(spelling);
-        }
-    }
-    if (comptime !isStringLike(ValueType)) {
+    const spelling = if (FieldType == ?[]const u8 and ValueType == @TypeOf(null))
+        return null
+    else if (FieldType == ?[]const u8 and @typeInfo(ValueType) == .optional)
+        (field_value orelse return null)
+    else
+        field_value;
+    if (comptime !isStringLike(@TypeOf(spelling))) {
         @compileError("expected string for field '" ++ field_name ++ "' on " ++
             @typeName(ParentType));
     }
-    try descriptor_check.validateNameRole(role, field_value);
-    return try self.dupeOwned(field_value);
+    try descriptor_check.validateNameRole(
+        comptime descriptor_check.stringFieldRole(ParentType, field_name),
+        spelling,
+    );
+    return try self.dupeOwned(spelling);
 }
 
 fn importVal(
@@ -632,16 +625,6 @@ fn importVal(
         }
         return self.importVal(Target, value.*, memo);
     }
-    if (Target == Expression) {
-        if (comptime @typeInfo(ValueType) == .@"struct") {
-            const tag_name = comptime singleUnionField(Expression, ValueType);
-            const tag = comptime @field(std.meta.Tag(Expression), tag_name);
-            return self.importExprTag(tag, @field(value, tag_name), memo);
-        }
-        return switch (value) {
-            inline else => |payload, tag| self.importExprTag(tag, payload, memo),
-        };
-    }
     return switch (@typeInfo(Target)) {
         .void, .bool, .int, .float, .@"enum" => value,
         .optional => |info| if (ValueType == @TypeOf(null))
@@ -661,19 +644,27 @@ fn importVal(
                     }
                     break :slice_blk try self.dupeOwned(value);
                 }
-                if (comptime isTupleValue(ValueType)) {
-                    const tup = if (comptime isSinglePtr(ValueType)) value.* else value;
-                    const fields = @typeInfo(@TypeOf(tup)).@"struct".field_names;
+                const is_ptr = comptime isSinglePtr(ValueType);
+                const BaseType = if (is_ptr) @typeInfo(ValueType).pointer.child else ValueType;
+                if (comptime @typeInfo(BaseType) == .@"struct" and
+                    @typeInfo(BaseType).@"struct".is_tuple)
+                {
+                    const tuple = if (is_ptr) value.* else value;
+                    const fields = @typeInfo(BaseType).@"struct".field_names;
                     if (fields.len == 0) break :slice_blk &.{};
                     const items = try self.allocator().alloc(info.child, fields.len);
-                    inline for (fields, 0..) |fname, idx| {
-                        items[idx] = try self.importVal(info.child, @field(tup, fname), memo);
+                    inline for (fields, 0..) |field_name, index_val| {
+                        items[index_val] = try self.importVal(
+                            info.child,
+                            @field(tuple, field_name),
+                            memo,
+                        );
                     }
                     try self.markOwnedSlice(items);
                     break :slice_blk items;
                 }
-                const src = if (comptime isArrayPtr(ValueType)) value[0..] else value;
-                break :slice_blk try self.importSlice(info.child, src, memo);
+                const source = if (is_ptr and @typeInfo(BaseType) == .array) value[0..] else value;
+                break :slice_blk try self.importSlice(info.child, source, memo);
             },
             else => @compileError("Builder unsupported pointer: " ++ @typeName(Target)),
         },
@@ -698,31 +689,25 @@ fn importVal(
             }
             break :struct_blk copied;
         },
-        .@"union" => |info| union_blk: {
-            if (info.tag_type == null) {
-                @compileError("Builder requires tagged union, found " ++ @typeName(Target));
-            }
-            const res: Target = if (comptime @typeInfo(ValueType) == .enum_literal)
-                @unionInit(Target, @tagName(value), {})
-            else if (comptime @typeInfo(ValueType) == .@"struct") tag_blk: {
-                const tag_name = comptime singleUnionField(Target, ValueType);
-                const payload = try self.importVal(
-                    @FieldType(Target, tag_name),
-                    @field(value, tag_name),
-                    memo,
-                );
-                break :tag_blk @unionInit(Target, tag_name, payload);
-            } else switch (value) {
-                inline else => |payload, tag| @unionInit(
-                    Target,
-                    @tagName(tag),
-                    try self.importVal(@FieldType(Target, @tagName(tag)), payload, memo),
-                ),
-            };
-            if (Target == FunctionDeclaration.Modifier) {
-                try descriptor_check.externLibrary(res, true);
-            }
-            break :union_blk res;
+        .@"union" => |info| if (info.tag_type == null)
+            @compileError("Builder requires tagged union, found " ++ @typeName(Target))
+        else if (comptime @typeInfo(ValueType) == .enum_literal)
+            try self.importUnionVariant(Target, @tagName(value), {}, memo)
+        else if (comptime @typeInfo(ValueType) == .@"struct") tag_blk: {
+            const tag_name = comptime singleUnionField(Target, ValueType);
+            break :tag_blk try self.importUnionVariant(
+                Target,
+                tag_name,
+                @field(value, tag_name),
+                memo,
+            );
+        } else switch (value) {
+            inline else => |payload, tag| try self.importUnionVariant(
+                Target,
+                @tagName(tag),
+                payload,
+                memo,
+            ),
         },
         else => @compileError("Builder unsupported type: " ++ @typeName(Target)),
     };

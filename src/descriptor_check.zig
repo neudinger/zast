@@ -36,29 +36,26 @@ pub const Segment = union(enum) {
     }
 };
 
-fn typeKey(comptime Child: type, comptime is_slice: bool) usize {
-    const Marker = struct {
-        comptime {
-            _ = Child;
-            _ = is_slice;
-        }
-        var byte: u8 = 0;
-    };
-    return @intFromPtr(&Marker.byte);
-}
-
 /// Identity key for a borrowed descriptor pointer or slice in graph walks.
 pub const NodeKey = struct {
     type_key: usize,
     addr: usize,
     len: usize,
 
+    fn marker(comptime KeyType: type) usize {
+        _ = KeyType;
+        const Tag = struct {
+            var byte: u8 = 0;
+        };
+        return @intFromPtr(&Tag.byte);
+    }
+
     /// Build a unique `NodeKey` from any single-item pointer or slice.
     pub fn of(ptr: anytype) NodeKey {
         const info = @typeInfo(@TypeOf(ptr)).pointer;
         const is_slice = info.size == .slice;
         return .{
-            .type_key = typeKey(info.child, is_slice),
+            .type_key = marker(if (is_slice) []const info.child else *const info.child),
             .addr = if (is_slice) @intFromPtr(ptr.ptr) else @intFromPtr(ptr),
             .len = if (is_slice) ptr.len else 0,
         };
@@ -78,12 +75,11 @@ pub fn validateRawName(raw_name: []const u8) errors.IdentifierError!void {
 pub fn validateNameRole(role: NameRole, spelling: []const u8) errors.IdentifierError!void {
     if (role == .builtin) return Identifier.validateBuiltin(spelling);
     try Identifier.validate(spelling);
-    const disallowed = switch (role) {
-        .binding => std.zig.isUnderscore(spelling) or std.zig.isPrimitive(spelling),
-        .capture, .parameter => std.zig.isPrimitive(spelling),
-        .identifier, .builtin => false,
-    };
-    if (disallowed) return error.InvalidIdentifier;
+    if ((role == .binding and std.zig.isUnderscore(spelling)) or
+        (role != .identifier and std.zig.isPrimitive(spelling)))
+    {
+        return error.InvalidIdentifier;
+    }
 }
 
 /// Map a descriptor struct's string field name to its `NameRole` at compile time.
@@ -117,21 +113,22 @@ pub const FastSink = struct {
 /// Shared `FastSink` value for raw emitters.
 pub const fast_sink: FastSink = .{};
 
+fn SinkImpl(comptime Sink: type) type {
+    return if (@typeInfo(Sink) == .pointer) @typeInfo(Sink).pointer.child else Sink;
+}
+
 /// Narrow return error set for `FastSink`, or `Sink.Error` for diagnostic-recording sinks.
 pub fn SinkError(comptime Sink: type, comptime DomainError: type) type {
-    if (Sink == FastSink) return DomainError;
-    const Impl = if (@typeInfo(Sink) == .pointer) @typeInfo(Sink).pointer.child else Sink;
-    return Impl.Error;
+    return if (Sink == FastSink) DomainError else SinkImpl(Sink).Error;
 }
 
 fn PrefixedSink(comptime Inner: type) type {
-    const Impl = if (@typeInfo(Inner) == .pointer) @typeInfo(Inner).pointer.child else Inner;
     return struct {
-        pub const Error = Impl.Error;
+        pub const Error = SinkImpl(Inner).Error;
         inner: Inner,
         prefix: Segment,
 
-        pub fn fail(self: @This(), segs: []const Segment, err: anytype) Impl.Error {
+        pub fn fail(self: @This(), segs: []const Segment, err: anytype) Error {
             var path_buf: [4]Segment = undefined;
             path_buf[0] = self.prefix;
             @memcpy(path_buf[1 .. 1 + segs.len], segs);
@@ -148,33 +145,23 @@ pub fn prefixSink(
     return if (@TypeOf(sink) == FastSink) .{} else .{ .inner = sink, .prefix = prefix };
 }
 
-/// Format a field path segment by name when non-empty, or by positional index otherwise.
-pub fn fieldSegment(name: []const u8, index: usize) Segment {
-    if (name.len != 0) return .{ .named = .{ "field", name } };
-    return .{ .indexed = .{ "fields", index } };
-}
-
-/// Format a struct member path segment by name when non-empty, or by positional index otherwise.
-pub fn memberSegment(name: []const u8, index: usize) Segment {
-    if (name.len != 0) return .{ .named = .{ "member", name } };
-    return .{ .indexed = .{ "members", index } };
-}
-
-inline fn failSlot(
-    sink: anytype,
-    comptime slot: []const u8,
-    err: anytype,
-) SinkError(@TypeOf(sink), @TypeOf(err)) {
-    return sink.fail(&.{.{ .slot = slot }}, err);
-}
-
-inline fn failIndexed(
-    sink: anytype,
-    comptime kind: []const u8,
+/// Format a named path segment when `name` is non-empty, or an indexed segment otherwise.
+pub fn namedOrIndexed(
+    comptime named: []const u8,
+    comptime indexed: []const u8,
+    name: []const u8,
     index: usize,
+) Segment {
+    if (name.len != 0) return .{ .named = .{ named, name } };
+    return .{ .indexed = .{ indexed, index } };
+}
+
+inline fn failOne(
+    sink: anytype,
+    segment: Segment,
     err: anytype,
 ) SinkError(@TypeOf(sink), @TypeOf(err)) {
-    return sink.fail(&.{.{ .indexed = .{ kind, index } }}, err);
+    return sink.fail(&.{segment}, err);
 }
 
 /// Validate `Declaration.is_comptime`: only private local `.variable` bindings
@@ -188,7 +175,7 @@ pub fn comptimeDeclaration(
     if (declaration.is_comptime and
         (!allow_local_comptime or declaration.kind != .variable or visibility != .private))
     {
-        return failSlot(sink, "is_comptime", error.InvalidComptimeDeclaration);
+        return failOne(sink, .{ .slot = "is_comptime" }, error.InvalidComptimeDeclaration);
     }
 }
 
@@ -199,57 +186,58 @@ pub fn container(
 ) SinkError(@TypeOf(sink), errors.ContainerError)!void {
     switch (desc.kind) {
         .@"struct" => |info| if (info.backing_type != null and info.layout != .@"packed")
-            return failSlot(sink, "backing_type", error.UnexpectedBackingType),
+            return failOne(sink, .{ .slot = "backing_type" }, error.UnexpectedBackingType),
         .@"enum" => |info| if (info.backing_type == null and info.non_exhaustive)
-            return failSlot(sink, "non_exhaustive", error.MissingBackingType),
+            return failOne(sink, .{ .slot = "non_exhaustive" }, error.MissingBackingType),
         .@"union" => {},
     }
     var fields_seen = false;
     var fields_ended = false;
     for (desc.members, 0..) |member, index| switch (member) {
         .field => |field| {
-            switch (desc.kind) {
-                .@"struct" => {
-                    if (field.type_expression == null) {
-                        const seg = fieldSegment(field.name, index);
-                        return sink.fail(&.{seg}, error.MissingFieldType);
-                    }
-                    if (fields_ended)
-                        return failIndexed(sink, "members", index, error.NonContiguousFields);
-                },
-                .@"union" => |tag| if (tag == .untagged and field.type_expression == null)
-                    return sink.fail(&.{fieldSegment(field.name, index)}, error.MissingFieldType),
-                .@"enum" => |info| if (info.backing_type == null and
-                    (field.value != null or std.mem.eql(u8, field.name, "_")))
-                    return failIndexed(sink, "fields", index, error.MissingBackingType),
+            const need_type = desc.kind == .@"struct" or
+                (desc.kind == .@"union" and desc.kind.@"union" == .untagged);
+            if (need_type and field.type_expression == null) {
+                const seg = namedOrIndexed("field", "fields", field.name, index);
+                return failOne(sink, seg, error.MissingFieldType);
             }
+            if (desc.kind == .@"struct" and fields_ended)
+                return failOne(
+                    sink,
+                    .{ .indexed = .{ "members", index } },
+                    error.NonContiguousFields,
+                );
+            if (desc.kind == .@"enum" and desc.kind.@"enum".backing_type == null and
+                (field.value != null or std.mem.eql(u8, field.name, "_")))
+                return failOne(
+                    sink,
+                    .{ .indexed = .{ "fields", index } },
+                    error.MissingBackingType,
+                );
             fields_seen = true;
         },
-        .declaration => |entry| {
+        inline .declaration, .function => |entry, member_tag| {
             if (fields_seen) fields_ended = true;
-            const sub = prefixSink(sink, memberSegment(entry.name, index));
-            try comptimeDeclaration(entry.declaration, false, entry.visibility, sub);
-        },
-        .function => |entry| {
-            if (fields_seen) fields_ended = true;
-            const sub = prefixSink(sink, memberSegment(entry.name, index));
-            try functionHeader(entry.declaration, true, sub);
-            for (entry.declaration.parameters, 0..) |param, param_index| {
-                const psink = prefixSink(sub, .{ .indexed = .{ "parameters", param_index } });
-                try parameter(param, true, psink);
+            const sub = prefixSink(sink, namedOrIndexed("member", "members", entry.name, index));
+            if (member_tag == .declaration) {
+                try comptimeDeclaration(entry.declaration, false, entry.visibility, sub);
+            } else {
+                try functionHeader(entry.declaration, true, sub);
+                for (entry.declaration.parameters, 0..) |param, param_index| {
+                    const seg: Segment = .{ .indexed = .{ "parameters", param_index } };
+                    try parameter(param, true, prefixSink(sub, seg));
+                }
             }
         },
     };
-}
-
-/// Reject a non-null `type_expression` on an enum field.
-pub fn enumFieldType(
-    field: Field,
-    index: usize,
-    sink: anytype,
-) SinkError(@TypeOf(sink), errors.ValidationError)!void {
-    if (field.type_expression != null)
-        return failIndexed(sink, "fields", index, error.UnexpectedEnumFieldType);
+    if (comptime @TypeOf(sink) != FastSink) if (desc.kind == .@"enum") {
+        for (desc.members, 0..) |member, index| {
+            if (member == .field and member.field.type_expression != null) {
+                const seg: Segment = .{ .indexed = .{ "fields", index } };
+                return failOne(sink, seg, error.UnexpectedEnumFieldType);
+            }
+        }
+    };
 }
 
 /// Validate a function's `modifier`, prototype clauses, and `extern` body compatibility.
@@ -260,17 +248,15 @@ pub fn functionHeader(
 ) SinkError(@TypeOf(sink), errors.FunctionError)!void {
     const mod_err = error.InvalidFunctionModifier;
     if (!is_named) {
-        if (func.modifier != .none) return failSlot(sink, "modifier", mod_err);
-        if (func.alignment != null) return failSlot(sink, "alignment", mod_err);
-        if (func.inferred_error_set) return failSlot(sink, "inferred_error_set", mod_err);
+        if (func.modifier != .none) return failOne(sink, .{ .slot = "modifier" }, mod_err);
+        if (func.alignment != null) return failOne(sink, .{ .slot = "alignment" }, mod_err);
     }
+    if ((!is_named or func.modifier == .@"extern") and func.inferred_error_set)
+        return failOne(sink, .{ .slot = "inferred_error_set" }, mod_err);
     if (func.modifier == .@"inline" and func.calling_convention != null)
-        return failSlot(sink, "calling_convention", mod_err);
-    if (func.modifier == .@"extern") {
-        if (func.inferred_error_set) return failSlot(sink, "inferred_error_set", mod_err);
-        if (func.body.statements.len != 0 or func.body.label != null)
-            return failSlot(sink, "body", error.UnexpectedFunctionBody);
-    }
+        return failOne(sink, .{ .slot = "calling_convention" }, mod_err);
+    if (func.modifier == .@"extern" and (func.body.statements.len != 0 or func.body.label != null))
+        return failOne(sink, .{ .slot = "body" }, error.UnexpectedFunctionBody);
 }
 
 /// Validate a non-null `extern` library payload on `modifier` (`is_quoted == true` checks a
@@ -341,10 +327,11 @@ pub fn forHeader(
     captures_len: usize,
     sink: anytype,
 ) SinkError(@TypeOf(sink), errors.ControlFlowError || errors.IndexError)!void {
-    if (inputs_len == 0) return failSlot(sink, "for.inputs", error.EmptyForInputs);
+    if (inputs_len == 0) return failOne(sink, .{ .slot = "for.inputs" }, error.EmptyForInputs);
     if (captures_len != inputs_len)
-        return failSlot(sink, "for.captures", error.CaptureCountMismatch);
-    if (inputs_len > std.math.maxInt(u31)) return failSlot(sink, "for.inputs", error.IndexOverflow);
+        return failOne(sink, .{ .slot = "for.captures" }, error.CaptureCountMismatch);
+    if (inputs_len > std.math.maxInt(u31))
+        return failOne(sink, .{ .slot = "for.inputs" }, error.IndexOverflow);
 }
 
 /// Reject unsupported pointer qualifier combinations (`[*c]allowzero`).
@@ -352,6 +339,11 @@ pub fn pointerType(
     ptr_desc: @FieldType(Expression, "pointer_type"),
     sink: anytype,
 ) SinkError(@TypeOf(sink), errors.ValidationError)!void {
-    if (ptr_desc.kind == .c and ptr_desc.is_allowzero)
-        return failSlot(sink, "pointer_type.is_allowzero", error.UnsupportedPointerQualifier);
+    if (ptr_desc.kind == .c and ptr_desc.is_allowzero) {
+        return failOne(
+            sink,
+            .{ .slot = "pointer_type.is_allowzero" },
+            error.UnsupportedPointerQualifier,
+        );
+    }
 }

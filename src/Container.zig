@@ -80,7 +80,8 @@ const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
 const ChildNodes = @import("ChildNodes.zig");
 const Declaration = @import("Declaration.zig");
-const Expression = @import("Expression.zig").Expression;
+const expr_mod = @import("Expression.zig");
+const Expression = expr_mod.Expression;
 const Field = @import("Field.zig");
 const FunctionDeclaration = @import("FunctionDeclaration.zig");
 const Allocator = std.mem.Allocator;
@@ -190,13 +191,11 @@ pub fn emitType(self: *const Self, allocator: Allocator, context: *AstContext) !
             if (info.layout == .@"extern") try emit_ctx.syntax(.keyword_extern);
             if (info.layout == .@"packed") try emit_ctx.syntax(.keyword_packed);
             const struct_token = try emit_ctx.token(.keyword_struct, null);
-            argument_node = (try Expression.emitOptionalType(
-                info.backing_type,
-                allocator,
-                context,
-                &.{.l_paren},
-                &.{.r_paren},
-            )).unwrap();
+            argument_node = (try expr_mod.emitOpt(emit_ctx, info.backing_type, .{
+                .prefix = &.{.l_paren},
+                .suffix = &.{.r_paren},
+                .min_prec = .type_prefix,
+            })).unwrap();
             break :struct_blk struct_token;
         },
         .@"union" => |tag| union_blk: {
@@ -227,13 +226,11 @@ pub fn emitType(self: *const Self, allocator: Allocator, context: *AstContext) !
         },
         .@"enum" => |info| enum_blk: {
             const enum_token = try emit_ctx.token(.keyword_enum, null);
-            argument_node = (try Expression.emitOptionalType(
-                info.backing_type,
-                allocator,
-                context,
-                &.{.l_paren},
-                &.{.r_paren},
-            )).unwrap();
+            argument_node = (try expr_mod.emitOpt(emit_ctx, info.backing_type, .{
+                .prefix = &.{.l_paren},
+                .suffix = &.{.r_paren},
+                .min_prec = .type_prefix,
+            })).unwrap();
             non_exhaustive = info.non_exhaustive;
             break :enum_blk enum_token;
         },

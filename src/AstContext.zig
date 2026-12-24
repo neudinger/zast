@@ -278,14 +278,16 @@ pub fn checkedSourceEnd(
     return checkedEnd(after_lexeme, @as(usize, @intFromBool(tag != .eof)) + 1, max_source_bytes);
 }
 
+fn ensureTokenWritable(self: *const Self) Error!void {
+    const has_eof = self.tokens.len != 0 and self.tokens.items(.tag)[self.tokens.len - 1] == .eof;
+    if (self.state != .building or has_eof) return error.InvalidLifecycle;
+}
+
 /// Validate `.building` state, `.root` at node zero, and absence of a trailing `.eof`.
 fn validateReady(self: *const Self) Error!void {
-    if (self.state != .building) return error.InvalidLifecycle;
+    try self.ensureTokenWritable();
     if (self.nodes.len == 0) return error.MissingRootNode;
     if (self.nodes.items(.tag)[0] != .root) return error.InvalidRootNode;
-    if (self.tokens.len != 0 and self.tokens.items(.tag)[self.tokens.len - 1] == .eof) {
-        return error.InvalidLifecycle;
-    }
 }
 
 /// Validate and emit one named root declaration with default `Validation.Options`.
@@ -365,9 +367,8 @@ pub fn emitCheckedWithOptions(
     _ = try Validation.validate(allocator, description, decl_options, diagnostic_out);
     errdefer context.state = .failed;
     description.emit(allocator, context, name, visibility) catch |err| {
-        const any_err: anyerror = err;
-        if (any_err != error.OutOfMemory) {
-            try recordDeclDiagnostic(allocator, diagnostic_out, name, any_err);
+        if (@as(anyerror, err) != error.OutOfMemory) {
+            try recordDeclDiagnostic(allocator, diagnostic_out, name, err);
         }
         return err;
     };
@@ -564,10 +565,7 @@ pub fn token(
     tag: Token.Tag,
     spelling: ?[]const u8,
 ) ResultError!Ast.TokenIndex {
-    if (context.state != .building) return error.InvalidLifecycle;
-    if (context.tokens.len != 0 and context.tokens.items(.tag)[context.tokens.len - 1] == .eof) {
-        return error.InvalidLifecycle;
-    }
+    try context.ensureTokenWritable();
     const lexeme = spelling orelse tag.lexeme() orelse return error.MissingTokenSpelling;
     const token_end = try checkedEnd(context.tokens.len, 1, max_token_count);
     _ = try checkedSourceEnd(context.source.items.len, lexeme.len, tag);
@@ -679,22 +677,15 @@ pub const Emitter = struct {
         try self.syntax(.pipe);
         for (items, 0..) |item, index| {
             if (index != 0) try self.syntax(.comma);
-            if (@TypeOf(item) == []const u8) {
-                _ = try self.token(.identifier, item);
-            } else {
-                if (item.by_pointer) try self.syntax(.asterisk);
-                _ = try self.token(.identifier, item.name);
-            }
+            if (@TypeOf(item) != []const u8 and item.by_pointer) try self.syntax(.asterisk);
+            _ = try self.token(.identifier, if (@TypeOf(item) == []const u8) item else item.name);
         }
         try self.syntax(.pipe);
     }
 
     /// Emit a single optional capture (`|name|` or `|*name|`) when non-null.
     pub fn optCapture(self: Emitter, maybe_item: anytype) ResultError!void {
-        if (maybe_item) |item| {
-            const single: [1]@TypeOf(item) = .{item};
-            try self.captures(@as([]const @TypeOf(item), &single));
-        }
+        if (maybe_item) |item| try self.captures(&[_]@TypeOf(item){item});
     }
 };
 

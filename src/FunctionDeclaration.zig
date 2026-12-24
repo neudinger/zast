@@ -265,7 +265,8 @@ const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
 const ChildNodes = @import("ChildNodes.zig");
-const Expression = @import("Expression.zig").Expression;
+const expr_mod = @import("Expression.zig");
+const Expression = expr_mod.Expression;
 const Block = @import("Block.zig");
 const Declaration = @import("Declaration.zig");
 /// Standard AST node layouts used for function prototypes and declarations.
@@ -608,7 +609,7 @@ fn emitPrototype(
         .{ self.alignment, std.zig.Token.Tag.keyword_align, 2 },
         .{ self.calling_convention, std.zig.Token.Tag.keyword_callconv, 5 },
     }) |clause| {
-        const node = try Expression.emitClause(clause[0], allocator, context, clause[1]);
+        const node = try expr_mod.emitClause(emit_ctx, clause[0], clause[1]);
         extra_words[clause[2]] = @backingInt(node);
     }
     if (self.inferred_error_set) try emit_ctx.syntax(.bang);

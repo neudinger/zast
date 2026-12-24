@@ -153,7 +153,7 @@ pub fn validate(
 
     if (options.declaration_name) |name| {
         try validator.pushPath(.{ .named = .{ "declaration", name } });
-        try validator.checkName(.binding, name);
+        try validator.checkName(&.{}, .binding, name);
     }
     defer if (options.declaration_name != null) validator.popPath();
 
@@ -224,28 +224,7 @@ pub fn validateAstInvariants(context: *const AstContext) errors.ContextError!voi
     }
 }
 
-const DataKind = enum {
-    invalid,
-    none,
-    node,
-    opt_node,
-    node_and_node,
-    opt_node_and_opt_node,
-    node_and_opt_node,
-    opt_node_and_node,
-    node_and_token,
-    opt_node_and_token,
-    token_and_node,
-    opt_token_and_node,
-    token_and_token,
-    opt_token_and_opt_node,
-    extra_range,
-    extra_and_opt_node,
-    extra_and_node,
-    node_and_extra,
-    assign_destructure,
-    @"for",
-};
+const DataField = std.meta.FieldEnum(Ast.Node.Data);
 
 const ExtraKind = enum {
     none,
@@ -266,7 +245,19 @@ const ExtraKind = enum {
     Asm,
 };
 
-const NodeLayout = struct { kind: DataKind, extra: ExtraKind = .none };
+const NodeLayout = struct {
+    kind: union(enum) { invalid, none, assign_destructure, data: DataField },
+    extra: ExtraKind = .none,
+};
+
+fn layoutOf(field: DataField) NodeLayout {
+    return .{ .kind = .{ .data = field } };
+}
+
+fn extraLayout(field: DataField, extra: ExtraKind) NodeLayout {
+    return .{ .kind = .{ .data = field }, .extra = extra };
+}
+
 const node_layouts: std.EnumArray(Ast.Node.Tag, NodeLayout) = buildNodeLayouts();
 
 fn baseNodeLayout(tag: Ast.Node.Tag) ?NodeLayout {
@@ -274,50 +265,50 @@ fn baseNodeLayout(tag: Ast.Node.Tag) ?NodeLayout {
         .root => .{ .kind = .invalid },
         .identifier, .number_literal, .string_literal, .char_literal => .{ .kind = .none },
         .enum_literal, .anyframe_literal, .unreachable_literal, .error_value => .{ .kind = .none },
-        .optional_type, .deref, .@"errdefer", .@"defer" => .{ .kind = .node },
-        .@"suspend", .@"resume", .@"comptime", .@"nosuspend" => .{ .kind = .node },
-        .@"return" => .{ .kind = .opt_node },
-        .assign, .fn_decl, .array_type, .array_init_one => .{ .kind = .node_and_node },
-        .error_union, .@"catch", .array_access, .if_simple => .{ .kind = .node_and_node },
-        .while_simple, .for_simple, .slice_open, .switch_range => .{ .kind = .node_and_node },
-        .container_field_align => .{ .kind = .node_and_node },
-        .simple_var_decl, .fn_proto_simple, .block_two => .{ .kind = .opt_node_and_opt_node },
-        .builtin_call_two, .struct_init_dot_two => .{ .kind = .opt_node_and_opt_node },
-        .array_init_dot_two, .container_decl_two => .{ .kind = .opt_node_and_opt_node },
-        .tagged_union_two => .{ .kind = .opt_node_and_opt_node },
-        .aligned_var_decl, .container_field_init, .call_one => .{ .kind = .node_and_opt_node },
-        .struct_init_one, .for_range => .{ .kind = .node_and_opt_node },
-        .ptr_type_aligned, .ptr_type_sentinel, .switch_case_one => .{ .kind = .opt_node_and_node },
-        .grouped_expression, .field_access, .unwrap_optional => .{ .kind = .node_and_token },
-        .asm_simple, .asm_input => .{ .kind = .node_and_token },
-        .asm_output => .{ .kind = .opt_node_and_token },
-        .anyframe_type => .{ .kind = .token_and_node },
-        .test_decl => .{ .kind = .opt_token_and_node },
-        .error_set_decl, .multiline_string_literal => .{ .kind = .token_and_token },
-        .@"break", .@"continue" => .{ .kind = .opt_token_and_opt_node },
-        .block, .builtin_call, .struct_init_dot => .{ .kind = .extra_range },
-        .array_init_dot, .container_decl, .tagged_union => .{ .kind = .extra_range },
-        .fn_proto_multi => .{ .kind = .extra_and_opt_node, .extra = .SubRange },
-        .global_var_decl => .{ .kind = .extra_and_opt_node, .extra = .GlobalVarDecl },
-        .local_var_decl => .{ .kind = .extra_and_opt_node, .extra = .LocalVarDecl },
-        .fn_proto_one => .{ .kind = .extra_and_opt_node, .extra = .FnProtoOne },
-        .fn_proto => .{ .kind = .extra_and_opt_node, .extra = .FnProto },
-        .ptr_type => .{ .kind = .extra_and_node, .extra = .PtrType },
-        .ptr_type_bit_range => .{ .kind = .extra_and_node, .extra = .PtrTypeBitRange },
-        .switch_case => .{ .kind = .extra_and_node, .extra = .SubRange },
+        .optional_type, .deref, .@"errdefer", .@"defer" => layoutOf(.node),
+        .@"suspend", .@"resume", .@"comptime", .@"nosuspend" => layoutOf(.node),
+        .@"return" => layoutOf(.opt_node),
+        .assign, .fn_decl, .array_type, .array_init_one => layoutOf(.node_and_node),
+        .error_union, .@"catch", .array_access, .if_simple => layoutOf(.node_and_node),
+        .while_simple, .for_simple, .slice_open, .switch_range => layoutOf(.node_and_node),
+        .container_field_align => layoutOf(.node_and_node),
+        .simple_var_decl, .fn_proto_simple, .block_two => layoutOf(.opt_node_and_opt_node),
+        .builtin_call_two, .struct_init_dot_two => layoutOf(.opt_node_and_opt_node),
+        .array_init_dot_two, .container_decl_two => layoutOf(.opt_node_and_opt_node),
+        .tagged_union_two => layoutOf(.opt_node_and_opt_node),
+        .aligned_var_decl, .container_field_init, .call_one => layoutOf(.node_and_opt_node),
+        .struct_init_one, .for_range => layoutOf(.node_and_opt_node),
+        .ptr_type_aligned, .ptr_type_sentinel, .switch_case_one => layoutOf(.opt_node_and_node),
+        .grouped_expression, .field_access, .unwrap_optional => layoutOf(.node_and_token),
+        .asm_simple, .asm_input => layoutOf(.node_and_token),
+        .asm_output => layoutOf(.opt_node_and_token),
+        .anyframe_type => layoutOf(.token_and_node),
+        .test_decl => layoutOf(.opt_token_and_node),
+        .error_set_decl, .multiline_string_literal => layoutOf(.token_and_token),
+        .@"break", .@"continue" => layoutOf(.opt_token_and_opt_node),
+        .block, .builtin_call, .struct_init_dot => layoutOf(.extra_range),
+        .array_init_dot, .container_decl, .tagged_union => layoutOf(.extra_range),
+        .fn_proto_multi => extraLayout(.extra_and_opt_node, .SubRange),
+        .global_var_decl => extraLayout(.extra_and_opt_node, .GlobalVarDecl),
+        .local_var_decl => extraLayout(.extra_and_opt_node, .LocalVarDecl),
+        .fn_proto_one => extraLayout(.extra_and_opt_node, .FnProtoOne),
+        .fn_proto => extraLayout(.extra_and_opt_node, .FnProto),
+        .ptr_type => extraLayout(.extra_and_node, .PtrType),
+        .ptr_type_bit_range => extraLayout(.extra_and_node, .PtrTypeBitRange),
+        .switch_case => extraLayout(.extra_and_node, .SubRange),
         .assign_destructure => .{ .kind = .assign_destructure },
-        .call, .struct_init, .array_init => .{ .kind = .node_and_extra, .extra = .SubRange },
-        .container_decl_arg, .@"switch" => .{ .kind = .node_and_extra, .extra = .SubRange },
-        .tagged_union_enum_tag => .{ .kind = .node_and_extra, .extra = .SubRange },
-        .array_type_sentinel => .{ .kind = .node_and_extra, .extra = .ArrayTypeSentinel },
-        .slice => .{ .kind = .node_and_extra, .extra = .Slice },
-        .slice_sentinel => .{ .kind = .node_and_extra, .extra = .SliceSentinel },
-        .@"if" => .{ .kind = .node_and_extra, .extra = .If },
-        .while_cont => .{ .kind = .node_and_extra, .extra = .WhileCont },
-        .@"while" => .{ .kind = .node_and_extra, .extra = .While },
-        .container_field => .{ .kind = .node_and_extra, .extra = .ContainerField },
-        .@"asm" => .{ .kind = .node_and_extra, .extra = .Asm },
-        .@"for" => .{ .kind = .@"for" },
+        .call, .struct_init, .array_init => extraLayout(.node_and_extra, .SubRange),
+        .container_decl_arg, .@"switch" => extraLayout(.node_and_extra, .SubRange),
+        .tagged_union_enum_tag => extraLayout(.node_and_extra, .SubRange),
+        .array_type_sentinel => extraLayout(.node_and_extra, .ArrayTypeSentinel),
+        .slice => extraLayout(.node_and_extra, .Slice),
+        .slice_sentinel => extraLayout(.node_and_extra, .SliceSentinel),
+        .@"if" => extraLayout(.node_and_extra, .If),
+        .while_cont => extraLayout(.node_and_extra, .WhileCont),
+        .@"while" => extraLayout(.node_and_extra, .While),
+        .container_field => extraLayout(.node_and_extra, .ContainerField),
+        .@"asm" => extraLayout(.node_and_extra, .Asm),
+        .@"for" => layoutOf(.@"for"),
         else => null,
     };
 }
@@ -326,11 +317,11 @@ fn buildNodeLayouts() std.EnumArray(Ast.Node.Tag, NodeLayout) {
     @setEvalBranchQuota(4_000);
     var table = std.EnumArray(Ast.Node.Tag, ?NodeLayout).initFill(null);
     for (@typeInfo(Expression.BinaryOperator).@"enum".field_names) |name|
-        table.set(@field(Ast.Node.Tag, name), .{ .kind = .node_and_node });
+        table.set(@field(Ast.Node.Tag, name), layoutOf(.node_and_node));
     for (@typeInfo(Block.CompoundAssignOperator).@"enum".field_names) |name|
-        table.set(@field(Ast.Node.Tag, "assign_" ++ name), .{ .kind = .node_and_node });
+        table.set(@field(Ast.Node.Tag, "assign_" ++ name), layoutOf(.node_and_node));
     for (@typeInfo(Expression.UnaryOperator).@"enum".field_names) |name|
-        table.set(@field(Ast.Node.Tag, name), .{ .kind = .node });
+        table.set(@field(Ast.Node.Tag, name), layoutOf(.node));
     for (std.meta.tags(Ast.Node.Tag)) |tag|
         if (baseNodeLayout(tag)) |layout| table.set(tag, layout);
     var resolved: std.EnumArray(Ast.Node.Tag, NodeLayout) = undefined;
@@ -349,11 +340,8 @@ fn buildNodeLayouts() std.EnumArray(Ast.Node.Tag, NodeLayout) {
             }
             @compileError("missing Ast.Node.Tag layout: " ++ name);
         };
-        const layout = if (@hasField(Ast.Node.Tag, base_name))
-            table.get(@field(Ast.Node.Tag, base_name))
-        else
-            null;
-        resolved.set(tag, layout orelse @compileError("missing base layout: " ++ name));
+        resolved.set(tag, table.get(@field(Ast.Node.Tag, base_name)) orelse
+            @compileError("missing base layout: " ++ name));
     }
     return resolved;
 }
@@ -423,14 +411,11 @@ const AstBounds = struct {
                         });
                         offset += 2;
                     } else {
-                        try self.validateField(switch (FieldType) {
-                            Ast.Node.Index, Ast.Node.OptionalIndex => @as(
-                                FieldType,
-                                @fromBackingInt(words[offset]),
-                            ),
-                            Ast.TokenIndex => words[offset],
-                            else => @compileError("unexpected field " ++ @typeName(FieldType)),
-                        });
+                        const val: FieldType = if (FieldType == Ast.TokenIndex)
+                            words[offset]
+                        else
+                            @fromBackingInt(words[offset]);
+                        try self.validateField(val);
                         offset += 1;
                     }
                 }
@@ -447,20 +432,6 @@ const AstBounds = struct {
         switch (layout.kind) {
             .invalid => return error.InvalidAstInvariant,
             .none => {},
-            .token_and_token => {
-                try self.validateField(data.token_and_token);
-                if (data.token_and_token[0] > data.token_and_token[1])
-                    return error.InvalidAstInvariant;
-            },
-            inline .extra_and_opt_node, .extra_and_node => |active| {
-                const extra_index, const node = @field(data, @tagName(active));
-                try self.validateExtra(extra_index, layout.extra);
-                try self.validateField(node);
-            },
-            .node_and_extra => {
-                try self.validateField(data.node_and_extra[0]);
-                try self.validateExtra(data.node_and_extra[1], layout.extra);
-            },
             .assign_destructure => {
                 const extra_index, const value_expr = data.extra_and_node;
                 const count_word = (try self.extraSlice(extra_index, 1))[0];
@@ -469,13 +440,29 @@ const AstBounds = struct {
                 for (try self.extraSlice(start, count_word)) |word| try self.nodeWord(word);
                 try self.validateField(value_expr);
             },
-            .@"for" => {
-                const extra_index, const for_info = data.@"for";
-                if (for_info.inputs == 0) return error.InvalidAstInvariant;
-                const count = @as(usize, for_info.inputs) + 1 + @intFromBool(for_info.has_else);
-                for (try self.extraSlice(extra_index, count)) |word| try self.nodeWord(word);
+            .data => |field| switch (field) {
+                .token_and_token => {
+                    try self.validateField(data.token_and_token);
+                    if (data.token_and_token[0] > data.token_and_token[1])
+                        return error.InvalidAstInvariant;
+                },
+                inline .extra_and_opt_node, .extra_and_node => |active| {
+                    const extra_index, const node = @field(data, @tagName(active));
+                    try self.validateExtra(extra_index, layout.extra);
+                    try self.validateField(node);
+                },
+                .node_and_extra => {
+                    try self.validateField(data.node_and_extra[0]);
+                    try self.validateExtra(data.node_and_extra[1], layout.extra);
+                },
+                .@"for" => {
+                    const extra_index, const for_info = data.@"for";
+                    if (for_info.inputs == 0) return error.InvalidAstInvariant;
+                    const count = @as(usize, for_info.inputs) + 1 + @intFromBool(for_info.has_else);
+                    for (try self.extraSlice(extra_index, count)) |word| try self.nodeWord(word);
+                },
+                inline else => |active| try self.validateField(@field(data, @tagName(active))),
             },
-            inline else => |active| try self.validateField(@field(data, @tagName(active))),
         }
     }
 };
@@ -546,28 +533,29 @@ const Validator = struct {
         if (self.diagnostic_out != null) _ = self.path.pop();
     }
 
-    fn failCode(
+    fn failWithCode(
         self: *Validator,
         segments: []const Segment,
         err: errors.Error,
-        code: Diagnostics.Code,
+        opt_code: ?Diagnostics.Code,
     ) CheckError {
-        if (self.diagnostic_out) |slot| {
-            const base_len = self.path.items.len;
-            self.path.appendSlice(self.allocator, segments) catch |alloc| return alloc;
-            defer self.path.shrinkRetainingCapacity(base_len);
-            const path = formatSegmentsAlloc(self.allocator, self.path.items) catch |alloc|
-                return alloc;
-            errdefer self.allocator.free(path);
-            const detail = Diagnostics.errorDetail(err);
-            slot.* = Diagnostic.initOwned(self.allocator, code, path, detail) catch |alloc|
-                return alloc;
-        }
+        const slot = self.diagnostic_out orelse return err;
+        const base_len = self.path.items.len;
+        self.path.appendSlice(self.allocator, segments) catch |alloc| return alloc;
+        defer self.path.shrinkRetainingCapacity(base_len);
+        const path = formatSegmentsAlloc(self.allocator, self.path.items) catch |alloc|
+            return alloc;
+        const code = opt_code orelse Diagnostics.codeFromError(err);
+        const detail = Diagnostics.errorDetail(err);
+        slot.* = Diagnostic.initOwned(self.allocator, code, path, detail) catch |alloc| {
+            self.allocator.free(path);
+            return alloc;
+        };
         return err;
     }
 
     pub fn fail(self: *Validator, segments: []const Segment, err: errors.Error) CheckError {
-        return self.failCode(segments, err, Diagnostics.codeFromError(err));
+        return self.failWithCode(segments, err, null);
     }
 
     fn enterDepth(self: *Validator, depth: usize) CheckError!void {
@@ -606,31 +594,19 @@ const Validator = struct {
         self.states.getPtr(key).?.* = .{ .visited = metrics };
     }
 
-    fn checkName(self: *Validator, role: NameRole, spelling: []const u8) CheckError!void {
-        return self.checkNameAt(&.{}, role, spelling);
-    }
-
-    fn checkNameAt(
+    fn checkName(
         self: *Validator,
         segments: []const Segment,
         role: NameRole,
-        spelling: []const u8,
+        maybe_spelling: ?[]const u8,
     ) CheckError!void {
+        const spelling = maybe_spelling orelse return;
         if (!self.options.validate_token_spellings) return;
         descriptor_check.validateNameRole(role, spelling) catch |err| {
             const code: Diagnostics.Code =
                 if (role == .capture) .invalid_capture else .invalid_identifier;
-            return self.failCode(segments, err, code);
+            return self.failWithCode(segments, err, code);
         };
-    }
-
-    fn checkOptName(
-        self: *Validator,
-        slot_name: []const u8,
-        role: NameRole,
-        name: ?[]const u8,
-    ) CheckError!void {
-        if (name) |spelling| try self.checkNameAt(&.{.{ .slot = slot_name }}, role, spelling);
     }
 
     fn mergeChild(
@@ -649,9 +625,7 @@ const Validator = struct {
             },
             else => {},
         }
-        if (TargetType == ControlFlow.Body or TargetType == ControlFlow.ContinueExpression or
-            TargetType == @FieldType(@FieldType(Expression, "pointer_type"), "kind"))
-        {
+        if (TargetType == @FieldType(@FieldType(Expression, "pointer_type"), "kind")) {
             return switch (target) {
                 inline else => |payload| self.mergeChild(metrics, slot_name, payload, depth),
             };
@@ -685,45 +659,36 @@ const Validator = struct {
             const field_val = @field(value, field_name);
             const FieldType = @TypeOf(field_val);
             const slot = comptime slotName(ParentType, prefix, field_name);
-            if (FieldType == []const u8) {
+            if (FieldType == []const u8 or FieldType == ?[]const u8) {
                 const role = comptime descriptor_check.stringFieldRole(ParentType, field_name);
-                try self.checkNameAt(&.{.{ .slot = slot }}, role, field_val);
-            } else if (FieldType == ?[]const u8) {
-                const role = comptime descriptor_check.stringFieldRole(ParentType, field_name);
-                try self.checkOptName(slot, role, field_val);
-            } else if (FieldType == ControlFlow.Capture) {
-                try self.checkNameAt(&.{.{ .slot = slot }}, .capture, field_val.name);
-            } else if (FieldType == ?ControlFlow.Capture) {
-                if (field_val) |cap|
-                    try self.checkNameAt(&.{.{ .slot = slot }}, .capture, cap.name);
+                try self.checkName(&.{.{ .slot = slot }}, role, field_val);
+            } else if (FieldType == ControlFlow.Capture or FieldType == ?ControlFlow.Capture) {
+                const cap: ?ControlFlow.Capture = field_val;
+                const cap_name = if (cap) |item| item.name else null;
+                try self.checkName(&.{.{ .slot = slot }}, .capture, cap_name);
             } else if (FieldType == ?ControlFlow.ElseBranch) {
                 if (field_val) |branch| {
-                    try self.checkOptName(prefix ++ "else_capture", .capture, branch.capture);
+                    const cap_seg: Segment = .{ .slot = prefix ++ "else_capture" };
+                    try self.checkName(&.{cap_seg}, .capture, branch.capture);
                     try self.mergeChild(metrics, prefix ++ "else_body", branch.body, depth);
                 }
+            } else if (comptime isSlice(FieldType)) {
+                const role: ExprSliceRole =
+                    if (comptime std.mem.eql(u8, field_name, "arguments")) .argument else .element;
+                try self.mergeSlice(metrics, field_val, role, depth);
             } else switch (@typeInfo(FieldType)) {
                 .void, .bool, .int, .float, .@"enum" => {},
-                .pointer => |info| switch (info.size) {
-                    .one => try self.mergeChild(metrics, slot, field_val, depth),
-                    .slice => {
-                        const role: ExprSliceRole =
-                            if (comptime std.mem.eql(u8, field_name, "arguments"))
-                                .argument
-                            else
-                                .element;
-                        try self.mergeSlice(metrics, field_val, role, depth);
-                    },
-                    else => @compileError("unsupported pointer: " ++ @typeName(FieldType)),
-                },
-                .optional => |opt| switch (@typeInfo(opt.child)) {
-                    .pointer => |info| if (info.size == .slice) {
-                        if (field_val) |slice| try self.mergeSlice(metrics, slice, .element, depth);
-                    } else try self.mergeChild(metrics, slot, field_val, depth),
-                    else => try self.mergeChild(metrics, slot, field_val, depth),
-                },
                 else => try self.mergeChild(metrics, slot, field_val, depth),
             }
         }
+    }
+
+    fn isSlice(comptime TargetType: type) bool {
+        return switch (@typeInfo(TargetType)) {
+            .pointer => |info| info.size == .slice,
+            .optional => |opt| isSlice(opt.child),
+            else => false,
+        };
     }
 
     fn visitNodeStruct(
@@ -745,6 +710,10 @@ const Validator = struct {
         comptime expr_role: ExprSliceRole,
         depth: usize,
     ) CheckError!void {
+        if (@typeInfo(@TypeOf(items)) == .optional) {
+            if (items) |slice| try self.mergeSlice(metrics, slice, expr_role, depth);
+            return;
+        }
         if (items.len == 0) return;
         const ElemType = @typeInfo(@TypeOf(items)).pointer.child;
         const child_depth = depth + 1;
@@ -755,7 +724,7 @@ const Validator = struct {
         }
         var slice_metrics: SubtreeMetrics = .{};
         for (items, 0..) |*item, index| switch (ElemType) {
-            ControlFlow.Capture => try self.checkNameAt(
+            ControlFlow.Capture => try self.checkName(
                 &.{.{ .indexed = .{ "captures", index } }},
                 .capture,
                 item.name,
@@ -763,8 +732,14 @@ const Validator = struct {
             Field => slice_metrics.merge(try self.visitField(item.*, index, child_depth), 0),
             Expression.InitializerField => {
                 const seg: Segment = .{ .indexed = .{ "fields", index } };
-                try self.checkNameAt(&.{seg}, .identifier, item.name);
-                try self.pushPath(descriptor_check.fieldSegment(item.name, index));
+                try self.checkName(&.{seg}, .identifier, item.name);
+                const path_seg = descriptor_check.namedOrIndexed(
+                    "field",
+                    "fields",
+                    item.name,
+                    index,
+                );
+                try self.pushPath(path_seg);
                 defer self.popPath();
                 slice_metrics.merge(try self.visitValue(&item.value, child_depth), 0);
             },
@@ -774,8 +749,14 @@ const Validator = struct {
                 },
                 inline .function, .declaration => |entry| {
                     const seg: Segment = .{ .indexed = .{ "members", index } };
-                    try self.checkNameAt(&.{seg}, .binding, entry.name);
-                    try self.pushPath(descriptor_check.memberSegment(entry.name, index));
+                    try self.checkName(&.{seg}, .binding, entry.name);
+                    const path_seg = descriptor_check.namedOrIndexed(
+                        "member",
+                        "members",
+                        entry.name,
+                        index,
+                    );
+                    try self.pushPath(path_seg);
                     defer self.popPath();
                     slice_metrics.merge(try self.visitValue(entry.declaration, child_depth), 0);
                 },
@@ -792,43 +773,7 @@ const Validator = struct {
                 };
                 try self.pushPath(.{ .indexed = .{ kind, index } });
                 defer self.popPath();
-                switch (ElemType) {
-                    Expression, Block.Statement => {
-                        slice_metrics.merge(try self.visitValue(item, child_depth), 0);
-                    },
-                    ControlFlow.ForInput, ControlFlow.SwitchCaseItem => switch (item.*) {
-                        .expression => |*expr| {
-                            slice_metrics.merge(try self.visitValue(expr, child_depth), 0);
-                        },
-                        .range => |range| {
-                            try self.enterDepth(child_depth);
-                            const sub = try self.visitNodeStruct(
-                                "range.",
-                                false,
-                                range,
-                                child_depth,
-                            );
-                            slice_metrics.merge(sub, 0);
-                        },
-                    },
-                    ControlFlow.SwitchProng => {
-                        try self.enterDepth(child_depth);
-                        const sub = try self.visitNodeStruct("", false, item.*, child_depth);
-                        slice_metrics.merge(sub, 0);
-                    },
-                    FunctionDeclaration.Parameter => {
-                        try self.checkName(.parameter, item.name.?);
-                        switch (item.type_spec) {
-                            .explicit => |type_expr| {
-                                try self.pushPath(.{ .slot = "type_expression" });
-                                defer self.popPath();
-                                slice_metrics.merge(try self.visitValue(type_expr, child_depth), 0);
-                            },
-                            .@"anytype" => {},
-                        }
-                    },
-                    else => unreachable,
-                }
+                slice_metrics.merge(try self.visitValue(item, child_depth), 0);
             },
         };
         self.finishVisit(key, slice_metrics);
@@ -854,12 +799,12 @@ const Validator = struct {
         return switch (ValueType) {
             Expression => self.visitExpr(value, depth),
             Declaration => self.visitDeclaration(value, false, depth),
-            Block, Block.Assignment, Block.Jump => struct_blk: {
+            Block, Block.Assignment, Block.Jump, ControlFlow.SwitchProng => struct_blk: {
                 try self.enterDepth(depth);
                 const has_label = @hasField(ValueType, "label");
                 if (has_label) {
                     const slot = comptime slotName(ValueType, "", "label");
-                    try self.checkOptName(slot, .binding, value.label);
+                    try self.checkName(&.{.{ .slot = slot }}, .binding, value.label);
                 }
                 const prefix = if (ValueType == Block.Assignment) "assignment." else "";
                 break :struct_blk self.visitNodeStruct(prefix, has_label, value, depth);
@@ -873,9 +818,22 @@ const Validator = struct {
                 try self.visitStructFields(&metrics, "if.", false, value, depth);
                 break :if_expr_blk metrics;
             },
-            ControlFlow.If, ControlFlow.While => self.visitIfOrWhile(value, depth),
-            ControlFlow.For => self.visitFor(value, depth),
-            ControlFlow.Switch => self.visitSwitch(value, depth),
+            ControlFlow.If, ControlFlow.While, ControlFlow.For, ControlFlow.Switch => self
+                .visitControlFlow(value, depth),
+            ControlFlow.ForInput, ControlFlow.SwitchCaseItem => switch (value) {
+                .expression => |expr| self.visitValue(expr, depth),
+                .range => |range| range_blk: {
+                    try self.enterDepth(depth);
+                    break :range_blk self.visitNodeStruct("range.", false, range, depth);
+                },
+            },
+            FunctionDeclaration.Parameter => param_blk: {
+                try self.checkName(&.{}, .parameter, value.name.?);
+                if (value.type_spec != .explicit) break :param_blk .{};
+                try self.pushPath(.{ .slot = "type_expression" });
+                defer self.popPath();
+                break :param_blk self.visitValue(value.type_spec.explicit, depth);
+            },
             Container => self.visitContainer(value, depth),
             FunctionDeclaration => self.visitFunction(value, depth),
             else => @compileError("unsupported descriptor type: " ++ @typeName(ValueType)),
@@ -896,21 +854,10 @@ const Validator = struct {
     fn visitContainer(self: *Validator, desc: Container, depth: usize) CheckError!SubtreeMetrics {
         try self.enterDepth(depth);
         try descriptor_check.container(desc, self);
-        if (desc.kind == .@"enum") {
-            for (desc.members, 0..) |member, index| {
-                if (member == .field) try descriptor_check.enumFieldType(member.field, index, self);
-            }
-        }
-        const cost: usize = switch (desc.kind) {
-            .@"enum" => |info| @as(usize, 1) + @intFromBool(info.non_exhaustive),
-            .@"struct", .@"union" => 1,
-        };
-        var metrics = try self.beginNode(cost);
+        const is_non_exhaustive = desc.kind == .@"enum" and desc.kind.@"enum".non_exhaustive;
+        var metrics = try self.beginNode(1 + @as(usize, @intFromBool(is_non_exhaustive)));
         switch (desc.kind) {
-            .@"struct" => |info| {
-                try self.mergeChild(&metrics, "backing_type", info.backing_type, depth);
-            },
-            .@"enum" => |info| {
+            inline .@"struct", .@"enum" => |info| {
                 try self.mergeChild(&metrics, "backing_type", info.backing_type, depth);
             },
             .@"union" => |tag| switch (tag) {
@@ -933,9 +880,9 @@ const Validator = struct {
         depth: usize,
     ) CheckError!SubtreeMetrics {
         try self.enterDepth(depth);
-        try self.checkNameAt(&.{.{ .indexed = .{ "fields", index } }}, .identifier, field.name);
+        try self.checkName(&.{.{ .indexed = .{ "fields", index } }}, .identifier, field.name);
         var metrics = try self.beginNode(1);
-        try self.pushPath(descriptor_check.fieldSegment(field.name, index));
+        try self.pushPath(descriptor_check.namedOrIndexed("field", "fields", field.name, index));
         defer self.popPath();
         try self.mergeChild(&metrics, "type_expression", field.type_expression, depth);
         try self.mergeChild(&metrics, "value", field.value, depth);
@@ -959,9 +906,9 @@ const Validator = struct {
         }
         var metrics = try self.beginNode(if (function.modifier == .@"extern") 1 else 2);
         try self.mergeSlice(&metrics, function.parameters, .element, depth);
-        try self.mergeChild(&metrics, "alignment", function.alignment, depth);
-        try self.mergeChild(&metrics, "calling_convention", function.calling_convention, depth);
-        try self.mergeChild(&metrics, "return_type", function.return_type, depth);
+        inline for (.{ "alignment", "calling_convention", "return_type" }) |slot| {
+            try self.mergeChild(&metrics, slot, @field(function, slot), depth);
+        }
         if (function.modifier != .@"extern")
             try self.mergeChild(&metrics, "body", function.body, depth);
         return metrics;
@@ -975,55 +922,58 @@ const Validator = struct {
         try self.enterDepth(depth);
         return switch (statement) {
             .declaration => |binding| {
-                try self.checkNameAt(&.{.{ .slot = "declaration.name" }}, .binding, binding.name);
+                try self.checkName(&.{.{ .slot = "declaration.name" }}, .binding, binding.name);
                 return self.visitDeclaration(binding.declaration, true, depth);
             },
-            inline .@"comptime", .@"defer", .@"errdefer" => |body, tag| {
-                const sub = descriptor_check.prefixSink(self, .{ .slot = @tagName(tag) });
-                try descriptor_check.branchStatement(body, false, sub);
+            inline .@"comptime", .@"defer", .@"errdefer", .return_value => |payload, tag| {
+                const slot = if (tag == .return_value) "return" else @tagName(tag);
+                if (tag != .return_value) {
+                    const sub = descriptor_check.prefixSink(self, .{ .slot = slot });
+                    try descriptor_check.branchStatement(payload, false, sub);
+                }
                 var metrics = try self.beginNode(1);
-                try self.mergeChild(&metrics, @tagName(tag), body, depth);
+                try self.mergeChild(&metrics, slot, payload, depth);
                 return metrics;
-            },
-            .return_value => |maybe_val| ret_blk: {
-                var metrics = try self.beginNode(1);
-                try self.mergeChild(&metrics, "return", maybe_val, depth);
-                break :ret_blk metrics;
             },
             inline else => |payload| self.visitValue(payload, depth),
         };
     }
 
-    fn visitIfOrWhile(self: *Validator, stmt: anytype, depth: usize) CheckError!SubtreeMetrics {
-        const is_while = @TypeOf(stmt) == ControlFlow.While;
-        const prefix = if (is_while) "while" else "if";
-        const body_slot = if (is_while) "body" else "then_body";
-        const body = if (is_while) stmt.body else stmt.then_body;
-        const else_body = if (stmt.else_branch) |branch| branch.body else null;
-        try descriptor_check.controlBranches(prefix, body_slot, body, else_body, self);
-        if (is_while) try self.checkOptName("while.label", .binding, stmt.label);
-        return self.visitNodeStruct(prefix ++ ".", is_while, stmt, depth);
-    }
-
-    fn visitFor(self: *Validator, stmt: ControlFlow.For, depth: usize) CheckError!SubtreeMetrics {
-        try descriptor_check.forHeader(stmt.inputs.len, stmt.captures.len, self);
-        try descriptor_check.controlBranches("for", "body", stmt.body, stmt.else_body, self);
-        try self.checkOptName("for.label", .binding, stmt.label);
-        return self.visitNodeStruct("for.", true, stmt, depth);
-    }
-
-    fn visitSwitch(
-        self: *Validator,
-        stmt: ControlFlow.Switch,
-        depth: usize,
-    ) CheckError!SubtreeMetrics {
+    fn visitControlFlow(self: *Validator, stmt: anytype, depth: usize) CheckError!SubtreeMetrics {
+        const StmtType = @TypeOf(stmt);
         try self.enterDepth(depth);
-        try self.checkOptName("switch.label", .binding, stmt.label);
-        for (stmt.prongs, 0..) |prong, index| {
-            const seg: Segment = .{ .indexed = .{ "prongs", index } };
-            try descriptor_check.switchProng(prong, descriptor_check.prefixSink(self, seg));
+        const prefix = switch (StmtType) {
+            ControlFlow.If => "if",
+            ControlFlow.While => "while",
+            ControlFlow.For => "for",
+            ControlFlow.Switch => "switch",
+            else => comptime unreachable,
+        };
+        if (StmtType == ControlFlow.For) {
+            try descriptor_check.forHeader(stmt.inputs.len, stmt.captures.len, self);
         }
-        return self.visitNodeStruct("switch.", true, stmt, depth);
+        if (StmtType != ControlFlow.Switch) {
+            const body_slot = if (StmtType == ControlFlow.If) "then_body" else "body";
+            const body = if (StmtType == ControlFlow.If) stmt.then_body else stmt.body;
+            const else_body = if (StmtType == ControlFlow.For)
+                stmt.else_body
+            else if (stmt.else_branch) |branch|
+                branch.body
+            else
+                null;
+            try descriptor_check.controlBranches(prefix, body_slot, body, else_body, self);
+        }
+        const has_label = @hasField(StmtType, "label");
+        if (has_label) {
+            try self.checkName(&.{.{ .slot = prefix ++ ".label" }}, .binding, stmt.label);
+        }
+        if (StmtType == ControlFlow.Switch) {
+            for (stmt.prongs, 0..) |prong, index| {
+                const seg: Segment = .{ .indexed = .{ "prongs", index } };
+                try descriptor_check.switchProng(prong, descriptor_check.prefixSink(self, seg));
+            }
+        }
+        return self.visitNodeStruct(prefix ++ ".", has_label, stmt, depth);
     }
 
     fn visitExpr(self: *Validator, expr: Expression, depth: usize) CheckError!SubtreeMetrics {
@@ -1043,10 +993,10 @@ const Validator = struct {
                     check catch |err| return self.fail(&.{}, err);
                 }
             },
-            .identifier, .enum_literal => |spelling| try self.checkName(.identifier, spelling),
+            .identifier, .enum_literal => |name| try self.checkName(&.{}, .identifier, name),
             .error_set_type => |names| for (names, 0..) |err_name, index| {
                 const seg: Segment = .{ .indexed = .{ "error_set", index } };
-                try self.checkNameAt(&.{seg}, .identifier, err_name);
+                try self.checkName(&.{seg}, .identifier, err_name);
             },
             .pointer_type => |desc| {
                 try descriptor_check.pointerType(desc, self);

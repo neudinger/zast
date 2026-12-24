@@ -58,8 +58,31 @@ fn astNodeTag(operator: anytype) Ast.Node.Tag {
     };
 }
 
-fn emitColonOptional(out: AstContext.Emitter, expr: anytype) anyerror!Ast.Node.OptionalIndex {
-    return Expression.emitOptional(expr, out.allocator, out.context, &.{.colon}, &.{});
+pub const OptSpec = struct {
+    prefix: []const Token.Tag = &.{},
+    suffix: []const Token.Tag = &.{},
+    min_prec: Expression.Precedence = .control_flow,
+};
+
+pub fn emitOpt(
+    out: AstContext.Emitter,
+    expression: anytype,
+    comptime spec: OptSpec,
+) anyerror!OptNode {
+    const value = expression orelse return .none;
+    try out.syntaxList(spec.prefix);
+    const expr = if (@typeInfo(@TypeOf(value)) == .pointer) value.* else value;
+    const node = try emitAtPrecedence(expr, out.allocator, out.context, spec.min_prec);
+    try out.syntaxList(spec.suffix);
+    return node.toOptional();
+}
+
+pub fn emitClause(
+    out: AstContext.Emitter,
+    expression: anytype,
+    comptime keyword: Token.Tag,
+) anyerror!OptNode {
+    return emitOpt(out, expression, .{ .prefix = &.{ keyword, .l_paren }, .suffix = &.{.r_paren} });
 }
 
 /// Emit an expression, wrapping it in parentheses when `needs_parens` is `true`.
@@ -116,7 +139,7 @@ pub fn emitGroupedIf(
         .array_type => |array| {
             const open = try out.token(.l_bracket, null);
             const len = try array.length.emit(allocator, context);
-            const sent = try emitColonOptional(out, array.sentinel);
+            const sent = try emitOpt(out, array.sentinel, .{ .prefix = &.{.colon} });
             try out.syntax(.r_bracket);
             const child = try array.child_type.emitTypeExpression(allocator, context);
             if (sent.unwrap()) |val| {
@@ -138,16 +161,11 @@ pub fn emitGroupedIf(
                     try out.syntax(.asterisk);
                     if (desc.kind == .c) _ = try out.token(.identifier, "c");
                 }
-                sent = try emitColonOptional(out, sent_expr);
+                sent = try emitOpt(out, sent_expr, .{ .prefix = &.{.colon} });
                 try out.syntax(.r_bracket);
             }
             if (desc.is_allowzero) try out.syntax(.keyword_allowzero);
-            const align_node = try Expression.emitClause(
-                desc.alignment,
-                allocator,
-                context,
-                .keyword_align,
-            );
+            const align_node = try emitClause(out, desc.alignment, .keyword_align);
             if (desc.is_const) try out.syntax(.keyword_const);
             if (desc.is_volatile) try out.syntax(.keyword_volatile);
             const child = try desc.child_type.emitTypeExpression(allocator, context);
@@ -195,19 +213,23 @@ pub fn emitGroupedIf(
             const rhs = try emitGroupedIf(ops.right.*, allocator, context, group_rhs);
             return out.addNode(node_tag, op_tok, .{ .node_and_node = .{ lhs, rhs } });
         },
-        inline .field_access, .unwrap_optional => |payload, kind| {
+        inline .field_access, .unwrap_optional, .deref => |payload, kind| {
             const base = try emitAtPrecedence(
                 if (kind == .field_access) payload.base.* else payload.*,
                 allocator,
                 context,
                 .suffix,
             );
+            if (kind == .deref) {
+                const tok = try out.token(.period_asterisk, null);
+                return out.addNode(.deref, tok, .{ .node = base });
+            }
             const dot = try out.token(.period, null);
             const rhs = try out.token(
                 if (kind == .field_access) .identifier else .question_mark,
                 if (kind == .field_access) payload.name else null,
             );
-            return out.addNode(@field(Ast.Node.Tag, @tagName(kind)), dot, .{
+            return out.addNode(@field(NodeTag, @tagName(kind)), dot, .{
                 .node_and_token = .{ base, rhs },
             });
         },
@@ -223,11 +245,11 @@ pub fn emitGroupedIf(
                 return out.addNode(.array_access, open, .{ .node_and_node = .{ base, first } });
             }
             try out.syntax(.ellipsis2);
-            const end_opt: Ast.Node.OptionalIndex = if (access.end) |end|
+            const end_opt: OptNode = if (access.end) |end|
                 (try emitRangeBound(end.*, allocator, context)).toOptional()
             else
                 .none;
-            const sent = try emitColonOptional(out, access.sentinel);
+            const sent = try emitOpt(out, access.sentinel, .{ .prefix = &.{.colon} });
             try out.syntax(.r_bracket);
             if (sent.unwrap()) |sentinel| {
                 const rec: Ast.Node.SliceSentinel = .{
@@ -242,10 +264,6 @@ pub fn emitGroupedIf(
                 return out.addNodeWithExtra(.slice, open, base, extra, .node_and_extra);
             }
             return out.addNode(.slice_open, open, .{ .node_and_node = .{ base, first } });
-        },
-        .deref => |operand| {
-            const base = try emitAtPrecedence(operand.*, allocator, context, .suffix);
-            return out.addNode(.deref, try out.token(.period_asterisk, null), .{ .node = base });
         },
         inline .struct_init, .array_init => |init_desc, kind| {
             const type_node: ?Ast.Node.Index = if (init_desc.type_expression) |type_expr|
@@ -447,7 +465,7 @@ pub fn emitJump(
             label_token = .fromToken(try emitter.token(.identifier, name));
         }
     }
-    const value_node = try Expression.emitOptional(value, allocator, context, &.{}, &.{});
+    const value_node = try emitOpt(emitter, value, .{});
     return emitter.addNode(tag, keyword_token, if (kind == .@"return")
         .{ .opt_node = value_node }
     else
@@ -1325,60 +1343,10 @@ pub const Expression = union(enum) {
         comptime prefix: []const Token.Tag,
         comptime suffix: []const Token.Tag,
     ) anyerror!Ast.Node.OptionalIndex {
-        return emitOptionalAt(expression, allocator, context, prefix, suffix, Precedence.lowest);
-    }
-
-    /// Emit a present optional expression at `minimum_precedence` between fixed
-    /// prefix and suffix tokens; `null` emits no syntax and returns `.none`.
-    pub fn emitOptionalAt(
-        expression: anytype,
-        allocator: Allocator,
-        context: *AstContext,
-        comptime prefix: []const Token.Tag,
-        comptime suffix: []const Token.Tag,
-        comptime minimum_precedence: Precedence,
-    ) anyerror!Ast.Node.OptionalIndex {
-        const value = expression orelse return .none;
-        const out = context.emitter(allocator);
-        try out.syntaxList(prefix);
-        const value_node = if (minimum_precedence == Precedence.lowest)
-            try value.emit(allocator, context)
-        else typed_val_blk: {
-            const expr = if (@typeInfo(@TypeOf(value)) == .pointer) value.* else value;
-            break :typed_val_blk try emitAtPrecedence(expr, allocator, context, minimum_precedence);
-        };
-        try out.syntaxList(suffix);
-        return value_node.toOptional();
-    }
-
-    /// Emit a present optional type expression (`.type_prefix` precedence) between
-    /// fixed prefix and suffix tokens; `null` emits no syntax and returns `.none`.
-    pub fn emitOptionalType(
-        expression: anytype,
-        allocator: Allocator,
-        context: *AstContext,
-        comptime prefix: []const Token.Tag,
-        comptime suffix: []const Token.Tag,
-    ) anyerror!Ast.Node.OptionalIndex {
-        return emitOptionalAt(expression, allocator, context, prefix, suffix, .type_prefix);
-    }
-
-    /// Emit a parenthesized `keyword(expr)` clause when `expression` is non-null,
-    /// returning `.none` without emitting tokens when `null`.
-    pub fn emitClause(
-        expression: anytype,
-        allocator: Allocator,
-        context: *AstContext,
-        comptime keyword: Token.Tag,
-    ) anyerror!Ast.Node.OptionalIndex {
-        return emitOptionalAt(
-            expression,
-            allocator,
-            context,
-            &.{ keyword, .l_paren },
-            &.{.r_paren},
-            Precedence.lowest,
-        );
+        return emitOpt(context.emitter(allocator), expression, .{
+            .prefix = prefix,
+            .suffix = suffix,
+        });
     }
 
     /// Select a fixed struct_init/array_init layout and its optional comma variant.

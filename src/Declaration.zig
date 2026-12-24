@@ -59,7 +59,8 @@ const std = @import("std");
 const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
-const Expression = @import("Expression.zig").Expression;
+const expr_mod = @import("Expression.zig");
+const Expression = expr_mod.Expression;
 /// Standard AST node and token definitions used by this emitter.
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
@@ -186,13 +187,10 @@ fn emitBinding(
         .keyword_const;
     const decl_token = try out.token(keyword, null);
     _ = try out.token(.identifier, name);
-    const type_node = try Expression.emitOptionalType(
-        header.type_expression,
-        out.allocator,
-        out.context,
-        &.{.colon},
-        &.{},
-    );
+    const type_node = try expr_mod.emitOpt(out, header.type_expression, .{
+        .prefix = &.{.colon},
+        .min_prec = .type_prefix,
+    });
     try out.syntax(.equal);
     const value_node = if (@TypeOf(value_emitter) == Expression)
         try value_emitter.emit(out.allocator, out.context)
