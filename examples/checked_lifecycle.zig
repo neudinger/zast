@@ -2,15 +2,22 @@
 //! Demonstrates `AstContext` checked lifecycle states (`LifecycleState`),
 //! bounds guards (`checkedEnd`, `checkedSourceEnd`, `max_*` constants),
 //! `addDeclaration` root protection, preflight preservation versus mid-emission
-//! `.failed` poisoning, `OwnedAst` cleanup, and centralized `zast` error sets.
+//! `.failed` poisoning, direct `emitDecl`/`emitMember`/`emitNode` entry points,
+//! `OwnedAst` cleanup, and centralized `zast` error sets (`IndexError`,
+//! `ContextError`, `Error`).
 //!
 //! Expected output:
 //! ```zig
-//! // bounds: end=15 overflow=IndexOverflow ident_end=15 eof_end=11
+//! // bounds: end=15 overflow=IndexOverflow ident_end=15 eof_end=11 limits=ok
 //! // guards: root_decl=InvalidRootNode preflight=EmptyIdentifier state=building
 //! // mid_emit: err=MissingTokenSpelling state=failed retry=InvalidLifecycle
 //! // finished: state=finalized second_finish=InvalidLifecycle
 //! pub const answer: u32 = 42;
+//! pub const direct_value: u32 = 7;
+//! const member_value: u32 = 9;
+//! test {
+//!     _ = direct_value;
+//! }
 //! ```
 
 const std = @import("std");
@@ -36,6 +43,10 @@ fn expectErrorName(result: anytype) ![]const u8 {
     return error.UnexpectedSuccess;
 }
 
+fn checkUnifiedError(err: zast.Error) []const u8 {
+    return @errorName(err);
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
 
@@ -49,6 +60,9 @@ pub fn main(init: std.process.Init) !void {
     const overflow_err = try expectErrorName(overflow_res);
     const ident_end = try zast.AstContext.checkedSourceEnd(10, 3, .identifier);
     const eof_end = try zast.AstContext.checkedSourceEnd(10, 0, .eof);
+    std.debug.assert(zast.AstContext.max_token_count > 0 and
+        zast.AstContext.max_source_bytes > 0 and
+        zast.AstContext.max_extra_words > 0);
 
     // 2. Checked initialization reserves node zero; guard and preflight errors keep `.building`.
     var context = try zast.AstContext.init(allocator);
@@ -59,7 +73,12 @@ pub fn main(init: std.process.Init) !void {
         .type_expression = .{ .identifier = "u32" },
         .value = .{ .integer_literal = "42" },
     };
-    const preflight_err = try expectErrorName(context.emitChecked(allocator, answer, "", .public));
+    const preflight_err = if (context.emitChecked(allocator, answer, "", .public))
+        return error.UnexpectedSuccess
+    else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |zast_err| checkUnifiedError(zast_err),
+    };
     const state_after_preflight = context.state;
 
     // 3. A mid-emission failure transitions `state` to `.failed` and blocks later operations.
@@ -71,8 +90,25 @@ pub fn main(init: std.process.Init) !void {
     const state_after_mid_emit = poisoned.state;
     const retry_err = try expectErrorName(poisoned.finishOwned(allocator));
 
-    // 4. Emit on the untouched context, transfer into `OwnedAst`, and verify `.finalized`.
+    // 4. Emit on the untouched context via checked and direct facade calls, then finalize.
     try context.emitChecked(allocator, answer, "answer", .public);
+    try context.emitDecl(allocator, zast.Declaration{
+        .type_expression = .{ .identifier = "u32" },
+        .value = .{ .integer_literal = "7" },
+    }, "direct_value", .public);
+    const member_node = try context.emitMember(allocator, zast.Declaration{
+        .type_expression = .{ .identifier = "u32" },
+        .value = .{ .integer_literal = "9" },
+    }, "member_value", .private);
+    try context.addDeclaration(allocator, member_node);
+    const test_node = try context.emitNode(allocator, zast.Declaration.Test{
+        .body = .{ .statements = &.{.{ .assignment = .{
+            .target = .{ .identifier = "_" },
+            .value = .{ .identifier = "direct_value" },
+        } }} },
+    });
+    try context.addDeclaration(allocator, test_node);
+
     var owned = try context.finishOwned(allocator);
     defer owned.deinit(allocator);
 
@@ -81,7 +117,7 @@ pub fn main(init: std.process.Init) !void {
 
     const summary = try std.fmt.allocPrint(
         allocator,
-        "// bounds: end={d} overflow={s} ident_end={d} eof_end={d}\n" ++
+        "// bounds: end={d} overflow={s} ident_end={d} eof_end={d} limits=ok\n" ++
             "// guards: root_decl={s} preflight={s} state={s}\n" ++
             "// mid_emit: err={s} state={s} retry={s}\n" ++
             "// finished: state={s} second_finish={s}\n",

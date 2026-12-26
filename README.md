@@ -43,14 +43,15 @@ Build Zig source with composable descriptions backed by `std.zig.Ast`.
 Click an illustration or its **Copy code** link to open the matching example
 in [Examples guide](docs/examples.md). Sections 1–13 include copyable **zast**
 snippets for the shared [complete runner](docs/examples.md#complete-runner),
-sections 14–15 use their linked JSON generators and inputs, and sections 16–27
+sections 14–15 use their linked JSON generators and inputs, and sections 16–29
 document standalone runnable examples (`examples/*.zig`) with their expected
 output and `zig build run-...` commands.
 
-Descriptions provide values and types; `AstContext.emitChecked` (or unchecked
-`emitDecl`; see also `emitNode`, `emitType`, and `emitMember`) adds a named
-declaration to the file. The runner calls `finishOwned` and `renderAlloc`
-once after generation.
+Descriptions provide values and types; `AstContext.emitChecked` (or
+`emitCheckedWithOptions`, unchecked `emitDecl`, `emitNode`, `emitType`,
+`emitMember`, `emitContainerDoc`, `emitTest`, and `emitCheckedTest`) adds
+declarations and tests to the file. The runner calls `finishOwned` and
+`renderAlloc` once after generation.
 
 ```mermaid
 flowchart LR
@@ -182,6 +183,10 @@ append `'\n'` after each documentation token. Comments do not need AST nodes.
 Run the complete example with `zig build run-comments`. The illustration's
 [copyable code](docs/examples.md#10-comments-and-documentation) uses the shared
 runner; [comments.zig](examples/comments.zig) includes its own setup and cleanup.
+For validated first-class `//!` and `///` doc comments attached directly to
+descriptors (`AstContext.emitContainerDoc`, `Container.doc_comment`,
+`Declaration.doc_comment`, `Field.doc_comment`, `FunctionDeclaration.doc_comment`),
+see [section 28](#28-doc-comments-tests-and-literal-expressions).
 
 ## 11. A function pointer type
 
@@ -246,10 +251,11 @@ of `zast`; the linked guide contains the complete input and output.
 [Runnable example](examples/checked_lifecycle.zig) · [AST lifecycle tests](tests/test_ast_context.zig)
 
 Initialize a checked `AstContext` (`AstContext.init`), guard `u32` buffer limits
-(`checkedEnd`, `checkedSourceEnd`, `max_node_count`), inspect `LifecycleState`
+(`checkedEnd`, `checkedSourceEnd`, `max_*` constants), inspect `LifecycleState`
 transitions across untouched preflight failures (`.building`), mid-emission
 poisoning (`.failed`), and `OwnedAst` transfer via `finishOwned` (`.finalized`),
-and handle centralized error sets (`IndexError`, `ContextError`, `Error`).
+use direct emission (`emitDecl`, `emitMember`, `emitNode`), and handle
+centralized error sets (`IndexError`, `ContextError`, `Error`).
 
 ## 17. Operators and precedence
 
@@ -276,10 +282,11 @@ suffix precedence, including chained writable assignment targets
 [Example guide](docs/examples.md#19-control-flow) ·
 [Runnable example](examples/control_flow.zig) · [Related tests](tests/test_control_flow.zig)
 
-Emit statement `if`/`else if`/`else` with optional payload and `else |err|`
-captures, value-producing `if`, multi-input `for` with pointer captures,
-`inline for`, `while` with `: (...)` continue and `else` clauses, `break`, and
-`continue` with Zig-accurate statement termination.
+Emit statement `if`/`else if`/`else` with optional payload capture,
+value-producing `if` (with and without payload/error captures), multi-input
+`for` with pointer captures and `else`, `inline for`, `while` and `inline while`
+with payload/error captures, assignment and expression `: (...)` continue
+clauses, `else`, `break`, and `continue` with Zig-accurate statement termination.
 
 ## 20. Generic anytype functions
 
@@ -321,9 +328,10 @@ directly with an arena and borrowed descriptors without `Builder`.
 [Runnable example](examples/builder.zig) · [Related tests](tests/test_builder.zig)
 
 Use `Builder` when constructing AST descriptions dynamically in loops. It owns
-copied descriptors in an arena via `create`, `make`, `expr`, `stmt`, and leaf
-helpers, escapes keywords and punctuation via `escape`/`escapeCapture`, formats
-wide hex, signed `minInt`, string, and char values via `Literal`, and generates
+copied descriptors in an arena via `create`, `make`, `expr`, `stmt`, `unary`,
+`reset`, `allocator`, and leaf helpers, escapes keywords, punctuation, and
+captures via `escape`/`escapeCapture`, formats wide decimal/hex, signed
+`minInt`, string, char, and `undefined` values via `Literal`, and generates
 deterministic collision-free names via `NameScope` (`reserveName`, `freshName`,
 `stmtDeclRaw`, `identRaw`).
 
@@ -332,14 +340,16 @@ deterministic collision-free names via `NameScope` (`reserveName`, `freshName`,
 [Example guide](docs/examples.md#24-preflight-validation-and-diagnostics) ·
 [Runnable example](examples/validation.zig) · [Related tests](tests/test_validation.zig)
 
-Inspect shared expression DAGs and opaque `Expression.fromType` descriptors with
-`Validation.validate` (passing `Options.declaration_name` for named root
-declarations), reject cycles,
-malformed spellings, custom `max_depth` / `max_emitted_nodes` limits, and
-`.reject` opaque policies through `AstContext.emitCheckedWithOptions` with
-structured `Diagnostics.Diagnostic` paths and `Diagnostics.codeFromError`
-without mutating `AstContext`, and verify AST buffers via
-`Validation.validateAstInvariants` before `finishOwned`.
+Inspect shared expression DAGs, opaque `Expression.fromType` descriptors
+(using `AstContext.emitType`), and relaxed token checks
+(`validate_token_spellings = false`) with `Validation.validate` (passing
+`Options.declaration_name` for named root declarations), reject cycles,
+malformed spellings, invalid declaration/field qualifiers
+(`InvalidDeclaration`, `InvalidFieldQualifier`), custom `max_depth` /
+`max_emitted_nodes` limits, and `.reject` opaque policies through
+`AstContext.emitCheckedWithOptions` with `Diagnostics.Diagnostic.formatAlloc`,
+`codeFromError`, and `errorDetail` without mutating `AstContext`, and verify
+AST buffers via `Validation.AstInvariants.validate` before `finishOwned`.
 
 ## 25. Extended control flow and statements
 
@@ -359,9 +369,9 @@ captureless and capturing `catch`, single-statement `defer`, and block-bodied
 
 Emit labeled `switch` expressions with multi-item prongs, inclusive ranges,
 value captures, and `continue :label value`, `switch` statements with `inline`
-multi-item prongs and pointer captures (`|*amount|`), labeled `for` and `while`
-loops, labeled block statements, labeled `continue`/`break` statements, and
-`orelse break :label` via `Builder`.
+multi-item prongs, pointer captures (`|*amount|`), and `inline else =>`, labeled
+`for` and `while` loops, labeled block statements, labeled `continue`/`break`
+statements, and `orelse break :label` via `Builder`.
 
 ## 27. Function modifiers and packed struct backing
 
@@ -373,6 +383,30 @@ Emit explicit `packed struct(u32)` backing integers alongside `inline`,
 parameters, inferred error sets (`!T`), `align(16)`, and `callconv(.c)` on both
 declarations and function pointer types via `Builder.func` and
 `Builder.create(zast.Container, ...)`.
+
+## 28. Doc comments, tests, and literal expressions
+
+[Example guide](docs/examples.md#28-doc-comments-tests-and-literal-expressions) ·
+[Runnable example](examples/doc_comments_and_tests.zig) · [Syntax tests](tests/test_syntax_roadmap.zig)
+
+Emit validated first-class `//!` and `///` doc comments (`AstContext.emitContainerDoc`,
+`Container.doc_comment`, `Declaration.doc_comment`, `Field.doc_comment`,
+`FunctionDeclaration.doc_comment`), `test` declarations (unnamed, string-named,
+and identifier-named via `Container.Member.@"test"`, `AstContext.emitCheckedTest`,
+and `AstContext.emitTest`), unified `Container` constants and methods inside an
+`enum`, and `multiline_string_literal`, `error_value`, and `unreachable_literal`
+expressions in one compiled, runnable Zig test file.
+
+## 29. Qualifiers, address spaces, and ABI declarations
+
+[Example guide](docs/examples.md#29-qualifiers-address-spaces-and-abi-declarations) ·
+[Runnable example](examples/qualifiers_and_abi.zig) · [Syntax tests](tests/test_syntax_roadmap.zig)
+
+Combine `Field` `comptime` and `align(expr)` qualifiers, pointer `addrspace(...)`,
+`Declaration` `export`/`extern "c"`/`threadlocal`/`align`/`addrspace`/`linksection`
+layouts (global and local aligned bindings), and `FunctionDeclaration` variadic
+(`...`), `addrspace(...)`, `linksection(...)`, and `doc_comment` clauses via
+`Builder` (`make`, `fromType`, `func`).
 
 ## Complete runner
 
@@ -390,7 +424,8 @@ Arena-allocated descriptions can be created with `arena.create(T)` or through
 emission completes, and the arena can be released afterwards.
 
 AST buffers use the allocator passed to `AstContext` emission methods
-(`emitChecked`, `emitDecl`, `emitNode`, `emitType`, `emitMember`). Token
+(`emitChecked`, `emitCheckedWithOptions`, `emitDecl`, `emitNode`, `emitType`,
+`emitMember`, `emitContainerDoc`, `emitTest`, `emitCheckedTest`). Token
 spelling is copied into
 the context. The renderer formats the finished AST; it does not type-check the
 generated program. Compile generated output to verify name resolution and
@@ -407,28 +442,30 @@ Run these commands from this directory:
 | `zig build run-declarations` | [Constants, variables, strings, optionals, and address-of](examples/declarations.zig) | [Declarations](tests/test_declaration.zig) |
 | `zig build run-comments` | [Generated headers, file documentation, and declaration documentation](examples/comments.zig) | [AST lifecycle](tests/test_ast_context.zig) |
 | `zig build run-struct` | [Fields, defaults, a receiver method, and struct layouts](examples/struct.zig) | [Structs](tests/test_struct_declaration.zig) |
-| `zig build run-enum` | [Enum with arena-backed initialization](examples/enum.zig) | [Enums](tests/test_enum_declaration.zig) |
+| `zig build run-enum` | [Non-exhaustive enum with explicit backing type and values](examples/enum.zig) | [Enums](tests/test_enum_declaration.zig) |
 | `zig build run-union` | [Union tag variants](examples/union.zig) | [Unions](tests/test_union_declaration.zig) |
 | `zig build run-function` | [Function](examples/function.zig) | [Functions](tests/test_function_declaration.zig) |
 | `zig build run-function-types` | [Anonymous function signatures and callback pointers](examples/function_types.zig) | [Prototypes](tests/test_function_declaration.zig), [type composition](tests/test_type_composition.zig) |
 | `zig build run-blocks` | [Nested blocks, expression statements, and bare returns](examples/blocks.zig) | [Functions and blocks](tests/test_function_declaration.zig) |
 | `zig build run-compound-types` | [Arrays, pointers, slices, optionals, and errors](examples/compound_types.zig) | [Type expressions](tests/test_expression.zig) |
 | `zig build run-calls` | [Ordinary and builtin calls](examples/calls.zig) | [Calls](tests/test_call_expression.zig) |
-| `zig build run-initializers` | [Named and positional initializers](examples/initializers.zig) | [Initializers](tests/test_initializer_expression.zig) |
+| `zig build run-initializers` | [Typed and anonymous struct and array initializers](examples/initializers.zig) | [Initializers](tests/test_initializer_expression.zig) |
 | `zig build run-type-composition` | [Nested types and type-returning functions](examples/type_composition.zig) | [Type composition](tests/test_type_composition.zig) |
 | `zig build run-rich-functions` | [Comptime parameters, assignments, and error propagation](examples/rich_functions.zig) | [Function bodies](tests/test_function_declaration.zig), [calls](tests/test_call_expression.zig) |
-| `zig build run-checked-lifecycle` | [Checked `AstContext` lifecycle, bounds guards, `.failed` poisoning, and `errors.zig`](examples/checked_lifecycle.zig) | [AST lifecycle](tests/test_ast_context.zig) |
+| `zig build run-checked-lifecycle` | [Checked `AstContext` lifecycle, bounds guards, `.failed` poisoning, direct emit, and `errors.zig`](examples/checked_lifecycle.zig) | [AST lifecycle](tests/test_ast_context.zig) |
 | `zig build run-operators` | [Binary/unary operators, `-%`, `.grouped`, precedence grouping, and error-set merges](examples/operators.zig) | [Operators](tests/test_operator_expression.zig) |
 | `zig build run-access` | [Indexing, all four slice layouts, optional unwrap, and pointer dereference](examples/access.zig) | [Access expressions](tests/test_access_expression.zig) |
-| `zig build run-control-flow` | [Conditionals with captures/`else if`, value `if`, `for`/`inline for`, `while`+`else`, `break`, `continue`](examples/control_flow.zig) | [Control flow](tests/test_control_flow.zig) |
+| `zig build run-control-flow` | [Conditionals and value `if` with captures, `for`/`for ... else`/`inline for`, `while`/`inline while` with captures and continue clauses](examples/control_flow.zig) | [Control flow](tests/test_control_flow.zig) |
 | `zig build run-generics` | [Generic `comptime`, `noalias`, and `anytype` function signatures](examples/generics.zig) | [Generic functions](tests/test_generic_function.zig) |
 | `zig build run-identifiers-and-literals` | [Standalone `Identifier`, `NameScope`, and `Literal` APIs without `Builder`](examples/identifiers_and_literals.zig) | [Builder and identifiers](tests/test_builder.zig) |
-| `zig build run-builder` | [Arena-backed `Builder`, safe identifiers, wide literals, and `NameScope`](examples/builder.zig) | [Builder and identifiers](tests/test_builder.zig) |
-| `zig build run-validation` | [Preflight DAG validation, custom `Options`, structured diagnostics, and AST invariants](examples/validation.zig) | [Validation and diagnostics](tests/test_validation.zig) |
+| `zig build run-builder` | [Arena-backed `Builder` (`create`/`make`/`stmt`/`reset`), escaping, wide literals, and `NameScope`](examples/builder.zig) | [Builder and identifiers](tests/test_builder.zig) |
+| `zig build run-validation` | [Preflight DAG validation, custom `Options`, formatted diagnostics, qualifier errors, and `AstInvariants`](examples/validation.zig) | [Validation and diagnostics](tests/test_validation.zig) |
 | `zig build run-extended-control-flow` | [Compound assignments, `comptime` blocks/exprs/vars, labeled blocks, `orelse`/`catch`, `defer`/`errdefer`](examples/extended_control_flow.zig) | [Extended control flow](tests/test_extended_control_flow.zig) |
-| `zig build run-switch-and-labels` | [Labeled `switch`, `switch` statements with `inline`/captures, labeled loops, and labeled jumps](examples/switch_and_labels.zig) | [Extended control flow](tests/test_extended_control_flow.zig) |
+| `zig build run-switch-and-labels` | [Labeled `switch`, `switch` statements with `inline`/`inline else`/captures, labeled loops, and labeled jumps](examples/switch_and_labels.zig) | [Extended control flow](tests/test_extended_control_flow.zig) |
 | `zig build run-function-modifiers` | [`inline`/`noinline`/`export`/`extern`, `noalias`, `!T`, `align`, `callconv`, and `packed struct(T)`](examples/function_modifiers.zig) | [Functions](tests/test_function_declaration.zig), [structs](tests/test_struct_declaration.zig) |
-| `zig build run-json-schema` | [Original JSON playground](examples/json_schema/main.zig) | [Schema enums](tests/test_enum_declaration.zig) |
+| `zig build run-doc-comments-and-tests` | [Validated `//!`/`///` doc comments, `test` decls, `enum` methods/consts, multiline strings, `error.Name`, and `unreachable`](examples/doc_comments_and_tests.zig) | [Syntax coverage](tests/test_syntax_roadmap.zig) |
+| `zig build run-qualifiers-and-abi` | [Field `comptime`/`align`, pointer `addrspace`, declaration `export`/`extern`/`threadlocal`/`linksection`, and variadic/section functions](examples/qualifiers_and_abi.zig) | [Syntax coverage](tests/test_syntax_roadmap.zig) |
+| `zig build run-json-schema` (or `zig build run`) | [Original JSON playground](examples/json_schema/main.zig) | [Schema enums](tests/test_enum_declaration.zig) |
 | `zig build run-flatbuf-json` | [Small FlatBuffers schema JSON example](examples/flatbuf_json/README.md) | [JSON example](tests/test_flatbuf_json.zig) |
 | `zig build run-computational-evaluator` | [Generic computational evaluator](examples/computational_evaluator.zig) | [Generated evaluator](tests/test_generated_evaluator.zig) (`zig build test-generated`) |
 

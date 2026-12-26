@@ -109,11 +109,15 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !zast.AstConte
         var enum_members: std.ArrayList(zast.Container.Member) = .empty;
         defer enum_members.deinit(allocator);
         for (schema_enum.values) |enum_value| {
-            const value_spelling = try std.fmt.allocPrint(builder_allocator, "{d}", .{enum_value.value});
-            try enum_members.append(
-                allocator,
-                .{ .field = .{ .name = enum_value.name, .value = .{ .integer_literal = value_spelling } } },
+            const value_spelling = try std.fmt.allocPrint(
+                builder_allocator,
+                "{d}",
+                .{enum_value.value},
             );
+            try enum_members.append(allocator, .{ .field = .{
+                .name = enum_value.name,
+                .value = .{ .integer_literal = value_spelling },
+            } });
         }
         // No unnamed values remain when all 256 u8 values have names.
         const enum_decl: zast.Container = .{
@@ -134,8 +138,13 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !zast.AstConte
             if (field.type.base_type != .UInt or field.type.index != -1 or
                 field.optional or field.deprecated or field.required or field.offset64)
                 return error.UnsupportedField;
-            const default_value = std.math.cast(u32, field.default_integer) orelse return error.InvalidDefault;
-            const default_spelling = try std.fmt.allocPrint(builder_allocator, "{d}", .{default_value});
+            const default_value = std.math.cast(u32, field.default_integer) orelse
+                return error.InvalidDefault;
+            const default_spelling = try std.fmt.allocPrint(
+                builder_allocator,
+                "{d}",
+                .{default_value},
+            );
             try struct_members.append(builder_allocator, .{ .field = .{
                 .name = field.name,
                 .type_expression = .{ .identifier = "u32" },
@@ -167,15 +176,10 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !zast.AstConte
     };
     try context.emitChecked(allocator, &function_decl, "answer", .public);
 
-    std.debug.print("{s}\n", .{context.source.items});
     return context.finishOwned(allocator);
 }
 
 pub fn main(init: std.process.Init) !void {
-    // The arena owns every allocation in this example.
-    // var arena = std.heap.ArenaAllocator.init(init.gpa);
-    // defer arena.deinit();
-    // const allocator = arena.allocator();
     const allocator = init.gpa;
 
     const json =

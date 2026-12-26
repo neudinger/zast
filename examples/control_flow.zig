@@ -1,12 +1,16 @@
 //! Run with `zig build run-control-flow`.
 //! Statement `if`/`else if`/`else` with payload and error captures, value-producing
-//! `if`, `for`, `inline for`, `while` with continue and `else` clauses, `break`,
-//! and `continue` compose inside function blocks.
+//! `if` with and without payload capture, `for`/`for ... else`/`inline for`,
+//! `while`/`inline while` with payload/error captures, assignment and expression
+//! continue clauses, `else`, `break`, and `continue` compose inside function blocks.
 //!
 //! Expected output:
 //! ```zig
+//! fn advance(index: *usize) void {
+//!     index.* += 1;
+//! }
 //! pub fn accumulate(items: []usize, limit: usize, seed: ?usize, step: anyerror!usize) !usize {
-//!     var total: usize = 0;
+//!     var total: usize = if (step) |extra| extra else |err| return err;
 //!     if (seed) |bonus| {
 //!         total = total + bonus;
 //!     } else if (limit == 0) {
@@ -14,20 +18,27 @@
 //!     } else {
 //!         total = total + 1;
 //!     }
-//!     if (step) |extra| {
+//!     while (step) |extra| {
 //!         total = total + extra;
+//!         break;
 //!     } else |err| {
 //!         return err;
 //!     }
 //!     for (items, 0..) |*slot, index| {
 //!         if (index == 0) continue;
 //!         slot.* = if (slot.* == 0) 1 else slot.*;
+//!     } else {
+//!         total = total + 1;
 //!     }
 //!     inline for (0..2) |offset| {
 //!         total = total + offset;
 //!     }
+//!     comptime var stage: usize = 0;
+//!     inline while (stage < 2) : (stage += 1) {
+//!         total = total + stage;
+//!     }
 //!     var count: usize = 0;
-//!     while (count < limit) : (count = count + 1) {
+//!     while (count < limit) : (advance(&count)) {
 //!         if (count == 4) {
 //!             break;
 //!         } else {
@@ -63,6 +74,7 @@ pub fn main(init: std.process.Init) !void {
     } };
     const zero: zast.Expression = .{ .integer_literal = "0" };
     const one: zast.Expression = .{ .integer_literal = "1" };
+    const two: zast.Expression = .{ .integer_literal = "2" };
     const four: zast.Expression = .{ .integer_literal = "4" };
     const total: zast.Expression = .{ .identifier = "total" };
     const bonus: zast.Expression = .{ .identifier = "bonus" };
@@ -71,10 +83,20 @@ pub fn main(init: std.process.Init) !void {
     const step: zast.Expression = .{ .identifier = "step" };
     const index: zast.Expression = .{ .identifier = "index" };
     const offset: zast.Expression = .{ .identifier = "offset" };
+    const stage: zast.Expression = .{ .identifier = "stage" };
     const count: zast.Expression = .{ .identifier = "count" };
     const limit: zast.Expression = .{ .identifier = "limit" };
     const slot: zast.Expression = .{ .identifier = "slot" };
     const slot_deref: zast.Expression = .{ .deref = &slot };
+    const index_deref: zast.Expression = .{ .deref = &index };
+    const advance_callee: zast.Expression = .{ .identifier = "advance" };
+    const count_ptr: zast.Expression = .{ .unary = .{
+        .operator = .address_of,
+        .operand = &count,
+    } };
+
+    const err_ident: zast.Expression = .{ .identifier = "err" };
+    const return_err: zast.Expression = .{ .@"return" = &err_ident };
     const limit_is_zero: zast.Expression = .{ .binary = .{
         .operator = .equal_equal,
         .left = &limit,
@@ -89,6 +111,11 @@ pub fn main(init: std.process.Init) !void {
         .operator = .equal_equal,
         .left = &slot_deref,
         .right = &zero,
+    } };
+    const stage_lt_two: zast.Expression = .{ .binary = .{
+        .operator = .less_than,
+        .left = &stage,
+        .right = &two,
     } };
     const count_lt_limit: zast.Expression = .{ .binary = .{
         .operator = .less_than,
@@ -109,10 +136,27 @@ pub fn main(init: std.process.Init) !void {
         .else_branch = .{ .body = add_one_body },
     } };
     const skip_first: zast.Block.Statement = .{ .@"continue" = .{} };
-    const advance_count: zast.ControlFlow.ContinueExpression = .{ .assignment = .{
-        .target = count,
-        .value = .{ .binary = .{ .operator = .add, .left = &count, .right = &one } },
+    const advance_stage: zast.ControlFlow.ContinueExpression = .{ .assignment = .{
+        .operator = .add,
+        .target = stage,
+        .value = one,
     } };
+    const advance_count: zast.ControlFlow.ContinueExpression = .{ .expression = .{ .call = .{
+        .callee = &advance_callee,
+        .arguments = &.{count_ptr},
+    } } };
+
+    const advance_fn: zast.FunctionDeclaration = .{
+        .parameters = &.{.{
+            .name = "index",
+            .type_spec = .{ .explicit = .{ .pointer_type = .{ .child_type = &uint_type } } },
+        }},
+        .body = .{ .statements = &.{.{ .assignment = .{
+            .operator = .add,
+            .target = index_deref,
+            .value = one,
+        } }} },
+    };
     const accumulate: zast.FunctionDeclaration = .{
         .parameters = &.{
             .{ .name = "items", .type_spec = .{ .explicit = .{ .pointer_type = .{
@@ -129,7 +173,13 @@ pub fn main(init: std.process.Init) !void {
             .{ .declaration = .{ .name = "total", .declaration = .{
                 .kind = .variable,
                 .type_expression = uint_type,
-                .value = zero,
+                .value = .{ .@"if" = &.{
+                    .condition = &step,
+                    .payload_capture = .{ .name = "extra" },
+                    .then_expression = &extra,
+                    .else_capture = "err",
+                    .else_expression = &return_err,
+                } },
             } } },
             .{ .@"if" = .{
                 .condition = &seed,
@@ -137,10 +187,13 @@ pub fn main(init: std.process.Init) !void {
                 .then_body = .{ .block = .{ .statements = &.{addToTotal(&total, &bonus)} } },
                 .else_branch = .{ .body = .{ .statement = &else_if_limit } },
             } },
-            .{ .@"if" = .{
+            .{ .@"while" = .{
                 .condition = &step,
                 .payload_capture = .{ .name = "extra" },
-                .then_body = .{ .block = .{ .statements = &.{addToTotal(&total, &extra)} } },
+                .body = .{ .block = .{ .statements = &.{
+                    addToTotal(&total, &extra),
+                    .{ .@"break" = .{} },
+                } } },
                 .else_branch = .{
                     .capture = "err",
                     .body = .{ .block = .{ .statements = &.{
@@ -168,12 +221,25 @@ pub fn main(init: std.process.Init) !void {
                         } },
                     } },
                 } } },
+                .else_body = add_one_body,
             } },
             .{ .@"for" = .{
                 .is_inline = true,
-                .inputs = &.{.{ .range = .{ .start = zero, .end = .{ .integer_literal = "2" } } }},
+                .inputs = &.{.{ .range = .{ .start = zero, .end = two } }},
                 .captures = &.{.{ .name = "offset" }},
                 .body = .{ .block = .{ .statements = &.{addToTotal(&total, &offset)} } },
+            } },
+            .{ .declaration = .{ .name = "stage", .declaration = .{
+                .kind = .variable,
+                .is_comptime = true,
+                .type_expression = uint_type,
+                .value = zero,
+            } } },
+            .{ .@"while" = .{
+                .is_inline = true,
+                .condition = &stage_lt_two,
+                .continue_expression = &advance_stage,
+                .body = .{ .block = .{ .statements = &.{addToTotal(&total, &stage)} } },
             } },
             .{ .declaration = .{ .name = "count", .declaration = .{
                 .kind = .variable,
@@ -195,5 +261,6 @@ pub fn main(init: std.process.Init) !void {
             .{ .return_value = total },
         } },
     };
+    try printDeclaration(init, &advance_fn, "advance", .private);
     try printDeclaration(init, &accumulate, "accumulate", .public);
 }

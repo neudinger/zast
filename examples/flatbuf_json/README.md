@@ -32,8 +32,8 @@ the JSON, then rerun the example.
 
 | Input | zast component | Generated Zig |
 | --- | --- | --- |
-| `Status`, with `UByte` backing | `zast.EnumDeclaration` and `zast.Field` | `enum(u8)` with explicit values and `_` |
-| `Reading`, with a `UInt` field | `zast.StructDeclaration` and `zast.Field` | `struct` with a `u32` field |
+| `Status`, with `UByte` backing | `zast.Container` (`.@"enum"`) and `zast.Field` | `enum(u8)` with explicit values and `_` |
+| `Reading`, with a `UInt` field | `zast.Container` (`.@"struct"`) and `zast.Field` | `struct` with a `u32` field |
 | `default_integer: 65` | `zast.Expression.integer_literal` | `= 65` |
 
 The generated file is:

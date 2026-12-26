@@ -3,7 +3,7 @@
 Examples accompanying the [README overview](../README.md#reading-the-examples).
 Sections 1–13 provide copyable **zast** snippets for the [complete runner](#complete-runner),
 sections 14–15 show JSON excerpts using their linked generators, and sections
-16–27 document standalone runnable examples (`examples/*.zig`) with their
+16–29 document standalone runnable examples (`examples/*.zig`) with their
 complete expected output. See [ownership and formatting](../README.md#ownership-and-formatting)
 for allocation, borrowing, and rendering rules.
 
@@ -17,10 +17,11 @@ the [complete runner](#complete-runner). The runner supplies:
 - `allocator: std.mem.Allocator`
 - `context: *zast.AstContext`, with its root node already reserved.
 
-Descriptions provide values and types; `AstContext.emitChecked` (or unchecked
-`emitDecl`; see also `emitNode`, `emitType`, and `emitMember`) adds a named
-declaration to the file. The runner calls `finishOwned` and `renderAlloc`
-once after generation.
+Descriptions provide values and types; `AstContext.emitChecked` (or
+`emitCheckedWithOptions`, unchecked `emitDecl`, `emitNode`, `emitType`,
+`emitMember`, `emitContainerDoc`, `emitTest`, and `emitCheckedTest`) adds
+declarations and tests to the file. The runner calls `finishOwned` and
+`renderAlloc` once after generation.
 
 ## Complete runner
 
@@ -456,7 +457,11 @@ pub const answer: u32 = 42;
 ```
 
 An ordinary comment uses source bytes; file and declaration documentation also
-use tokens. Every comment ends with a newline.
+use tokens. Every comment ends with a newline. For validated first-class `//!`
+and `///` doc comments attached directly to descriptors
+(`AstContext.emitContainerDoc`, `Container.doc_comment`, `Declaration.doc_comment`,
+`Field.doc_comment`, `FunctionDeclaration.doc_comment`), see
+[section 28](#28-doc-comments-tests-and-literal-expressions).
 
 ## 11. A function pointer type
 
@@ -694,19 +699,25 @@ See the [example guide](../examples/flatbuf_json/README.md) for the complete inp
 **Rendered output**
 
 ```zig
-// bounds: end=15 overflow=IndexOverflow ident_end=15 eof_end=11
+// bounds: end=15 overflow=IndexOverflow ident_end=15 eof_end=11 limits=ok
 // guards: root_decl=InvalidRootNode preflight=EmptyIdentifier state=building
 // mid_emit: err=MissingTokenSpelling state=failed retry=InvalidLifecycle
 // finished: state=finalized second_finish=InvalidLifecycle
 pub const answer: u32 = 42;
+pub const direct_value: u32 = 7;
+const member_value: u32 = 9;
+test {
+    _ = direct_value;
+}
 ```
 
 Run with `zig build run-checked-lifecycle`. Demonstrates `AstContext.init`,
-pure bounds helpers (`checkedEnd`, `checkedSourceEnd`, `max_node_count`),
+pure bounds helpers (`checkedEnd`, `checkedSourceEnd`, `max_*` constants),
 `addDeclaration` root protection, untouched `.building` state after preflight
-rejection, fail-closed `.failed` poisoning on mid-emission error, single-owner
-`OwnedAst` finalization via `finishOwned` (`.finalized`), and typed
-`IndexError` / `ContextError` / `Error` handling.
+rejection, fail-closed `.failed` poisoning on mid-emission error, direct
+`emitDecl`/`emitMember`/`emitNode` entry points, single-owner `OwnedAst`
+finalization via `finishOwned` (`.finalized`), and typed `IndexError` /
+`ContextError` / `Error` handling.
 
 ## 17. Operators and precedence
 
@@ -765,8 +776,11 @@ assigned directly). Calling `inspect` requires `items.len >= 2`,
 **Rendered Zig**
 
 ```zig
+fn advance(index: *usize) void {
+    index.* += 1;
+}
 pub fn accumulate(items: []usize, limit: usize, seed: ?usize, step: anyerror!usize) !usize {
-    var total: usize = 0;
+    var total: usize = if (step) |extra| extra else |err| return err;
     if (seed) |bonus| {
         total = total + bonus;
     } else if (limit == 0) {
@@ -774,20 +788,27 @@ pub fn accumulate(items: []usize, limit: usize, seed: ?usize, step: anyerror!usi
     } else {
         total = total + 1;
     }
-    if (step) |extra| {
+    while (step) |extra| {
         total = total + extra;
+        break;
     } else |err| {
         return err;
     }
     for (items, 0..) |*slot, index| {
         if (index == 0) continue;
         slot.* = if (slot.* == 0) 1 else slot.*;
+    } else {
+        total = total + 1;
     }
     inline for (0..2) |offset| {
         total = total + offset;
     }
+    comptime var stage: usize = 0;
+    inline while (stage < 2) : (stage += 1) {
+        total = total + stage;
+    }
     var count: usize = 0;
-    while (count < limit) : (count = count + 1) {
+    while (count < limit) : (advance(&count)) {
         if (count == 4) {
             break;
         } else {
@@ -800,10 +821,11 @@ pub fn accumulate(items: []usize, limit: usize, seed: ?usize, step: anyerror!usi
 }
 ```
 
-Run with `zig build run-control-flow`. Covers statement `if`/`else if`/`else` with
-optional payload and `else |err|` captures, value `if`, multi-input `for` with
-pointer captures, `inline for`, `while` with `continue_expression` and `else`,
-`break`, and `continue`.
+Run with `zig build run-control-flow`. Covers statement `if`/`else if`/`else`
+with optional payload capture, value `if` (with and without payload/error
+captures), multi-input `for` with pointer captures and `else`, `inline for`,
+`while` and `inline while` with payload/error captures, assignment and
+expression `continue_expression` clauses, `else`, `break`, and `continue`.
 
 ## 20. Generic anytype functions
 
@@ -924,13 +946,20 @@ pub const Literals = struct {
     @"const": bool = true,
     @"lane-id": u8 = 0,
     pub const prime: u64 = 0xffffffff00000001;
+    pub const decimal_wide: u256 = 123456789012345678901234567890;
     pub const wide: u256 = 0x100000000000000000000000000000001;
     pub const min_signed: i64 = -9223372036854775808;
     pub const label: []const u8 = "line1\nline2";
     pub const separator: u8 = '\n';
 };
-pub fn mixLanes(values: *const [3]u64) u64 {
-    const stage_1 = values[0] +% values[1];
+pub fn mixLanes(values: *const [3]u64, seed: ?u64) u64 {
+    var scratch: u64 = undefined;
+    if (seed) |@"var"| {
+        scratch = ~@"var";
+    } else {
+        scratch = values[0];
+    }
+    const stage_1 = scratch +% values[1];
     const stage_2 = stage_1 +% values[2];
     const @"lane-mix_0" = stage_2 +% values[0];
     return @"lane-mix_0";
@@ -939,11 +968,13 @@ pub fn mixLanes(values: *const [3]u64) u64 {
 
 Run with `zig build run-builder`. `Builder` is an optional arena-backed facade
 that constructs ordinary `zast` descriptors emitted through `AstContext`. This
-example combines keyword/punctuation escaping (`Identifier`), wide hex, signed
-`minInt`, string, and character literals (`Literal`), deterministic
-collision-free temporary names (`NameScope` via `reserveName`/`freshName`),
-validated raw bindings (`stmtDeclRaw`/`identRaw` avoiding double-escaping), and
-shared DAG expression reuse (`values[0]`) inside a dynamic loop.
+example combines `create`, `make`, `expr`, `stmt`, `unary`, `reset`, and
+`allocator`, keyword/punctuation/capture escaping (`escape`, `escapeCapture`),
+wide decimal/hex, signed `minInt`, string, char, and `undefined` literals
+(`Literal`), deterministic collision-free temporary names (`NameScope` via
+`reserveName`/`freshName`), validated raw bindings (`stmtDeclRaw`/`identRaw`
+avoiding double-escaping), and shared DAG expression reuse (`values[0]`) inside
+a dynamic loop.
 
 ## 24. Preflight validation and diagnostics
 
@@ -954,17 +985,14 @@ shared DAG expression reuse (`values[0]`) inside a dynamic loop.
 
 ```zig
 // report: unique=3 max_depth=2 estimated_nodes=7 opaque=0
-// opaque_trusted: opaque_nodes_seen=1
-// [cycle_detected] declaration("loop") -> value -> unary.operand -> unary.operand
-//   detail: cycle detected in descriptor graph
-// [invalid_identifier] declaration("eval") -> body -> statements[0] -> return -> binary.right
-//   detail: invalid Zig identifier or builtin spelling
-// [depth_limit_exceeded] declaration("deep") -> value -> binary.left
-//   detail: descriptor nesting exceeds max_depth
-// [node_budget_exceeded] declaration("wide") -> value -> binary.left -> binary.right
-//   detail: estimated emitted AST nodes exceed max_emitted_nodes
-// [opaque_descriptor_unchecked] declaration("alias") -> value
-//   detail: opaque Expression.fromType descriptor cannot be validated under reject policy
+// opaque_trusted: opaque_nodes_seen=1 raw_spelling_nodes=1
+// [cycle_detected] declaration("loop") -> value -> unary.operand -> unary.operand: cycle detected in descriptor graph
+// [invalid_identifier] declaration("eval") -> body -> statements[0] -> return -> binary.right: invalid Zig identifier or builtin spelling
+// [invalid_descriptor] declaration("bad_ext") -> value: invalid declaration modifier, clause, or initializer
+// [invalid_descriptor] declaration("BadEnum") -> field("first"): invalid comptime or align field qualifier
+// [depth_limit_exceeded] declaration("deep") -> value -> binary.left: descriptor nesting exceeds max_depth
+// [node_budget_exceeded] declaration("wide") -> value -> binary.left -> binary.right: estimated emitted AST nodes exceed max_emitted_nodes
+// [opaque_descriptor_unchecked] declaration("alias") -> value: opaque Expression.fromType descriptor cannot be validated under reject policy
 // ast_invariants: ok
 pub fn evaluate(wire: u32) u32 {
     return (wire +% wire) *% (wire +% wire);
@@ -972,15 +1000,17 @@ pub fn evaluate(wire: u32) u32 {
 ```
 
 Run with `zig build run-validation`. `Validation.validate` (with optional
-`Options.declaration_name` for named root declarations) walks borrowed
-descriptor graphs in `O(|V| + |E|)` time and reports unique, depth,
-expanded-node, and opaque-node
-metrics. `AstContext.emitCheckedWithOptions` rejects cyclic, malformed,
-depth-limited, node-budget-limited, and `.reject`-policy opaque descriptors
-with owned `Diagnostics.Diagnostic` paths (and `Diagnostics.codeFromError`)
-while leaving `AstContext` in `.building` state with zero bytes written, so the
-same context can emit a valid function, check `Validation.validateAstInvariants`,
-and finalize through `finishOwned`.
+`Options.declaration_name` and `validate_token_spellings = false`) walks
+borrowed descriptor graphs in `O(|V| + |E|)` time and reports unique, depth,
+expanded-node, and opaque-node metrics (`OpaqueMarker` also demonstrates
+`AstContext.emitType`). `AstContext.emitCheckedWithOptions` rejects cyclic,
+malformed, invalid declaration/field qualifier (`InvalidDeclaration`,
+`InvalidFieldQualifier`), depth-limited, node-budget-limited, and
+`.reject`-policy opaque descriptors with owned `Diagnostics.Diagnostic`
+(`formatAlloc`, `codeFromError`, `errorDetail`) while leaving `AstContext` in
+`.building` state with zero bytes written, so the same context can emit a valid
+function, check `Validation.AstInvariants.validate`, and finalize through
+`finishOwned`.
 
 ## 25. Extended control flow and statements
 
@@ -1038,6 +1068,7 @@ pub const Command = union(enum) {
     add: u32,
     sub: u32,
     clear,
+    reset,
 };
 pub fn runStateMachine(start_state: u8, counter: *u32) u32 {
     return state_switch: switch (start_state) {
@@ -1055,7 +1086,7 @@ pub fn applyCommand(command: *Command, total: *u32) void {
             total.* +%= amount.*;
             amount.* = 0;
         },
-        .clear => total.* = 0,
+        inline else => total.* = 0,
     }
 }
 pub fn scanRows(rows: []const []const ?u32, threshold: u32) ?u32 {
@@ -1081,8 +1112,9 @@ pub fn scanRows(rows: []const []const ?u32, threshold: u32) ?u32 {
 Run with `zig build run-switch-and-labels`. Covers labeled `switch` expressions
 with multi-item prongs, inclusive ranges, value captures, and
 `continue :state_switch` (`Builder.expr(.@"continue", ...)`), `switch`
-statements with `inline` multi-item prongs and pointer captures (`|*amount|`),
-labeled `for` and `while` loops, labeled block statements (`guard_blk`),
+statements with `inline` multi-item prongs, pointer captures (`|*amount|`), and
+`inline else =>`, labeled `for` and `while` loops, labeled block statements
+(`guard_blk`),
 labeled `continue`/`break` statements (`Builder.stmt(.@"continue", ...)` /
 `Builder.stmt(.@"break", ...)`), and `orelse break :col_loop`
 (`Builder.expr(.@"break", ...)`).
@@ -1121,7 +1153,101 @@ pub export fn headerLength(header: PacketHeader) callconv(.c) u16 {
 
 Run with `zig build run-function-modifiers`. Demonstrates
 `Builder.create(zast.Container, ...)` for explicit `packed struct(u32)` backing
-integers alongside `Builder.func`, `Builder.param`, and `Builder.fromType`
-for `inline fn`, `noinline fn`, `export fn`, bare and library-qualified
-`extern fn`, `noalias` parameters, inferred error sets (`!T`), `align(16)`, and
-`callconv(.c)` on both function declarations and function pointer types.
+integers alongside `Builder.func`, `Builder.param`, and
+`Builder.expr(.function_type, ...)` for `inline fn`, `noinline fn`,
+`export fn`, bare and library-qualified `extern fn`, `noalias` parameters,
+inferred error sets (`!T`), `align(16)`, and `callconv(.c)` on both function
+declarations and function pointer types.
+
+## 28. Doc comments, tests, and literal expressions
+
+[README summary](../README.md#28-doc-comments-tests-and-literal-expressions) ·
+[Runnable example](../examples/doc_comments_and_tests.zig) · [Syntax tests](../tests/test_syntax_roadmap.zig)
+
+**Rendered Zig**
+
+```zig
+//! Documented API generated by zast.
+//! Covers doc comments, tests, and literal expressions.
+/// Banner emitted as a multiline string literal.
+pub const banner: []const u8 =
+    \\zast syntax coverage
+    \\line two
+;
+/// Status codes with namespace constants, a method, and a nested test.
+pub const Status = enum(u8) {
+    //! Status namespace documentation.
+    /// Operation succeeded.
+    ready = 0,
+    /// Input failed validation.
+    invalid = 1,
+    /// Default status returned on reset.
+    pub const default: Status = .ready;
+    /// Convert a status code into an error union.
+    pub fn check(self: Status) anyerror!u8 {
+        return switch (self) {
+            .ready => 0,
+            .invalid => error.InvalidInput,
+        };
+    }
+    test {
+        const code = try Status.default.check();
+        if (code != 0) unreachable;
+    }
+};
+test "banner is non-empty" {
+    if (banner.len == 0) unreachable;
+}
+test Status {
+    if (Status.default != .ready) unreachable;
+}
+```
+
+Run with `zig build run-doc-comments-and-tests`. Demonstrates validated
+first-class `//!` and `///` doc comments (`AstContext.emitContainerDoc`,
+`Container.doc_comment`, `Declaration.doc_comment`, `Field.doc_comment`,
+`FunctionDeclaration.doc_comment`), `test` declarations (`Declaration.Test`
+`.none`/`.string`/`.identifier`, `Container.Member.@"test"`,
+`AstContext.emitCheckedTest`, and `AstContext.emitTest`), unified `Container`
+namespace constants and methods inside an `enum`, and
+`multiline_string_literal`, `error_value`, and `unreachable_literal`
+expressions.
+
+## 29. Qualifiers, address spaces, and ABI declarations
+
+[README summary](../README.md#29-qualifiers-address-spaces-and-abi-declarations) ·
+[Runnable example](../examples/qualifiers_and_abi.zig) · [Syntax tests](../tests/test_syntax_roadmap.zig)
+
+**Rendered Zig**
+
+```zig
+pub const Frame = struct {
+    /// Compile-time protocol version tag.
+    comptime version: u8 = 1,
+    /// Aligned payload word.
+    payload: u32 align(8) = 0,
+};
+pub const GenericPtr = *addrspace(.generic) u32;
+pub const GenericFn = *addrspace(.generic) const fn (u32) callconv(.c) u32;
+pub export var exported_count: u32 align(16) = 0;
+pub threadlocal var lane_state: u32 align(8) = 0;
+pub extern "c" var foreign_flag: u32;
+pub const placed_word: u32 addrspace(.generic) linksection(".rodata") = 7;
+/// External C variadic logger prototype.
+pub extern "c" fn logFormatted(fmt: [*:0]const u8, ...) callconv(.c) c_int;
+/// Section-placed function with an explicit address space.
+pub fn placedStep(ptr: GenericPtr) align(16) addrspace(.generic) linksection(".text") u32 {
+    var scratch align(8) = ptr.*;
+    scratch +%= 1;
+    return scratch;
+}
+```
+
+Run with `zig build run-qualifiers-and-abi`. Demonstrates `Field` `comptime`
+and `align(expr)` qualifiers, pointer `addrspace(...)`, `Declaration` `export`,
+`extern "c"` (with `value = null`), `threadlocal`, `align(expr)`,
+`addrspace(...)`, and `linksection(...)` across global and local aligned
+layouts, and `FunctionDeclaration` variadic (`...`), `addrspace(...)`,
+`linksection(...)`, and `doc_comment` clauses constructed via `Builder`
+(`make`, `fromType`, `func`). ELF section names (`.rodata`, `.text`) are
+illustrative.

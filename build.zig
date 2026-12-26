@@ -198,6 +198,8 @@ pub fn build(builder: *Build) void {
         .{ "extended-control-flow", "examples/extended_control_flow.zig" },
         .{ "switch-and-labels", "examples/switch_and_labels.zig" },
         .{ "function-modifiers", "examples/function_modifiers.zig" },
+        .{ "doc-comments-and-tests", "examples/doc_comments_and_tests.zig" },
+        .{ "qualifiers-and-abi", "examples/qualifiers_and_abi.zig" },
         .{ "computational-evaluator", "examples/computational_evaluator.zig" },
         .{ "json-schema", "examples/json_schema/main.zig" },
     }) |example| {

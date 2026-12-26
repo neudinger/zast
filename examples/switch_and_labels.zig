@@ -11,6 +11,7 @@
 //!     add: u32,
 //!     sub: u32,
 //!     clear,
+//!     reset,
 //! };
 //! pub fn runStateMachine(start_state: u8, counter: *u32) u32 {
 //!     return state_switch: switch (start_state) {
@@ -28,7 +29,7 @@
 //!             total.* +%= amount.*;
 //!             amount.* = 0;
 //!         },
-//!         .clear => total.* = 0,
+//!         inline else => total.* = 0,
 //!     }
 //! }
 //! pub fn scanRows(rows: []const []const ?u32, threshold: u32) ?u32 {
@@ -74,6 +75,7 @@ pub fn main(init: std.process.Init) !void {
             .{ .field = .{ .name = "add", .type_expression = word_type } },
             .{ .field = .{ .name = "sub", .type_expression = word_type } },
             .{ .field = .{ .name = "clear" } },
+            .{ .field = .{ .name = "reset" } },
         },
     });
 
@@ -155,7 +157,8 @@ pub fn main(init: std.process.Init) !void {
                     }),
                 },
                 .{
-                    .items = &.{.{ .expression = try builder.enumLit("clear") }},
+                    .is_inline = true,
+                    .items = null,
                     .body = try builder.bodyStmt(try builder.stmtAssign(total_deref, zero)),
                 },
             },
@@ -204,7 +207,11 @@ pub fn main(init: std.process.Init) !void {
                 })),
             }),
             try builder.stmt(.@"if", .{
-                .condition = try builder.binary(.greater_or_equal, entry, try builder.ident("threshold")),
+                .condition = try builder.binary(
+                    .greater_or_equal,
+                    entry,
+                    try builder.ident("threshold"),
+                ),
                 .then_body = try builder.bodyBlock(&.{
                     try builder.stmtAssign(found, entry),
                     try builder.stmt(.@"break", .{ .label = "row_loop" }),

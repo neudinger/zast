@@ -2,8 +2,11 @@
 //!
 //! Expected output:
 //! ```zig
+//! pub const Options = struct {
+//!     required: bool,
+//! };
 //! pub const descriptor = .{
-//!     .options = .{ .required = true },
+//!     .options = Options{ .required = true },
 //!     .defaults = .{},
 //!     .status = .unknown,
 //!     .kind = .string,
@@ -18,21 +21,34 @@ const printDeclaration = @import("support.zig").printDeclaration;
 
 pub fn main(init: std.process.Init) !void {
     const byte_type: zast.Expression = .{ .identifier = "u8" };
+    const options_type: zast.Expression = .{ .identifier = "Options" };
     const length: zast.Expression = .{ .integer_literal = "2" };
     const array_type: zast.Expression = .{ .array_type = .{
         .length = &length,
         .child_type = &byte_type,
     } };
+    const options_struct: zast.Container = .{
+        .kind = .{ .@"struct" = .{} },
+        .members = &.{.{ .field = .{
+            .name = "required",
+            .type_expression = .{ .identifier = "bool" },
+        } }},
+    };
     const descriptor: zast.Expression = .{ .struct_init = .{
         .fields = &.{
-            .{ .name = "options", .value = .{ .struct_init = .{ .fields = &.{
-                .{ .name = "required", .value = .{ .identifier = "true" } },
-            } } } },
+            .{ .name = "options", .value = .{ .struct_init = .{
+                .type_expression = &options_type,
+                .fields = &.{
+                    .{ .name = "required", .value = .{ .identifier = "true" } },
+                },
+            } } },
             .{ .name = "defaults", .value = .{ .struct_init = .{} } },
             .{ .name = "status", .value = .{ .enum_literal = "unknown" } },
             .{ .name = "kind", .value = .{ .enum_literal = "string" } },
             .{ .name = "values", .value = .{ .array_init = .{ .elements = &.{
-                .{ .integer_literal = "1" }, .{ .integer_literal = "2" }, .{ .integer_literal = "3" },
+                .{ .integer_literal = "1" },
+                .{ .integer_literal = "2" },
+                .{ .integer_literal = "3" },
             } } } },
             .{ .name = "bytes", .value = .{ .array_init = .{
                 .type_expression = &array_type,
@@ -41,5 +57,6 @@ pub fn main(init: std.process.Init) !void {
         },
         .trailing_comma = true,
     } };
+    try printDeclaration(init, &options_struct, "Options", .public);
     try printDeclaration(init, zast.Declaration{ .value = descriptor }, "descriptor", .public);
 }
