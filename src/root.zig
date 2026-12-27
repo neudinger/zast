@@ -39,15 +39,17 @@
 //! | `AstContext.emitRoot` | File-scope `.decl`, `.@"test"`, or `.doc` with `EmitOptions` |
 //! | `AstContext.emitChecked` | Checked `.decl` shorthand using default `Validation.Options` |
 //! | `AstContext.emitChild` | Unregistered `.node`, `.type_expr`, or `.member` child emission |
+//! | `AstContext.emitComment` | Checked non-token `//` line comments in `source` |
 //! | `AstContext.emitter` | Stack-local `Emitter` cursor for low-level token/node writes |
 //! | `AstContext.finishOwned` | Invariant-checked finalization returning single-owner `OwnedAst` |
+//! | `AstContext.finishRenderAlloc` | Finalize via `finishOwned` and render formatted Zig source |
 //! | `AstContext.finish` | Legacy finalization returning `std.zig.Ast` (separate source free) |
 //!
 //! ## Choose a component
 //!
 //! | Component | Use it to describe |
 //! | --- | --- |
-//! | `Expression` | Values, operators, `.postfix`, `.initializer`, types, calls, `\\` |
+//! | `Expression` | Values, operators, `.postfix`, `.initializer`, `float_literal`, comptime helpers |
 //! | `Field` | A container field (`comptime`, `align`, `///` doc comments) and value |
 //! | `Declaration` | `const`/`var` (`export`/`extern`/`threadlocal`/clauses) & `Test` |
 //! | `Container` | Structs, unions, and enums with `//!` doc comments, fields, decls, `test` |
@@ -55,8 +57,8 @@
 //! | `Block` | Statement blocks (9 statement forms), compound assign, `comptime`, `defer` |
 //! | `ControlFlow` | `if`, value `if`, `for`, `inline for`, `while`, `switch`, and labels |
 //! | `Identifier` | Safe identifier escaping, validation, and deterministic `NameScope` |
-//! | `Literal` | Wide/signed integer, bigint, string, char, and primitive literal helpers |
-//! | `Builder` | Optional arena-backed owning facade with concrete `expr`/`stmt`/`create`/`make` |
+//! | `Literal` | Wide/signed int, `float`, bigint, string, char, and primitive literal helpers |
+//! | `Builder` | Arena-backed facade: combinators, scoped builders, `typeOf`, `create`/`make` |
 //! | `Validation` | Preflight `O(|V| + |E|)` DAG validation, `Diagnostics`, & AST invariants |
 //! | `Diagnostics` | Re-export of `Validation.Diagnostics` (codes, graph paths, formatted errors) |
 //! | `AstContext` | Unmanaged token, source, node, and extra-data storage for one file |
@@ -137,7 +139,8 @@ pub const FunctionDeclaration = @import("FunctionDeclaration.zig");
 pub const Identifier = @import("Identifier.zig");
 /// Safe typed literal constructors and single-token validators for `Expression`.
 pub const Literal = @import("Literal.zig");
-/// Optional arena-backed owning facade with concrete `expr`/`stmt`/`create`/`make`.
+/// Optional arena-backed owning facade with combinators, scoped builders, `typeOf`,
+/// and concrete `expr`/`stmt`/`create`/`make`.
 pub const Builder = @import("Builder.zig");
 /// Preflight `O(|V| + |E|)` descriptor-graph validator, `Diagnostics`, and AST invariants.
 pub const Validation = @import("Validation.zig");

@@ -1195,12 +1195,16 @@ pub const Expression = union(enum) {
         }.stored;
     }
 
+    fn checkedId(comptime kind: []const u8, comptime text: []const u8) []const u8 {
+        comptime Identifier.validate(.identifier, text) catch
+            @compileError("invalid Zig " ++ kind ++ ": " ++ text);
+        return text;
+    }
+
     /// Comptime-validated identifier expression (zero allocation; `@compileError` on invalid
     /// Zig identifier spelling).
     pub inline fn ident(comptime spelling: []const u8) Expression {
-        comptime Identifier.validate(.identifier, spelling) catch
-            @compileError("invalid Zig identifier spelling: " ++ spelling);
-        return comptime .{ .identifier = spelling };
+        return comptime .{ .identifier = checkedId("identifier spelling", spelling) };
     }
 
     /// Address-stable pointer to a comptime-validated identifier expression (zero allocation).
@@ -1225,24 +1229,19 @@ pub const Expression = union(enum) {
 
     /// Comptime-validated enum literal `.spelling` expression (zero allocation).
     pub inline fn tag(comptime spelling: []const u8) Expression {
-        comptime Identifier.validate(.identifier, spelling) catch
-            @compileError("invalid Zig enum literal spelling: " ++ spelling);
-        return comptime .{ .enum_literal = spelling };
+        return comptime .{ .enum_literal = checkedId("enum literal spelling", spelling) };
     }
 
     /// Comptime-escaped string literal expression from `raw_bytes` (zero allocation).
     pub inline fn str(comptime raw_bytes: []const u8) Expression {
-        return comptime .{ .string_literal = std.fmt.comptimePrint(
-            "\"{f}\"",
-            .{std.zig.fmtString(raw_bytes)},
-        ) };
+        return comptime .{
+            .string_literal = std.fmt.comptimePrint("\"{f}\"", .{std.zig.fmtString(raw_bytes)}),
+        };
     }
 
     /// Comptime-validated error value `error.spelling` expression (zero allocation).
     pub inline fn err(comptime spelling: []const u8) Expression {
-        comptime Identifier.validate(.identifier, spelling) catch
-            @compileError("invalid Zig error name: " ++ spelling);
-        return comptime .{ .error_value = spelling };
+        return comptime .{ .error_value = checkedId("error name", spelling) };
     }
 
     /// Zero-allocation `*child` pointer type expression for a comptime-known `child` pointer.

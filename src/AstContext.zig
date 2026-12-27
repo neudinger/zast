@@ -615,17 +615,16 @@ pub fn emitComment(
     const src_len = src.items.len;
     const need_nl = src_len != 0 and src.items[src_len - 1] != '\n';
     var end = try checkedEnd(src_len, @intFromBool(need_nl), max_source_bytes);
-    var count_lines = std.mem.splitScalar(u8, text, '\n');
-    while (count_lines.next()) |line| {
-        end = try checkedEnd(end, if (line.len == 0) 2 else 3, max_source_bytes);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        end = try checkedEnd(end, if (line.len == 0) 3 else 4, max_source_bytes);
         end = try checkedEnd(end, line.len, max_source_bytes);
-        end = try checkedEnd(end, 1, max_source_bytes);
     }
     _ = try checkedEnd(end, 1, max_source_bytes);
     try src.ensureUnusedCapacity(allocator, @as(usize, end) - src_len);
     if (need_nl) src.appendAssumeCapacity('\n');
-    var write_lines = std.mem.splitScalar(u8, text, '\n');
-    while (write_lines.next()) |line| {
+    lines.reset();
+    while (lines.next()) |line| {
         src.appendSliceAssumeCapacity(if (line.len == 0) "//" else "// ");
         src.appendSliceAssumeCapacity(line);
         src.appendAssumeCapacity('\n');

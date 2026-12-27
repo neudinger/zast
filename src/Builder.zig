@@ -16,6 +16,12 @@
 //!   keeping pointers address-stable and reusing already-owned subtrees, shared slices, and DAG
 //!   expressions in `O(1)` without exponential re-cloning. Shared pointers and slices inside
 //!   externally supplied DAGs are memoized within each call.
+//! - Scoped builders (`blockBuilder`, `structBuilder`, `enumBuilder`, `unionBuilder`) are
+//!   stack-local cursors backed by the parent arena and require no separate `deinit`. Passing
+//!   `&block_builder` to `body` or `func` on the same `Builder` reuses its accumulated slice in
+//!   `O(1)`. Note that `structBuilder`, `enumBuilder`, and `unionBuilder` borrow their initial
+//!   `options` / `tag` until `finish()` validates and clones them into the arena; likewise,
+//!   `BlockBuilder.label` is borrowed until `finish()` or `body()` validates and clones it.
 //! - Opaque `Expression.type_description` payloads (from `Expression.fromType`) retain their
 //!   descriptor pointer; pass descriptors allocated by this `Builder` or keep custom descriptors
 //!   alive until emission completes.
@@ -24,27 +30,33 @@
 //! - `deinit` and `reset` invalidate every arena-backed pointer, slice, and fresh name
 //!   previously returned by the builder (and `reset` clears the embedded `NameScope`).
 //!
-//! ## Concrete universal constructors and explicit escaping
+//! ## Combinators, scoped builders, `typeOf`, and universal constructors
 //!
-//! - `expr`, `stmt`, `create`, and `make` accept concrete `zast` descriptor and variant payload
-//!   types directly (`@FieldType(Expression, @tagName(tag))`, `@FieldType(Block.Statement, ...)`,
-//!   and `Target`), providing full ZLS/IDE field completion and native Zig compile-time checking.
-//! - Universal constructors pre-check flat leaf spellings (`doc_comment`, identifier/builtin/
-//!   capture/binding fields, `extern` library literals, `Postfix.Operation.field`, and
-//!   `Declaration.Test.Name`) before allocating child slices or boxing pointers, rejecting
-//!   invalid flat calls with zero arena allocations. Nested fields are validated while cloning
-//!   in one pass and never auto-escaped or double-escaped; on a nested validation or allocation
-//!   failure, the failing descriptor is never registered in `owned_ptrs` and no memory leaks,
-//!   though valid sibling subtrees already cloned in the same call remain in the arena until
-//!   `reset` or `deinit` (avoid looping over invalid external inputs on one `Builder` without
-//!   calling `reset`). Use `escape` / `escapeCapture` for raw names, or
-//!   `(try builder.string(raw)).string_literal` for `extern` library names.
-//! - Leaf shorthands (`ident`, `enumLit`) escape raw names explicitly; `identRaw` validates
-//!   pre-formatted spellings verbatim.
+//! - **Combinators** (`ptr`, `slice`, `array`, `opt`, `binary`, `unary`, `field`, `index`,
+//!   `deref`, `call`, `builtinCall`, `callField`, `path`, `foldBinary`, `structInit`,
+//!   `arrayInit`, `stmtDecl`, `stmtAssign`, `stmtOpAssign`, `stmtReturn`, `body`, `param`,
+//!   `func`) normalize `Expression`, `*const Expression`, `*Expression`, `bool`, integer, and
+//!   finite float operands automatically while rejecting ambiguous raw strings and bare enum
+//!   literals at compile time.
+//! - **Scoped builders** (`blockBuilder`, `structBuilder`, `enumBuilder`, `unionBuilder`) build
+//!   multi-statement blocks and container declarations ergonomically. `BlockBuilder.let` and
+//!   `varDecl` escape names directly without reserving in `NameScope` (consistent with
+//!   `stmtDecl`); use `letFresh` or `reserveName` for deterministic collision avoidance.
+//! - **Type reflection & literals:** `typeOf` reflects concrete portable Zig types into type
+//!   expressions; `ident`/`enumLit` escape raw names explicitly; `identRaw` validates
+//!   pre-formatted spellings verbatim; `uint`/`uintHex`/`int`/`float`/`bigUint*`/`string`/`char`
+//!   format typed literals safely.
+//! - **Concrete universal constructors** (`expr`, `stmt`, `create`, `make`) accept exact `zast`
+//!   descriptor and variant payload types directly for full ZLS/IDE field completion. They
+//!   pre-check flat leaf spellings before allocating child slices or boxing pointers, and
+//!   validate nested fields in one cloning pass without auto-escaping or double-escaping. On a
+//!   nested failure, the failing descriptor is never registered in `owned_ptrs` and no memory
+//!   leaks, though valid sibling subtrees already cloned in the same call remain in the arena
+//!   until `reset` or `deinit` (avoid looping over invalid external inputs without `reset`).
 //!
 //! ## Example
 //!
-//! Inside a function with `std`, `allocator`, and `const zast = @import("zast");`:
+//! Inside a function with `allocator` and `const zast = @import("zast");`:
 //!
 //! ```zig
 //! var builder = zast.Builder.init(allocator);
@@ -53,23 +65,19 @@
 //! const field_ty = try builder.ident("Field");
 //! const state = try builder.ident("state");
 //! const next_val = try builder.ident("next_value");
-//! const mul = try builder.expr(.postfix, .{
-//!     .base = field_ty,
-//!     .operation = .{ .field = "mul" },
-//! });
-//! const sub = try builder.expr(.postfix, .{
-//!     .base = field_ty,
-//!     .operation = .{ .field = "sub" },
-//! });
-//! const square = try builder.expr(.call, .{
-//!     .callee = mul,
-//!     .arguments = &.{ state.*, state.* },
-//! });
-//! const residual = try builder.expr(.call, .{
-//!     .callee = sub,
-//!     .arguments = &.{ next_val.*, square.* },
-//! });
-//! // residual describes: Field.sub(next_value, Field.mul(state, state))
+//! var block = builder.blockBuilder(null);
+//! const mul_expr = try builder.callField(field_ty, "mul", .{ state, state });
+//! const square = try block.let("square", mul_expr);
+//! try block.ret(try builder.callField(field_ty, "sub", .{ next_val, square }));
+//! const eval_fn = try builder.func(&.{
+//!     try builder.param("state", field_ty, .{}),
+//!     try builder.param("next_value", field_ty, .{}),
+//! }, field_ty, &block, .{});
+//! // eval_fn describes:
+//! // fn eval(state: Field, next_value: Field) Field {
+//! //     const square = Field.mul(state, state);
+//! //     return Field.sub(next_value, square);
+//! // }
 //! ```
 
 const std = @import("std");
@@ -90,47 +98,96 @@ const Self = @This();
 /// Combined error set for descriptor construction and validation.
 pub const BuildError = Allocator.Error || errors.IdentifierError || errors.LiteralError;
 
+const AllocError = Allocator.Error;
+const ExprPtr = *const Expression;
+const Stmt = Block.Statement;
+const BinOp = Expression.BinaryOperator;
+const UnaryOp = Expression.UnaryOperator;
+const AssignOp = Block.CompoundAssignOperator;
+const PostfixOp = Expression.Postfix.Operation;
+const InitField = Expression.InitializerField;
+const InitEntries = @FieldType(Expression.Initializer, "entries");
+const Param = FunctionDeclaration.Parameter;
+const Member = Container.Member;
+const BindingKind = @FieldType(Declaration, "kind");
+const IdentError = AllocError || errors.IdentifierError;
+const LitError = AllocError || errors.LiteralError;
+const FreshError = IdentError || errors.IndexError;
+const FuncError = BuildError || errors.DescriptorError;
+const FreshBuildError = BuildError || errors.IndexError;
+const NodeKey = check.NodeKey;
+const CloneMemo = NodeKey.Map(usize);
+const true_expr: Expression = Literal.boolean(true);
+const false_expr: Expression = Literal.boolean(false);
+
 /// Options for `Builder.ptr` (`*T`, `*const T`, `*align(N) addrspace(...) volatile allowzero T`).
 pub const PtrOptions = struct {
+    /// Whether the pointee is `const` (`*const T`).
     is_const: bool = false,
+    /// Whether the pointer carries the `volatile` qualifier.
     is_volatile: bool = false,
+    /// Whether the pointer permits address zero (`allowzero`).
     is_allowzero: bool = false,
-    alignment: ?*const Expression = null,
-    @"addrspace": ?*const Expression = null,
+    /// Optional explicit alignment expression emitted as `align(expr)`.
+    alignment: ?ExprPtr = null,
+    /// Optional address-space expression emitted as `addrspace(expr)`.
+    @"addrspace": ?ExprPtr = null,
 };
 
 /// Options for `Builder.slice` (`[]T`, `[]const T`, `[:sentinel]const T`).
 pub const SliceOptions = struct {
+    /// Whether slice elements are `const` (`[]const T`).
     is_const: bool = false,
-    sentinel: ?*const Expression = null,
+    /// Optional sentinel expression emitted as `[:sentinel]T`.
+    sentinel: ?ExprPtr = null,
 };
 
 /// Options for `Builder.param` (`comptime` or `noalias` parameter qualifier).
 pub const ParamOptions = struct {
+    /// Optional `comptime` or `noalias` parameter qualifier (`.none` by default).
     qualifier: FunctionDeclaration.Qualifier = .none,
 };
 
 /// Options for `Builder.func` (doc comment, linkage/inline modifier, varargs, and clauses).
 pub const FuncOptions = struct {
+    /// Optional `///` doc-comment text attached to the function declaration.
     doc_comment: ?[]const u8 = null,
+    /// Function linkage or inline modifier (`.none`, `.@"inline"`, `.@"noinline"`, `.@"export"`,
+    /// or `.@"extern"`).
     modifier: FunctionDeclaration.Modifier = .none,
+    /// Whether the parameter list ends with C-style `...` varargs.
     is_var_args: bool = false,
-    alignment: ?*const Expression = null,
-    @"addrspace": ?*const Expression = null,
-    @"linksection": ?*const Expression = null,
-    calling_convention: ?*const Expression = null,
+    /// Optional alignment clause expression (`align(expr)`).
+    alignment: ?ExprPtr = null,
+    /// Optional address-space clause expression (`addrspace(expr)`).
+    @"addrspace": ?ExprPtr = null,
+    /// Optional link-section clause expression (`linksection(expr)`).
+    @"linksection": ?ExprPtr = null,
+    /// Optional calling-convention clause expression (`callconv(expr)`).
+    calling_convention: ?ExprPtr = null,
+    /// Whether the return type uses an inferred error set (`!ReturnType`).
     inferred_error_set: bool = false,
 };
 
-const AllocError = Allocator.Error;
-const BindingKind = @FieldType(Declaration, "kind");
-const IdentError = AllocError || errors.IdentifierError;
-const LitError = AllocError || errors.LiteralError;
-const FreshError = IdentError || errors.IndexError;
-const NodeKey = check.NodeKey;
-const CloneMemo = NodeKey.Map(usize);
-const true_expr: Expression = Literal.boolean(true);
-const false_expr: Expression = Literal.boolean(false);
+/// Options for `Builder.structBuilder` (layout, backing type, and container doc comment).
+pub const StructOptions = struct {
+    /// Struct memory layout (`.automatic`, `.@"extern"`, or `.@"packed"`).
+    layout: Container.Layout = .automatic,
+    /// Optional explicit integer backing type for `packed struct(T)`.
+    backing_type: ?Expression = null,
+    /// Optional `//!` container doc-comment text, validated and cloned by `finish()`.
+    doc_comment: ?[]const u8 = null,
+};
+
+/// Options for `Builder.enumBuilder` (backing type, non-exhaustive catch-all, and doc comment).
+pub const EnumOptions = struct {
+    /// Optional explicit integer backing type for `enum(T)`.
+    backing_type: ?Expression = null,
+    /// Whether to emit a trailing `_` catch-all prong (`enum(T) { ..., _ }`).
+    non_exhaustive: bool = false,
+    /// Optional `//!` container doc-comment text, validated and cloned by `finish()`.
+    doc_comment: ?[]const u8 = null,
+};
 
 /// Backing arena owning every string, slice, and descriptor allocated by this builder.
 arena: std.heap.ArenaAllocator,
@@ -141,141 +198,142 @@ owned_ptrs: NodeKey.Map(void) = .empty,
 /// Reusable arena-backed per-call memoization table for shared external pointers and slices.
 clone_memo: CloneMemo = .empty,
 
-/// Options for `Builder.structBuilder` (layout, backing type, and container doc comment).
-pub const StructOptions = struct {
-    layout: Container.Layout = .automatic,
-    backing_type: ?Expression = null,
-    doc_comment: ?[]const u8 = null,
-};
-
-/// Options for `Builder.enumBuilder` (backing type, non-exhaustive catch-all, and doc comment).
-pub const EnumOptions = struct {
-    backing_type: ?Expression = null,
-    non_exhaustive: bool = false,
-    doc_comment: ?[]const u8 = null,
-};
-
 /// Stack-allocated statement accumulator backed by a parent `Builder`'s arena.
 ///
 /// Requires no separate `deinit`: all appended statements and expressions live in `builder`'s
-/// arena and are released when `builder.deinit()` or `builder.reset(...)` runs.
+/// arena and are released when `builder.deinit()` or `builder.reset(...)` runs. `let` and
+/// `varDecl` escape names directly without reserving them in `builder.scope` (matching
+/// `Builder.stmtDecl`); use `letFresh` or `builder.reserveName` for collision-free names.
 pub const BlockBuilder = struct {
+    const Scope = @This();
+
+    /// Parent `Builder` whose arena owns all accumulated statements and expressions.
     builder: *Self,
+    /// Optional borrowed block label validated and arena-cloned by `finish()` (null if unlabeled).
     label: ?[]const u8 = null,
-    list: std.ArrayList(Block.Statement) = .empty,
+    /// Arena-backed statement buffer accumulated until `finish()` or `body()`.
+    list: std.ArrayList(Stmt) = .empty,
+
+    fn push(self: *Scope, statement: Stmt) AllocError!void {
+        try self.list.append(self.builder.allocator(), statement);
+    }
 
     fn appendBinding(
-        self: *BlockBuilder,
+        self: *Scope,
         kind: BindingKind,
         escaped_name: []const u8,
         type_expr: anytype,
         value: anytype,
-    ) BuildError!*const Expression {
+    ) BuildError!ExprPtr {
         const decl_stmt = try self.builder.stmtDeclRaw(kind, escaped_name, type_expr, value);
         const ident_ref = try self.builder.box(Expression{ .identifier = escaped_name });
-        try self.list.append(self.builder.allocator(), decl_stmt);
+        try self.push(decl_stmt);
         return ident_ref;
     }
 
     /// Emit `const <escaped raw_name> = <value>;` and return `*const Expression` referencing it.
-    pub fn let(
-        self: *BlockBuilder,
-        raw_name: []const u8,
-        value: anytype,
-    ) BuildError!*const Expression {
+    /// Does not reserve in `builder.scope`; use `letFresh` for automatic fresh names.
+    pub fn let(self: *Scope, raw_name: []const u8, value: anytype) BuildError!ExprPtr {
         return self.appendBinding(.constant, try self.builder.escape(raw_name), null, value);
     }
 
     /// Allocate a fresh `{raw_prefix}_{n}` name, emit `const {name} = <value>;`, and return its
     /// `*const Expression` handle.
-    pub fn letFresh(
-        self: *BlockBuilder,
-        raw_prefix: []const u8,
-        value: anytype,
-    ) (BuildError || errors.IndexError)!*const Expression {
+    pub fn letFresh(self: *Scope, raw_prefix: []const u8, value: anytype) FreshBuildError!ExprPtr {
         return self.appendBinding(.constant, try self.builder.freshName(raw_prefix), null, value);
     }
 
     /// Emit `var <escaped raw_name>[: type_expr] = <value>;` and return its `*const Expression`.
+    /// Does not reserve in `builder.scope`.
     pub fn varDecl(
-        self: *BlockBuilder,
+        self: *Scope,
         raw_name: []const u8,
         type_expr: anytype,
         value: anytype,
-    ) BuildError!*const Expression {
+    ) BuildError!ExprPtr {
         return self.appendBinding(.variable, try self.builder.escape(raw_name), type_expr, value);
     }
 
     /// Append a plain assignment statement (`target = value;`).
-    pub fn assign(self: *BlockBuilder, target: anytype, value: anytype) BuildError!void {
-        const stmt_val = try self.builder.stmtAssign(target, value);
-        try self.list.append(self.builder.allocator(), stmt_val);
+    pub fn assign(self: *Scope, target: anytype, value: anytype) BuildError!void {
+        return self.push(try self.builder.stmtAssign(target, value));
     }
 
     /// Append a compound assignment statement (`target <operator>= value;`).
     pub fn opAssign(
-        self: *BlockBuilder,
-        operator: Block.CompoundAssignOperator,
+        self: *Scope,
+        operator: AssignOp,
         target: anytype,
         value: anytype,
     ) BuildError!void {
-        const stmt_val = try self.builder.stmtOpAssign(operator, target, value);
-        try self.list.append(self.builder.allocator(), stmt_val);
+        return self.push(try self.builder.stmtOpAssign(operator, target, value));
     }
 
     /// Append a `return;` or `return value;` statement.
-    pub fn ret(self: *BlockBuilder, value: anytype) BuildError!void {
-        const stmt_val = try self.builder.stmtReturn(value);
-        try self.list.append(self.builder.allocator(), stmt_val);
+    pub fn ret(self: *Scope, value: anytype) BuildError!void {
+        return self.push(try self.builder.stmtReturn(value));
     }
 
     /// Validate, deep-clone, and append any `Block.Statement` to this block.
-    pub fn append(self: *BlockBuilder, statement: Block.Statement) BuildError!void {
-        const cloned = try self.builder.cloneAs(Block.Statement, statement);
-        try self.list.append(self.builder.allocator(), cloned);
+    pub fn append(self: *Scope, statement: Stmt) BuildError!void {
+        return self.push(try self.builder.cloneAs(Stmt, statement));
     }
 
     /// Return the accumulated arena-owned statement slice.
-    pub fn statements(self: *const BlockBuilder) []const Block.Statement {
+    pub fn statements(self: *const Scope) []const Stmt {
         return self.list.items;
     }
 
     /// Validate and clone any `label`, track accumulated statements in `builder`, and build
     /// an arena-owned `Block`.
-    pub fn finish(self: *const BlockBuilder) BuildError!Block {
+    pub fn finish(self: *const Scope) BuildError!Block {
         const label = if (self.label) |lbl| label_blk: {
             try check.validateNameRole(.binding, lbl);
             break :label_blk try self.builder.dupeOwned(lbl);
         } else null;
-        const tracked = try self.builder.track(@as([]const Block.Statement, self.list.items));
+        const tracked = try self.builder.track(@as([]const Stmt, self.list.items));
         return .{ .label = label, .statements = tracked };
     }
 
     /// Wrap `finish()` as a `ControlFlow.Body` (`.block`).
-    pub fn body(self: *const BlockBuilder) BuildError!ControlFlow.Body {
+    pub fn body(self: *const Scope) BuildError!ControlFlow.Body {
         return .{ .block = try self.finish() };
     }
 };
 
 /// Stack-allocated container member accumulator backed by a parent `Builder`'s arena.
 ///
-/// Requires no separate `deinit`: call `finish()` to allocate and validate the `*const Container`.
+/// Requires no separate `deinit`: call `finish()` to validate and arena-box the `*const Container`.
+/// `kind` and `doc_comment` remain borrowed until `finish()` clones them into `builder`'s arena.
 pub const ContainerBuilder = struct {
+    const Scope = @This();
+
+    /// Parent `Builder` whose arena owns all accumulated members and the finished container.
     builder: *Self,
+    /// Target container kind (`struct`, `enum`, or `union`), borrowed until `finish()`.
     kind: Container.Kind,
+    /// Optional `//!` container doc-comment text, borrowed until validated and cloned by `finish()`.
     doc_comment: ?[]const u8 = null,
-    members: std.ArrayList(Container.Member) = .empty,
+    /// Arena-backed member buffer accumulated until `finish()`.
+    members: std.ArrayList(Member) = .empty,
 
     /// Optional field metadata (`doc_comment`, `is_comptime`, `alignment`).
     pub const FieldOptions = struct {
+        /// Optional `///` doc-comment text attached to the field.
         doc_comment: ?[]const u8 = null,
+        /// Whether the field is marked `comptime` (requires an auto struct and a default value).
         is_comptime: bool = false,
-        alignment: ?*const Expression = null,
+        /// Optional explicit field alignment expression (`align(expr)`).
+        alignment: ?ExprPtr = null,
     };
+
+    fn push(self: *Scope, member: Member) AllocError!void {
+        try self.members.append(self.builder.allocator(), member);
+    }
 
     /// Append a container field, escaping `raw_name`.
     pub fn field(
-        self: *ContainerBuilder,
+        self: *Scope,
         raw_name: []const u8,
         type_expr: anytype,
         default_val: anytype,
@@ -283,47 +341,41 @@ pub const ContainerBuilder = struct {
     ) BuildError!void {
         try check.docComment(options.doc_comment);
         const doc = if (options.doc_comment) |text| try self.builder.dupeOwned(text) else null;
-        const member: Container.Member = .{ .field = .{
+        return self.push(.{ .field = .{
             .doc_comment = doc,
             .is_comptime = options.is_comptime,
             .name = try self.builder.escape(raw_name),
             .type_expression = try self.builder.toOptExpr(type_expr),
             .alignment = try self.builder.toOptExpr(options.alignment),
             .value = try self.builder.toOptExpr(default_val),
-        } };
-        try self.members.append(self.builder.allocator(), member);
+        } });
     }
 
     /// Append an enum tag field (`<escaped raw_name>[ = value],`).
-    pub fn enumTag(
-        self: *ContainerBuilder,
-        raw_name: []const u8,
-        value: anytype,
-    ) BuildError!void {
+    pub fn enumTag(self: *Scope, raw_name: []const u8, value: anytype) BuildError!void {
         return self.field(raw_name, null, value, .{});
     }
 
     fn addConst(
-        self: *ContainerBuilder,
+        self: *Scope,
         visibility: Declaration.Visibility,
         raw_name: []const u8,
         type_expr: anytype,
         value: anytype,
     ) BuildError!void {
-        const member: Container.Member = .{ .declaration = .{
+        return self.push(.{ .declaration = .{
             .name = try self.builder.escape(raw_name),
             .declaration = .{
                 .type_expression = try self.builder.toOptExpr(type_expr),
                 .value = (try self.builder.toExprPtr(value)).*,
             },
             .visibility = visibility,
-        } };
-        try self.members.append(self.builder.allocator(), member);
+        } });
     }
 
     /// Append a `pub const <escaped raw_name>[: type_expr] = <value>;` member.
     pub fn pubConst(
-        self: *ContainerBuilder,
+        self: *Scope,
         raw_name: []const u8,
         type_expr: anytype,
         value: anytype,
@@ -333,7 +385,7 @@ pub const ContainerBuilder = struct {
 
     /// Append a private `const <escaped raw_name>[: type_expr] = <value>;` member.
     pub fn constDecl(
-        self: *ContainerBuilder,
+        self: *Scope,
         raw_name: []const u8,
         type_expr: anytype,
         value: anytype,
@@ -342,59 +394,57 @@ pub const ContainerBuilder = struct {
     }
 
     fn addMethod(
-        self: *ContainerBuilder,
+        self: *Scope,
         visibility: Declaration.Visibility,
         raw_name: []const u8,
-        params: []const FunctionDeclaration.Parameter,
+        params: []const Param,
         return_type: anytype,
         statements: anytype,
         options: FuncOptions,
-    ) (BuildError || errors.DescriptorError)!void {
+    ) FuncError!void {
         const name = try self.builder.escape(raw_name);
         const decl = try self.builder.func(params, return_type, statements, options);
-        const member: Container.Member = .{ .function = .{
+        return self.push(.{ .function = .{
             .name = name,
             .declaration = decl,
             .visibility = visibility,
-        } };
-        try self.members.append(self.builder.allocator(), member);
+        } });
     }
 
     /// Append a `pub fn <escaped raw_name>(...)` member.
     pub fn pubMethod(
-        self: *ContainerBuilder,
+        self: *Scope,
         raw_name: []const u8,
-        params: []const FunctionDeclaration.Parameter,
+        params: []const Param,
         return_type: anytype,
         statements: anytype,
         options: FuncOptions,
-    ) (BuildError || errors.DescriptorError)!void {
+    ) FuncError!void {
         return self.addMethod(.public, raw_name, params, return_type, statements, options);
     }
 
     /// Append a private `fn <escaped raw_name>(...)` member.
     pub fn method(
-        self: *ContainerBuilder,
+        self: *Scope,
         raw_name: []const u8,
-        params: []const FunctionDeclaration.Parameter,
+        params: []const Param,
         return_type: anytype,
         statements: anytype,
         options: FuncOptions,
-    ) (BuildError || errors.DescriptorError)!void {
+    ) FuncError!void {
         return self.addMethod(.private, raw_name, params, return_type, statements, options);
     }
 
     /// Validate, deep-clone, and append any `Container.Member` (`field`, `declaration`,
     /// `function`, or `.@"test"`).
-    pub fn addMember(self: *ContainerBuilder, member: Container.Member) BuildError!void {
-        const cloned = try self.builder.cloneAs(Container.Member, member);
-        try self.members.append(self.builder.allocator(), cloned);
+    pub fn addMember(self: *Scope, member: Member) BuildError!void {
+        return self.push(try self.builder.cloneAs(Member, member));
     }
 
     /// Finalize, validate, and arena-box the accumulated `Container`.
-    pub fn finish(self: *const ContainerBuilder) BuildError!*const Container {
+    pub fn finish(self: *const Scope) BuildError!*const Container {
         try check.docComment(self.doc_comment);
-        const tracked = try self.builder.track(@as([]const Container.Member, self.members.items));
+        const tracked = try self.builder.track(@as([]const Member, self.members.items));
         return self.builder.create(Container, .{
             .doc_comment = self.doc_comment,
             .kind = self.kind,
@@ -404,11 +454,15 @@ pub const ContainerBuilder = struct {
 };
 
 /// Create a stack-local `BlockBuilder` accumulating statements into this builder's arena.
+///
+/// `label` is borrowed until `finish()` or `body()` validates and clones it into the arena.
 pub fn blockBuilder(self: *Self, label: ?[]const u8) BlockBuilder {
     return .{ .builder = self, .label = label };
 }
 
 /// Create a stack-local `ContainerBuilder` for a `struct` container.
+///
+/// `options` (`backing_type`, `doc_comment`) are borrowed until `finish()` clones them.
 pub fn structBuilder(self: *Self, options: StructOptions) ContainerBuilder {
     return .{
         .builder = self,
@@ -421,6 +475,8 @@ pub fn structBuilder(self: *Self, options: StructOptions) ContainerBuilder {
 }
 
 /// Create a stack-local `ContainerBuilder` for an `enum` container.
+///
+/// `options` (`backing_type`, `doc_comment`) are borrowed until `finish()` clones them.
 pub fn enumBuilder(self: *Self, options: EnumOptions) ContainerBuilder {
     return .{
         .builder = self,
@@ -433,6 +489,8 @@ pub fn enumBuilder(self: *Self, options: EnumOptions) ContainerBuilder {
 }
 
 /// Create a stack-local `ContainerBuilder` for a `union` container.
+///
+/// `tag` is borrowed until `finish()` clones it into the arena.
 pub fn unionBuilder(self: *Self, tag: Container.UnionTag) ContainerBuilder {
     return .{ .builder = self, .kind = .{ .@"union" = tag } };
 }
@@ -499,7 +557,7 @@ pub fn escapeCapture(self: *Self, raw_name: []const u8) IdentError![]const u8 {
 ///
 /// Use `identRaw` instead for already-escaped spellings (from `freshName`/`reserveName`),
 /// Zig primitives (`"u32"`, `"type"`, `"usize"`), or the discard `"_"`.
-pub fn ident(self: *Self, raw_name: []const u8) IdentError!*const Expression {
+pub fn ident(self: *Self, raw_name: []const u8) IdentError!ExprPtr {
     return self.box(Expression{ .identifier = try self.escape(raw_name) });
 }
 
@@ -507,68 +565,68 @@ pub fn ident(self: *Self, raw_name: []const u8) IdentError!*const Expression {
 ///
 /// Preserves primitives (`"u32"`, `"type"`, `"bool"`, `"void"`, `"usize"`), discard `"_"`,
 /// and pre-escaped `@"..."` spellings while rejecting keywords and multi-token input.
-pub fn identRaw(self: *Self, spelling: []const u8) IdentError!*const Expression {
+pub fn identRaw(self: *Self, spelling: []const u8) IdentError!ExprPtr {
     try Identifier.validate(.identifier, spelling);
     return self.box(Expression{ .identifier = try self.dupeOwned(spelling) });
 }
 
 /// Allocate an enum literal `.name` expression, escaping `raw_name` into the arena.
-pub fn enumLit(self: *Self, raw_name: []const u8) IdentError!*const Expression {
+pub fn enumLit(self: *Self, raw_name: []const u8) IdentError!ExprPtr {
     return self.box(Expression{ .enum_literal = try self.escape(raw_name) });
 }
 
 /// Allocate a decimal nonnegative integer literal expression via `Literal.uint`.
-pub fn uint(self: *Self, value: anytype) AllocError!*const Expression {
+pub fn uint(self: *Self, value: anytype) AllocError!ExprPtr {
     return self.boxLiteral(try Literal.uint(self.allocator(), .decimal, value));
 }
 
 /// Allocate a `0x`-prefixed hexadecimal integer literal expression via `Literal.uint`.
-pub fn uintHex(self: *Self, value: anytype) AllocError!*const Expression {
+pub fn uintHex(self: *Self, value: anytype) AllocError!ExprPtr {
     return self.boxLiteral(try Literal.uint(self.allocator(), .hex, value));
 }
 
 /// Allocate a signed or unsigned integer literal expression via `Literal.int`.
-pub fn int(self: *Self, value: anytype) AllocError!*const Expression {
+pub fn int(self: *Self, value: anytype) AllocError!ExprPtr {
     return self.boxLiteral(try Literal.int(self.allocator(), value));
 }
 
 /// Allocate a finite floating-point literal expression via `Literal.float`.
-pub fn float(self: *Self, value: anytype) LitError!*const Expression {
+pub fn float(self: *Self, value: anytype) LitError!ExprPtr {
     return self.boxLiteral(try Literal.float(self.allocator(), value));
 }
 
 /// Validate and allocate an arbitrary-width decimal unsigned literal via `Literal.bigUint`.
-pub fn bigUintDecimal(self: *Self, digits: []const u8) LitError!*const Expression {
+pub fn bigUintDecimal(self: *Self, digits: []const u8) LitError!ExprPtr {
     return self.boxLiteral(try Literal.bigUint(self.allocator(), .decimal, digits));
 }
 
 /// Validate and allocate an arbitrary-width hex unsigned literal via `Literal.bigUint`.
-pub fn bigUintHex(self: *Self, hex_digits: []const u8) LitError!*const Expression {
+pub fn bigUintHex(self: *Self, hex_digits: []const u8) LitError!ExprPtr {
     return self.boxLiteral(try Literal.bigUint(self.allocator(), .hex, hex_digits));
 }
 
 /// Allocate a quoted, escaped Zig string literal expression via `Literal.string`.
-pub fn string(self: *Self, raw_bytes: []const u8) AllocError!*const Expression {
+pub fn string(self: *Self, raw_bytes: []const u8) AllocError!ExprPtr {
     return self.boxLiteral(try Literal.string(self.allocator(), raw_bytes));
 }
 
 /// Allocate a quoted, escaped Zig character literal expression via `Literal.char`.
-pub fn char(self: *Self, codepoint: u21) LitError!*const Expression {
+pub fn char(self: *Self, codepoint: u21) LitError!ExprPtr {
     return self.boxLiteral(try Literal.char(self.allocator(), codepoint));
 }
 
 /// Return a static, zero-allocation `true` or `false` expression pointer.
-pub fn boolean(value: bool) *const Expression {
+pub fn boolean(value: bool) ExprPtr {
     return if (value) &true_expr else &false_expr;
 }
 
 /// Return a static, zero-allocation `null` expression pointer.
-pub fn nullExpr() *const Expression {
+pub fn nullExpr() ExprPtr {
     return &Literal.null_value;
 }
 
 /// Return a static, zero-allocation `undefined` expression pointer.
-pub fn undefExpr() *const Expression {
+pub fn undefExpr() ExprPtr {
     return &Literal.undefined_value;
 }
 
@@ -582,12 +640,11 @@ pub fn expr(
     self: *Self,
     comptime tag: std.meta.Tag(Expression),
     payload: @FieldType(Expression, @tagName(tag)),
-) BuildError!*const Expression {
+) BuildError!ExprPtr {
     const Payload = @FieldType(Expression, @tagName(tag));
     if (comptime @typeInfo(Payload) == .pointer and @typeInfo(Payload).pointer.size == .slice)
         try check.exprLeaf(@unionInit(Expression, @tagName(tag), payload), check.fast_sink);
-    const cloned = try self.cloneAs(Payload, payload);
-    return self.box(@unionInit(Expression, @tagName(tag), cloned));
+    return self.box(@unionInit(Expression, @tagName(tag), try self.cloneAs(Payload, payload)));
 }
 
 /// Construct any `Block.Statement` variant by `tag`, validating and cloning concrete `payload`
@@ -597,11 +654,11 @@ pub fn expr(
 /// ZLS/IDE completion. Invalid leaf payloads fail before any arena allocation.
 pub fn stmt(
     self: *Self,
-    comptime tag: std.meta.Tag(Block.Statement),
-    payload: @FieldType(Block.Statement, @tagName(tag)),
-) BuildError!Block.Statement {
-    const cloned = try self.cloneAs(@FieldType(Block.Statement, @tagName(tag)), payload);
-    return @unionInit(Block.Statement, @tagName(tag), cloned);
+    comptime tag: std.meta.Tag(Stmt),
+    payload: @FieldType(Stmt, @tagName(tag)),
+) BuildError!Stmt {
+    const cloned = try self.cloneAs(@FieldType(Stmt, @tagName(tag)), payload);
+    return @unionInit(Stmt, @tagName(tag), cloned);
 }
 
 /// Validate, deep-clone, and arena-box any concrete descriptor `Target` (`Container`,
@@ -642,7 +699,7 @@ fn hasBitRangeAlign(comptime TargetType: type) bool {
 /// Rejects named structs, enums, unions, custom opaques, `comptime_int`, `comptime_float`,
 /// generic function types, and packed bit-range pointers (`*align(N:bit:size) T`) at compile
 /// time via `@compileError`.
-pub fn typeOf(self: *Self, comptime TargetType: type) AllocError!*const Expression {
+pub fn typeOf(self: *Self, comptime TargetType: type) AllocError!ExprPtr {
     if (comptime TargetType == anyopaque) return self.box(Expression.ident("anyopaque"));
     return switch (comptime @typeInfo(TargetType)) {
         .void, .bool, .noreturn, .type, .int, .float => self.box(
@@ -667,32 +724,31 @@ pub fn typeOf(self: *Self, comptime TargetType: type) AllocError!*const Expressi
                 try self.sentinelExpr(info.child, info.sentinel().?)
             else
                 null;
-            const kind: Expression.PointerType.Kind = switch (info.size) {
-                .one => .single,
-                .c => .c,
-                .many => .{ .many = sent },
-                .slice => .{ .slice = sent },
-            };
             const natural = if (comptime info.child == anyopaque) 1 else @alignOf(info.child);
-            const align_expr = if (comptime info.attrs.@"align") |val|
-                if (val != natural) try self.uint(val) else null
-            else
-                null;
-            const space_expr = if (comptime info.attrs.@"addrspace") |space|
-                if (space != .generic)
-                    try self.box(Expression{ .enum_literal = escapeComptimeId(@tagName(space)) })
-                else
-                    null
-            else
-                null;
             const spec: Expression.PointerType = .{
                 .child_type = try self.typeOf(info.child),
-                .kind = kind,
+                .kind = switch (info.size) {
+                    .one => .single,
+                    .c => .c,
+                    .many => .{ .many = sent },
+                    .slice => .{ .slice = sent },
+                },
                 .is_const = info.attrs.@"const",
                 .is_volatile = info.attrs.@"volatile",
                 .is_allowzero = info.size != .c and info.attrs.@"allowzero",
-                .alignment = align_expr,
-                .@"addrspace" = space_expr,
+                .alignment = if (comptime info.attrs.@"align") |val|
+                    if (val != natural) try self.uint(val) else null
+                else
+                    null,
+                .@"addrspace" = if (comptime info.attrs.@"addrspace") |space|
+                    if (space != .generic)
+                        try self.box(Expression{
+                            .enum_literal = escapeComptimeId(@tagName(space)),
+                        })
+                    else
+                        null
+                else
+                    null,
             };
             break :pointer_blk self.box(Expression{ .pointer_type = try self.box(spec) });
         },
@@ -714,30 +770,25 @@ pub fn typeOf(self: *Self, comptime TargetType: type) AllocError!*const Expressi
                 @compileError("Builder.typeOf does not support generic function types");
             const ret_type = info.return_type orelse
                 @compileError("Builder.typeOf does not support generic function return types");
-            const params = try self.allocator().alloc(
-                FunctionDeclaration.Parameter,
-                info.param_types.len,
-            );
-            inline for (info.param_types, info.param_attrs, 0..) |param_ty, attrs, idx| {
+            const params = try self.allocator().alloc(Param, info.param_types.len);
+            inline for (info.param_types, info.param_attrs, 0..) |param_type, attrs, idx| {
                 params[idx] = .{
-                    .name = null,
                     .qualifier = if (attrs.@"noalias") .@"noalias" else .none,
-                    .type_spec = if (param_ty) |concrete|
+                    .type_spec = if (param_type) |concrete|
                         .{ .explicit = (try self.typeOf(concrete)).* }
                     else
                         .@"anytype",
                 };
             }
-            _ = try self.track(@as([]const FunctionDeclaration.Parameter, params));
-            const cc_expr: ?Expression = comptime callconv_blk: {
+            _ = try self.track(@as([]const Param, params));
+            const callconv_expr: ?Expression = comptime callconv_blk: {
                 const conv = info.attrs.@"callconv";
                 if (conv == .auto) break :callconv_blk null;
                 if (std.meta.eql(conv, std.builtin.CallingConvention.c))
                     break :callconv_blk Expression.tag("c");
                 const Payload = @TypeOf(@field(conv, @tagName(conv)));
-                const is_default = Payload == void or
-                    (@typeInfo(Payload) == .@"struct" and
-                        std.meta.eql(@field(conv, @tagName(conv)), Payload{}));
+                const is_default = Payload == void or (@typeInfo(Payload) == .@"struct" and
+                    std.meta.eql(@field(conv, @tagName(conv)), Payload{}));
                 if (!is_default) @compileError(
                     "Builder.typeOf unsupported calling convention: " ++ @tagName(conv),
                 );
@@ -746,7 +797,7 @@ pub fn typeOf(self: *Self, comptime TargetType: type) AllocError!*const Expressi
             const fn_ptr = try self.box(FunctionDeclaration{
                 .parameters = params,
                 .is_var_args = info.attrs.varargs,
-                .calling_convention = cc_expr,
+                .calling_convention = callconv_expr,
                 .return_type = (try self.typeOf(ret_type)).*,
             });
             break :func_blk self.box(Expression{ .function_type = fn_ptr });
@@ -755,11 +806,7 @@ pub fn typeOf(self: *Self, comptime TargetType: type) AllocError!*const Expressi
     };
 }
 
-fn sentinelExpr(
-    self: *Self,
-    comptime Child: type,
-    comptime value: Child,
-) AllocError!*const Expression {
+fn sentinelExpr(self: *Self, comptime Child: type, comptime value: Child) AllocError!ExprPtr {
     return switch (@typeInfo(Child)) {
         .int => self.int(value),
         .bool => boolean(value),
@@ -772,12 +819,12 @@ fn sentinelExpr(
 }
 
 /// Allocate a single-item pointer type (`*child` with optional qualifiers in `options`).
-pub fn ptr(self: *Self, child: anytype, options: PtrOptions) BuildError!*const Expression {
+pub fn ptr(self: *Self, child: anytype, options: PtrOptions) BuildError!ExprPtr {
     return self.ptrExpr(try self.toExprPtr(child), .single, options);
 }
 
 /// Allocate a slice type (`[]child`, `[]const child`, or `[:sentinel]child`).
-pub fn slice(self: *Self, child: anytype, options: SliceOptions) BuildError!*const Expression {
+pub fn slice(self: *Self, child: anytype, options: SliceOptions) BuildError!ExprPtr {
     const sent = try self.toOptExprPtr(options.sentinel);
     return self.ptrExpr(try self.toExprPtr(child), .{ .slice = sent }, .{
         .is_const = options.is_const,
@@ -785,79 +832,63 @@ pub fn slice(self: *Self, child: anytype, options: SliceOptions) BuildError!*con
 }
 
 /// Allocate a fixed-length array type (`[length]child`).
-pub fn array(self: *Self, length: anytype, child: anytype) BuildError!*const Expression {
+pub fn array(self: *Self, length: anytype, child: anytype) BuildError!ExprPtr {
     const len_ptr = try self.toExprPtr(length);
     const child_ptr = try self.toExprPtr(child);
     return self.box(Expression{ .array_type = .{ .length = len_ptr, .child_type = child_ptr } });
 }
 
 /// Allocate an optional type (`?child`).
-pub fn opt(self: *Self, child: anytype) BuildError!*const Expression {
+pub fn opt(self: *Self, child: anytype) BuildError!ExprPtr {
     return self.box(Expression{ .optional_type = try self.toExprPtr(child) });
 }
 
 /// Allocate a binary expression (`left <operator> right`).
-pub fn binary(
-    self: *Self,
-    operator: Expression.BinaryOperator,
-    left: anytype,
-    right: anytype,
-) BuildError!*const Expression {
-    return self.binaryPtr(operator, try self.toExprPtr(left), try self.toExprPtr(right));
+pub fn binary(self: *Self, operator: BinOp, left: anytype, right: anytype) BuildError!ExprPtr {
+    const lhs = try self.toExprPtr(left);
+    const rhs = try self.toExprPtr(right);
+    return self.box(Expression{ .binary = .{ .operator = operator, .left = lhs, .right = rhs } });
 }
 
 /// Allocate a prefix unary expression (`<operator>operand`).
-pub fn unary(
-    self: *Self,
-    operator: Expression.UnaryOperator,
-    operand: anytype,
-) BuildError!*const Expression {
+pub fn unary(self: *Self, operator: UnaryOp, operand: anytype) BuildError!ExprPtr {
     const operand_ptr = try self.toExprPtr(operand);
     return self.box(Expression{ .unary = .{ .operator = operator, .operand = operand_ptr } });
 }
 
+fn postfixExpr(self: *Self, base: ExprPtr, operation: PostfixOp) AllocError!ExprPtr {
+    return self.box(Expression{ .postfix = .{ .base = base, .operation = operation } });
+}
+
 /// Allocate a field access (`base.<escaped raw_name>`).
-pub fn field(self: *Self, base: anytype, raw_name: []const u8) BuildError!*const Expression {
+pub fn field(self: *Self, base: anytype, raw_name: []const u8) BuildError!ExprPtr {
     const name = try self.escape(raw_name);
-    const base_ptr = try self.toExprPtr(base);
-    return self.box(Expression{ .postfix = .{
-        .base = base_ptr,
-        .operation = .{ .field = name },
-    } });
+    return self.postfixExpr(try self.toExprPtr(base), .{ .field = name });
 }
 
 /// Allocate an array/slice index expression (`base[index_expr]`).
-pub fn index(self: *Self, base: anytype, index_expr: anytype) BuildError!*const Expression {
+pub fn index(self: *Self, base: anytype, index_expr: anytype) BuildError!ExprPtr {
     const base_ptr = try self.toExprPtr(base);
-    const idx_ptr = try self.toExprPtr(index_expr);
-    return self.box(Expression{ .postfix = .{
-        .base = base_ptr,
-        .operation = .{ .index = idx_ptr },
-    } });
+    return self.postfixExpr(base_ptr, .{ .index = try self.toExprPtr(index_expr) });
 }
 
 /// Allocate a pointer dereference (`base.*`).
-pub fn deref(self: *Self, base: anytype) BuildError!*const Expression {
-    const base_ptr = try self.toExprPtr(base);
-    return self.box(Expression{ .postfix = .{ .base = base_ptr, .operation = .deref } });
+pub fn deref(self: *Self, base: anytype) BuildError!ExprPtr {
+    return self.postfixExpr(try self.toExprPtr(base), .deref);
 }
 
 /// Allocate a function call (`callee(args...)`); `args` may be a tuple, array, or slice.
-pub fn call(self: *Self, callee: anytype, args: anytype) BuildError!*const Expression {
+pub fn call(self: *Self, callee: anytype, args: anytype) BuildError!ExprPtr {
     const callee_ptr = try self.toExprPtr(callee);
-    const arg_slice = try self.toExprSlice(args);
+    const arg_slice = try self.toOwnedSlice(Expression, args);
     return self.box(Expression{ .call = .{ .callee = callee_ptr, .arguments = arg_slice } });
 }
 
 /// Allocate a builtin call (`@name(args...)`), validating `builtin_name` before allocating.
-pub fn builtinCall(
-    self: *Self,
-    builtin_name: []const u8,
-    args: anytype,
-) BuildError!*const Expression {
+pub fn builtinCall(self: *Self, builtin_name: []const u8, args: anytype) BuildError!ExprPtr {
     try Identifier.validate(.builtin, builtin_name);
     const name = try self.dupeOwned(builtin_name);
-    const arg_slice = try self.toExprSlice(args);
+    const arg_slice = try self.toOwnedSlice(Expression, args);
     return self.box(Expression{ .builtin_call = .{ .name = name, .arguments = arg_slice } });
 }
 
@@ -867,81 +898,64 @@ pub fn callField(
     base: anytype,
     raw_name: []const u8,
     args: anytype,
-) BuildError!*const Expression {
+) BuildError!ExprPtr {
     return self.call(try self.field(base, raw_name), args);
 }
 
 /// Allocate a dotted field path (`seg0.seg1.seg2`), escaping each raw segment.
 ///
 /// Returns `error.EmptyIdentifier` if `segments` is empty or contains an empty segment.
-pub fn path(self: *Self, segments: []const []const u8) BuildError!*const Expression {
+pub fn path(self: *Self, segments: []const []const u8) BuildError!ExprPtr {
     if (segments.len == 0) return error.EmptyIdentifier;
     var current = try self.ident(segments[0]);
     for (segments[1..]) |segment| current = try self.field(current, segment);
     return current;
 }
 
+fn foldStep(self: *Self, operator: BinOp, acc: ?ExprPtr, item: anytype) BuildError!ExprPtr {
+    const rhs = try self.toExprPtr(item);
+    return if (acc) |lhs|
+        self.box(Expression{ .binary = .{ .operator = operator, .left = lhs, .right = rhs } })
+    else
+        rhs;
+}
+
 /// Left-fold one or more `operands` with `operator` (`((a op b) op c)`).
 ///
 /// Rejects an empty tuple or zero-length array at compile time and asserts a non-empty slice at
 /// runtime. A single operand returns its normalized pointer directly without re-boxing.
-pub fn foldBinary(
-    self: *Self,
-    operator: Expression.BinaryOperator,
-    operands: anytype,
-) BuildError!*const Expression {
-    const info = @typeInfo(@TypeOf(operands));
-    const raw = if (info == .pointer and info.pointer.size == .one) operands.* else operands;
+pub fn foldBinary(self: *Self, operator: BinOp, operands: anytype) BuildError!ExprPtr {
+    const raw = unwrapSeq(operands);
     const raw_info = @typeInfo(@TypeOf(raw));
-    const is_tuple = raw_info == .@"struct" and raw_info.@"struct".is_tuple;
-    const is_seq = raw_info == .array or (raw_info == .pointer and raw_info.pointer.size == .slice);
-    if (!is_tuple and !is_seq)
-        @compileError("Builder expects a tuple, array, or slice; found " ++
-            @typeName(@TypeOf(operands)));
-    if (comptime (is_tuple or raw_info == .array) and raw.len == 0)
+    if (comptime (raw_info == .@"struct" or raw_info == .array) and raw.len == 0)
         @compileError("foldBinary requires at least one operand");
-    var acc: ?*const Expression = null;
-    if (is_tuple) {
-        inline for (raw) |item| {
-            const rhs = try self.toExprPtr(item);
-            acc = if (acc) |lhs| try self.binaryPtr(operator, lhs, rhs) else rhs;
-        }
+    var acc: ?ExprPtr = null;
+    if (comptime raw_info == .@"struct") {
+        inline for (raw) |item| acc = try self.foldStep(operator, acc, item);
     } else {
         std.debug.assert(raw.len != 0);
-        for (raw) |item| {
-            const rhs = try self.toExprPtr(item);
-            acc = if (acc) |lhs| try self.binaryPtr(operator, lhs, rhs) else rhs;
-        }
+        for (raw) |item| acc = try self.foldStep(operator, acc, item);
     }
     return acc.?;
 }
 
-/// Allocate a struct/union initializer (`[Type]{ .field = value, ... }`).
-pub fn structInit(
-    self: *Self,
-    type_expr: anytype,
-    fields: []const Expression.InitializerField,
-) BuildError!*const Expression {
-    const ty_ptr = try self.toOptExprPtr(type_expr);
-    const cloned_fields = try self.cloneAs([]const Expression.InitializerField, fields);
+fn initExpr(self: *Self, type_ptr: ?ExprPtr, entries: InitEntries) AllocError!ExprPtr {
     return self.box(Expression{ .initializer = try self.box(Expression.Initializer{
-        .type_expression = ty_ptr,
-        .entries = .{ .fields = cloned_fields },
+        .type_expression = type_ptr,
+        .entries = entries,
     }) });
 }
 
+/// Allocate a struct/union initializer (`[Type]{ .field = value, ... }`).
+pub fn structInit(self: *Self, type_expr: anytype, fields: []const InitField) BuildError!ExprPtr {
+    const type_ptr = try self.toOptExprPtr(type_expr);
+    return self.initExpr(type_ptr, .{ .fields = try self.cloneAs([]const InitField, fields) });
+}
+
 /// Allocate an array/tuple initializer (`[Type]{ elem0, elem1, ... }`).
-pub fn arrayInit(
-    self: *Self,
-    type_expr: anytype,
-    elements: anytype,
-) BuildError!*const Expression {
-    const ty_ptr = try self.toOptExprPtr(type_expr);
-    const elems = try self.toExprSlice(elements);
-    return self.box(Expression{ .initializer = try self.box(Expression.Initializer{
-        .type_expression = ty_ptr,
-        .entries = .{ .elements = elems },
-    }) });
+pub fn arrayInit(self: *Self, type_expr: anytype, elements: anytype) BuildError!ExprPtr {
+    const type_ptr = try self.toOptExprPtr(type_expr);
+    return self.initExpr(type_ptr, .{ .elements = try self.toOwnedSlice(Expression, elements) });
 }
 
 /// Construct a local `const`/`var` statement, escaping `raw_name`.
@@ -951,7 +965,7 @@ pub fn stmtDecl(
     raw_name: []const u8,
     type_expr: anytype,
     value: anytype,
-) BuildError!Block.Statement {
+) BuildError!Stmt {
     return self.stmtDeclRaw(kind, try self.escape(raw_name), type_expr, value);
 }
 
@@ -962,7 +976,7 @@ pub fn stmtDeclRaw(
     spelling: []const u8,
     type_expr: anytype,
     value: anytype,
-) BuildError!Block.Statement {
+) BuildError!Stmt {
     try check.validateNameRole(.binding, spelling);
     const name = try self.dupeOwned(spelling);
     return .{ .declaration = .{
@@ -976,22 +990,26 @@ pub fn stmtDeclRaw(
 }
 
 /// Construct a plain assignment statement (`target = value;`).
-pub fn stmtAssign(self: *Self, target: anytype, value: anytype) BuildError!Block.Statement {
-    return self.assignStmt(null, try self.toExprPtr(target), try self.toExprPtr(value));
+pub fn stmtAssign(self: *Self, target: anytype, value: anytype) BuildError!Stmt {
+    const lhs = try self.toExprPtr(target);
+    const rhs = try self.toExprPtr(value);
+    return .{ .assignment = .{ .target = lhs.*, .value = rhs.* } };
 }
 
 /// Construct a compound assignment statement (`target <operator>= value;`).
 pub fn stmtOpAssign(
     self: *Self,
-    operator: Block.CompoundAssignOperator,
+    operator: AssignOp,
     target: anytype,
     value: anytype,
-) BuildError!Block.Statement {
-    return self.assignStmt(operator, try self.toExprPtr(target), try self.toExprPtr(value));
+) BuildError!Stmt {
+    const lhs = try self.toExprPtr(target);
+    const rhs = try self.toExprPtr(value);
+    return .{ .assignment = .{ .operator = operator, .target = lhs.*, .value = rhs.* } };
 }
 
 /// Construct a `return;` or `return value;` statement (`value` may be `null` or any operand).
-pub fn stmtReturn(self: *Self, value: anytype) BuildError!Block.Statement {
+pub fn stmtReturn(self: *Self, value: anytype) BuildError!Stmt {
     return .{ .expression = .{ .@"return" = try self.toOptExprPtr(value) } };
 }
 
@@ -1014,9 +1032,8 @@ pub fn body(self: *Self, value: anytype) BuildError!ControlFlow.Body {
     if (ValType == Block) return .{ .block = try self.cloneAs(Block, value) };
     if (comptime isBlockBuilder(ValType))
         return .{ .block = try self.blockFromBuilder(value) };
-    if (ValType == Block.Statement)
-        return .{ .statement = try self.create(Block.Statement, value) };
-    return .{ .block = .{ .statements = try self.toOwnedSlice(Block.Statement, value) } };
+    if (ValType == Stmt) return .{ .statement = try self.create(Stmt, value) };
+    return .{ .block = .{ .statements = try self.toOwnedSlice(Stmt, value) } };
 }
 
 /// Construct a function parameter, escaping non-null `raw_name` (preserving `"_"`).
@@ -1027,7 +1044,7 @@ pub fn param(
     raw_name: ?[]const u8,
     type_expr: anytype,
     options: ParamOptions,
-) BuildError!FunctionDeclaration.Parameter {
+) BuildError!Param {
     const name = if (raw_name) |raw| try self.escapeCapture(raw) else null;
     const spec: FunctionDeclaration.TypeSpec = if (try self.toOptExpr(type_expr)) |expr_val|
         .{ .explicit = expr_val }
@@ -1043,27 +1060,24 @@ pub fn param(
 /// Validates `doc_comment`, `extern` library spelling, and `functionHeader` before cloning.
 pub fn func(
     self: *Self,
-    params: []const FunctionDeclaration.Parameter,
+    params: []const Param,
     return_type: anytype,
     statements: anytype,
     options: FuncOptions,
-) (BuildError || errors.DescriptorError)!*const FunctionDeclaration {
-    const StmtsType = @TypeOf(statements);
-    const is_blk_builder = comptime isBlockBuilder(StmtsType);
+) FuncError!*const FunctionDeclaration {
+    const is_blk_builder = comptime isBlockBuilder(@TypeOf(statements));
     const has_stmts, const blk_label: ?[]const u8 = if (is_blk_builder)
         .{ statements.statements().len != 0, statements.label }
-    else seq_blk: {
-        const info = @typeInfo(StmtsType);
-        const is_ptr = info == .pointer and info.pointer.size == .one;
-        const raw = if (is_ptr) statements.* else statements;
-        break :seq_blk .{ raw.len != 0, null };
-    };
+    else
+        .{ unwrapSeq(statements).len != 0, null };
     try check.docComment(options.doc_comment);
     try check.externLibrary(options.modifier);
-    const sentinel_stmt: [1]Block.Statement = .{.{ .expression = Expression.ident("void") }};
-    const probe: FunctionDeclaration = .{
+    const sentinel_stmt: [1]Stmt = .{.{ .expression = Expression.ident("void") }};
+    var desc: FunctionDeclaration = .{
         .doc_comment = options.doc_comment,
         .modifier = options.modifier,
+        .parameters = params,
+        .is_var_args = options.is_var_args,
         .alignment = if (options.alignment) |expr_ptr| expr_ptr.* else null,
         .@"addrspace" = if (options.@"addrspace") |expr_ptr| expr_ptr.* else null,
         .@"linksection" = if (options.@"linksection") |expr_ptr| expr_ptr.* else null,
@@ -1071,32 +1085,21 @@ pub fn func(
         .inferred_error_set = options.inferred_error_set,
         .body = .{ .label = blk_label, .statements = if (has_stmts) &sentinel_stmt else &.{} },
     };
-    try check.functionHeader(&probe, true, check.fast_sink);
-    const final_body = if (is_blk_builder)
+    try check.functionHeader(&desc, true, check.fast_sink);
+    desc.body = if (is_blk_builder)
         try self.blockFromBuilder(statements)
     else
-        Block{ .statements = try self.toOwnedSlice(Block.Statement, statements) };
-    return self.create(FunctionDeclaration, .{
-        .doc_comment = options.doc_comment,
-        .modifier = options.modifier,
-        .parameters = params,
-        .is_var_args = options.is_var_args,
-        .alignment = probe.alignment,
-        .@"addrspace" = probe.@"addrspace",
-        .@"linksection" = probe.@"linksection",
-        .calling_convention = probe.calling_convention,
-        .inferred_error_set = options.inferred_error_set,
-        .return_type = (try self.toOptExpr(return_type)) orelse Expression.ident("void"),
-        .body = final_body,
-    });
+        .{ .statements = try self.toOwnedSlice(Stmt, statements) };
+    desc.return_type = (try self.toOptExpr(return_type)) orelse Expression.ident("void");
+    return self.create(FunctionDeclaration, desc);
 }
 
 fn ptrExpr(
     self: *Self,
-    child_ptr: *const Expression,
+    child_ptr: ExprPtr,
     kind: Expression.PointerType.Kind,
     options: PtrOptions,
-) BuildError!*const Expression {
+) BuildError!ExprPtr {
     const spec: Expression.PointerType = .{
         .child_type = child_ptr,
         .kind = kind,
@@ -1109,37 +1112,10 @@ fn ptrExpr(
     return self.box(Expression{ .pointer_type = try self.box(spec) });
 }
 
-fn binaryPtr(
-    self: *Self,
-    operator: Expression.BinaryOperator,
-    left: *const Expression,
-    right: *const Expression,
-) AllocError!*const Expression {
-    return self.box(Expression{ .binary = .{
-        .operator = operator,
-        .left = left,
-        .right = right,
-    } });
-}
-
-fn assignStmt(
-    self: *Self,
-    operator: ?Block.CompoundAssignOperator,
-    target: *const Expression,
-    value: *const Expression,
-) BuildError!Block.Statement {
-    _ = self;
-    return .{ .assignment = .{
-        .operator = operator,
-        .target = target.*,
-        .value = value.*,
-    } };
-}
-
-fn toExprPtr(self: *Self, operand: anytype) BuildError!*const Expression {
+fn toExprPtr(self: *Self, operand: anytype) BuildError!ExprPtr {
     const OperandType = @TypeOf(operand);
-    if (OperandType == *const Expression or OperandType == *Expression)
-        return self.cloneAs(*const Expression, operand);
+    if (OperandType == ExprPtr or OperandType == *Expression)
+        return self.cloneAs(ExprPtr, operand);
     if (OperandType == Expression) return self.box(try self.cloneAs(Expression, operand));
     if (OperandType == bool) return boolean(operand);
     return switch (@typeInfo(OperandType)) {
@@ -1153,7 +1129,7 @@ fn toExprPtr(self: *Self, operand: anytype) BuildError!*const Expression {
     };
 }
 
-fn toOptExprPtr(self: *Self, operand: anytype) BuildError!?*const Expression {
+fn toOptExprPtr(self: *Self, operand: anytype) BuildError!?ExprPtr {
     const OperandType = @TypeOf(operand);
     if (OperandType == @TypeOf(null)) return null;
     if (@typeInfo(OperandType) == .optional)
@@ -1165,32 +1141,35 @@ fn toOptExpr(self: *Self, operand: anytype) BuildError!?Expression {
     return if (try self.toOptExprPtr(operand)) |expr_ptr| expr_ptr.* else null;
 }
 
-fn toExprSlice(self: *Self, items: anytype) BuildError![]const Expression {
-    return self.toOwnedSlice(Expression, items);
-}
-
-fn toOwnedSlice(self: *Self, comptime Elem: type, items: anytype) BuildError![]const Elem {
-    const ItemsType = @TypeOf(items);
-    if (ItemsType == []const Elem) return self.cloneAs([]const Elem, items);
-    const info = @typeInfo(ItemsType);
-    const raw = if (info == .pointer and info.pointer.size == .one) items.* else items;
-    const raw_info = @typeInfo(@TypeOf(raw));
+fn SeqInner(comptime Input: type) type {
+    const info = @typeInfo(Input);
+    const Raw = if (info == .pointer and info.pointer.size == .one) info.pointer.child else Input;
+    const raw_info = @typeInfo(Raw);
     const is_tuple = raw_info == .@"struct" and raw_info.@"struct".is_tuple;
     const is_seq = raw_info == .array or (raw_info == .pointer and raw_info.pointer.size == .slice);
     if (!is_tuple and !is_seq)
-        @compileError("Builder expects a tuple, array, or slice; found " ++ @typeName(ItemsType));
+        @compileError("Builder expects a tuple, array, or slice; found " ++ @typeName(Input));
+    return Raw;
+}
+
+fn unwrapSeq(items: anytype) SeqInner(@TypeOf(items)) {
+    const info = @typeInfo(@TypeOf(items));
+    return if (info == .pointer and info.pointer.size == .one) items.* else items;
+}
+
+fn coerceItem(self: *Self, comptime Elem: type, item: anytype) BuildError!Elem {
+    return if (Elem == Expression) (try self.toExprPtr(item)).* else self.cloneAs(Elem, item);
+}
+
+fn toOwnedSlice(self: *Self, comptime Elem: type, items: anytype) BuildError![]const Elem {
+    if (@TypeOf(items) == []const Elem) return self.cloneAs([]const Elem, items);
+    const raw = unwrapSeq(items);
     if (raw.len == 0) return &.{};
     const out = try self.allocator().alloc(Elem, raw.len);
-    if (is_tuple) {
-        inline for (raw, 0..) |item, idx| out[idx] = if (Elem == Expression)
-            (try self.toExprPtr(item)).*
-        else
-            try self.cloneAs(Elem, item);
+    if (comptime @typeInfo(@TypeOf(raw)) == .@"struct") {
+        inline for (raw, 0..) |item, idx| out[idx] = try self.coerceItem(Elem, item);
     } else {
-        for (raw, out) |item, *slot| slot.* = if (Elem == Expression)
-            (try self.toExprPtr(item)).*
-        else
-            try self.cloneAs(Elem, item);
+        for (raw, out) |item, *slot| slot.* = try self.coerceItem(Elem, item);
     }
     return self.track(@as([]const Elem, out));
 }
@@ -1215,18 +1194,14 @@ fn box(self: *Self, value: anytype) AllocError!*const @TypeOf(value) {
     return self.track(@as(*const @TypeOf(value), cell));
 }
 
-fn boxLiteral(self: *Self, literal: Expression) AllocError!*const Expression {
-    switch (literal) {
+fn boxLiteral(self: *Self, literal: Expression) AllocError!ExprPtr {
+    const leaf = if (literal == .unary) unr_blk: {
+        _ = try self.track(literal.unary.operand);
+        break :unr_blk literal.unary.operand.*;
+    } else literal;
+    switch (leaf) {
         .integer_literal, .float_literal, .string_literal, .char_literal => |text| {
             _ = try self.track(text);
-        },
-        .unary => |unr| {
-            const text = switch (unr.operand.*) {
-                .integer_literal, .float_literal => |spelling| spelling,
-                else => unreachable,
-            };
-            _ = try self.track(text);
-            _ = try self.track(unr.operand);
         },
         else => {},
     }
@@ -1241,7 +1216,7 @@ fn cloneAs(self: *Self, comptime Target: type, value: Target) BuildError!Target 
 fn validateUnionLeaf(comptime Target: type, value: Target) BuildError!void {
     if (Target == FunctionDeclaration.Modifier or Target == Declaration.Modifier)
         return check.externLibrary(value);
-    if (Target == Expression.Postfix.Operation and value == .field)
+    if (Target == PostfixOp and value == .field)
         return Identifier.validate(.identifier, value.field);
     if (Target == Declaration.Test.Name) return check.testName(value, check.fast_sink);
 }

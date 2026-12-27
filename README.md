@@ -395,8 +395,8 @@ statements, and `orelse break :label` via `Builder`.
 Emit explicit `packed struct(u32)` backing integers alongside `inline`,
 `noinline`, `export`, bare `extern`, and `extern "c"` functions, `noalias`
 parameters, inferred error sets (`!T`), `align(16)`, and `callconv(.c)` on both
-declarations and function pointer types via `Builder.create(zast.FunctionDeclaration, ...)`
-and `Builder.create(zast.Container, ...)`.
+declarations and function pointer types via `Builder.structBuilder`,
+`Builder.blockBuilder`, `Builder.typeOf`, `Builder.ptr`, and `Builder.func`.
 
 ## 28. Doc comments, tests, and literal expressions
 
@@ -420,7 +420,7 @@ Combine `Field` `comptime` and `align(expr)` qualifiers, pointer `addrspace(...)
 `Declaration` `export`/`extern "c"`/`threadlocal`/`align`/`addrspace`/`linksection`
 layouts (global and local aligned bindings), and `FunctionDeclaration` variadic
 (`...`), `addrspace(...)`, `linksection(...)`, and `doc_comment` clauses via
-concrete `Builder` (`create`, `make`, `expr`, `stmt`).
+`Builder` (`structBuilder`, `blockBuilder`, `typeOf`, `ptr`, and `func`).
 
 ## Complete runner
 
@@ -472,7 +472,7 @@ install all 29 binaries):
 | `zig build run-control-flow` | [Conditionals and value `if` with captures, `for`/`for ... else`/`inline for`, `while`/`inline while` with captures and continue clauses](examples/control_flow.zig) | [Control flow](tests/test_control_flow.zig) |
 | `zig build run-generics` | [Generic `comptime`, `noalias`, and `anytype` function signatures](examples/generics.zig) | [Functions](tests/test_function_declaration.zig) |
 | `zig build run-identifiers-and-literals` | [Standalone `Identifier`, `Identifier.NameScope`, and `Literal` APIs without `Builder`](examples/identifiers_and_literals.zig) | [Builder and identifiers](tests/test_builder.zig) |
-| `zig build run-builder` | [Arena-backed `Builder` (`create`/`make`/`expr`/`stmt`/`reset`), escaping, wide literals, and `NameScope`](examples/builder.zig) | [Builder and identifiers](tests/test_builder.zig) |
+| `zig build run-builder` | [Arena-backed `Builder` (combinators, scoped builders, `typeOf`, `create`/`make`/`reset`), escaping, literals, and `NameScope`](examples/builder.zig) | [Builder and identifiers](tests/test_builder.zig) |
 | `zig build run-validation` | [Preflight DAG validation, `Validation.Target`, formatted diagnostics, qualifier errors, and `AstInvariants`](examples/validation.zig) | [Validation and diagnostics](tests/test_validation.zig) |
 | `zig build run-extended-control-flow` | [Compound assignments, `comptime` blocks/exprs/vars, labeled blocks, `orelse`/`catch`, `defer`/`errdefer`](examples/extended_control_flow.zig) | [Control flow](tests/test_control_flow.zig) |
 | `zig build run-switch-and-labels` | [Labeled `switch`, `switch` statements with `inline`/`inline else`/captures, labeled loops, and labeled jumps](examples/switch_and_labels.zig) | [Control flow](tests/test_control_flow.zig) |

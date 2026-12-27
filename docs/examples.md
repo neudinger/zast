@@ -1140,12 +1140,12 @@ pub export fn headerLength(header: PacketHeader) callconv(.c) u16 {
 ```
 
 Run with `zig build run-function-modifiers`. Demonstrates
-`Builder.create(zast.Container, ...)` for explicit `packed struct(u32)` backing
-integers alongside `Builder.create(zast.FunctionDeclaration, ...)` and
-`Builder.expr(.function_type, ...)` for `inline fn`, `noinline fn`,
-`export fn`, bare and library-qualified `extern fn`, `noalias` parameters,
-inferred error sets (`!T`), `align(16)`, and `callconv(.c)` on both function
-declarations and function pointer types.
+`Builder.structBuilder` for explicit `packed struct(u32)` backing integers
+alongside `Builder.blockBuilder`, `Builder.typeOf`, `Builder.ptr`, and
+`Builder.func` for `inline fn`, `noinline fn`, `export fn`, bare and
+library-qualified `extern fn`, `noalias` parameters, inferred error sets
+(`!T`), `align(16)`, and `callconv(.c)` on both function declarations and
+function pointer types.
 
 ## 28. Doc comments, tests, and literal expressions
 
@@ -1235,6 +1235,6 @@ and `align(expr)` qualifiers, pointer `addrspace(...)`, `Declaration` `export`,
 `extern "c"` (with `value = null`), `threadlocal`, `align(expr)`,
 `addrspace(...)`, and `linksection(...)` across global and local aligned
 layouts, and `FunctionDeclaration` variadic (`...`), `addrspace(...)`,
-`linksection(...)`, and `doc_comment` clauses constructed via concrete `Builder`
-(`create`, `make`, `expr`, `stmt`). ELF section names (`.rodata`, `.text`) are
-illustrative.
+`linksection(...)`, and `doc_comment` clauses constructed via `Builder`
+(`structBuilder`, `blockBuilder`, `typeOf`, `ptr`, and `func`). ELF section
+names (`.rodata`, `.text`) are illustrative.
