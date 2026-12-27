@@ -201,6 +201,11 @@ pub fn int(self: *Self, value: anytype) AllocError!*const Expression {
     return self.boxLiteral(try Literal.int(self.allocator(), value));
 }
 
+/// Allocate a finite floating-point literal expression via `Literal.float`.
+pub fn float(self: *Self, value: anytype) LitError!*const Expression {
+    return self.boxLiteral(try Literal.float(self.allocator(), value));
+}
+
 /// Validate and allocate an arbitrary-width decimal unsigned literal via `Literal.bigUint`.
 pub fn bigUintDecimal(self: *Self, digits: []const u8) LitError!*const Expression {
     return self.boxLiteral(try Literal.bigUint(self.allocator(), .decimal, digits));
@@ -305,9 +310,15 @@ fn box(self: *Self, value: anytype) AllocError!*const @TypeOf(value) {
 
 fn boxLiteral(self: *Self, literal: Expression) AllocError!*const Expression {
     switch (literal) {
-        .integer_literal, .string_literal, .char_literal => |text| _ = try self.track(text),
+        .integer_literal, .float_literal, .string_literal, .char_literal => |text| {
+            _ = try self.track(text);
+        },
         .unary => |unr| {
-            _ = try self.track(unr.operand.integer_literal);
+            const text = switch (unr.operand.*) {
+                .integer_literal, .float_literal => |spelling| spelling,
+                else => unreachable,
+            };
+            _ = try self.track(text);
             _ = try self.track(unr.operand);
         },
         else => {},

@@ -66,6 +66,11 @@ const specs = [_]struct { struct { Sig, []const u8 }, []const u8, []const u8 }{
         "expected integer, found *const [7:0]u8",
     },
     .{
+        .{ .alloc, "literal_float_int" },
+        "_ = try zast.Literal.float(alloc, @as(u32, 1));",
+        "expected float, found u32",
+    },
+    .{
         .{ .none, "expression_from_type_non_pointer" },
         "_ = zast.Expression.fromType(@as(u32, 0));",
         "fromType expects a single-item pointer to a type descriptor",

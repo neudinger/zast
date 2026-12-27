@@ -134,12 +134,13 @@ pub fn emitGroupedIf(expression: Expression, out: Emitter, needs_parens: bool) E
         inline .identifier,
         .enum_literal,
         .integer_literal,
+        .float_literal,
         .string_literal,
         .char_literal,
         .unreachable_literal,
         => |text, kind| {
             const tok_tag: Token.Tag, const node_tag: NodeTag = switch (kind) {
-                .integer_literal => .{ .number_literal, .number_literal },
+                .integer_literal, .float_literal => .{ .number_literal, .number_literal },
                 .enum_literal => .{ .identifier, .enum_literal },
                 .unreachable_literal => .{ .keyword_unreachable, .unreachable_literal },
                 else => .{ @field(Token.Tag, @tagName(kind)), @field(NodeTag, @tagName(kind)) },
@@ -800,6 +801,10 @@ pub const Expression = union(enum) {
     /// For `-1`, use `.unary = .{ .operator = .negation, .operand = ... }`
     /// around `.integer_literal = "1"`.
     integer_literal: []const u8,
+    /// One nonnegative Zig floating-point numeral, such as `1.5`, `1e-3`, or `0x1.fp+3`.
+    /// For negative values such as `-1.5`, wrap `.float_literal = "1.5"` in
+    /// `.unary = .{ .operator = .negation, .operand = ... }` (as `Literal.float` does).
+    float_literal: []const u8,
     /// Complete quoted Zig string spelling, e.g. `.string_literal = "\"hello\""`.
     /// Contents are copied verbatim; this does not quote or escape raw text.
     string_literal: []const u8,
@@ -1309,9 +1314,10 @@ pub const Expression = union(enum) {
                 .initializer
             else
                 .primary,
-            .identifier, .enum_literal, .integer_literal, .string_literal => .primary,
-            .grouped, .multiline_string_literal, .error_value, .unreachable_literal => .primary,
-            .char_literal, .error_set_type, .builtin_call, .@"switch" => .primary,
+            .identifier, .enum_literal, .integer_literal, .float_literal => .primary,
+            .string_literal, .grouped, .multiline_string_literal, .error_value => .primary,
+            .unreachable_literal, .char_literal, .error_set_type, .builtin_call => .primary,
+            .@"switch" => .primary,
         };
     }
 

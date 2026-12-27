@@ -1221,6 +1221,10 @@ test "Builder pre-checks reject invalid flat, W6, Modifier, and Postfix items wi
         .{ bad_lit, bld.make(Declaration.Test, .{ .name = .{ .string = "unquoted" } }) },
         .{ bad_lit, bld.make(Declaration.Test, .{ .name = .{ .string = "\"\"" } }) },
         .{ bad_lit, bld.make(Declaration.Test, .{ .name = .{ .string = "\"a\\x00b\"" } }) },
+        .{ bad_lit, bld.expr(.float_literal, "42") },
+        .{ bad_lit, bld.expr(.float_literal, "-1.5") },
+        .{ bad_lit, bld.float(std.math.nan(f64)) },
+        .{ bad_lit, bld.float(std.math.inf(f32)) },
     }) |case| try testing.expectError(case[0], case[1]);
     try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
 }
@@ -1244,6 +1248,7 @@ fn allocationSweep(alloc: Allocator) !void {
     var bld = Builder.init(alloc);
     defer bld.deinit();
     _ = try bld.int(std.math.minInt(i128));
+    _ = try bld.float(@as(f64, -0.25));
     _ = try bld.bigUintHex("0xffffffff00000001");
     _ = try bld.string("hello\nworld");
     _ = try bld.char('⚡');
@@ -1281,6 +1286,46 @@ fn combinedRoadmapAllocationScenario(alloc: Allocator) !void {
     const oom_names = .{ "full_var", "varargsFn", "Combined", "text", "err_val", "PtrTy" };
     try bundle.emit(alloc, &ctx, oom_names);
     try helpers.finishAndRender(alloc, &ctx);
+}
+
+test "Builder.float formats finite floats and tracks owned allocations" {
+    const alloc = testing.allocator;
+    var bld = Builder.init(alloc);
+    defer bld.deinit();
+    const pos_val = try bld.float(@as(f64, 1.5));
+    const neg_val = try bld.float(@as(f32, -0.25));
+    const neg_zero = try bld.float(@as(f64, -0.0));
+    const hex_val = try bld.expr(.float_literal, "0x1.fp+3");
+    try helpers.expectRenderedNamed(
+        Declaration{ .value = pos_val.* },
+        "pos",
+        .public,
+        "pub const pos = 1.5;",
+    );
+    try helpers.expectRenderedNamed(
+        Declaration{ .value = neg_val.* },
+        "neg",
+        .public,
+        "pub const neg = -0.25;",
+    );
+    try helpers.expectRenderedNamed(
+        Declaration{ .value = neg_zero.* },
+        "neg_zero",
+        .public,
+        "pub const neg_zero = -0.0;",
+    );
+    try helpers.expectRenderedNamed(
+        Declaration{ .value = hex_val.* },
+        "hex_val",
+        .public,
+        "pub const hex_val = 0x1.fp+3;",
+    );
+    const reused = try bld.create(Expression, neg_val.*);
+    try testing.expectEqual(neg_val.unary.operand, reused.unary.operand);
+    try testing.expectEqual(
+        neg_val.unary.operand.float_literal.ptr,
+        reused.unary.operand.float_literal.ptr,
+    );
 }
 
 test "Identifier, NameScope, Literal, Builder, and W6 workflows survive OOM sweeps" {

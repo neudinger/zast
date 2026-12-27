@@ -397,11 +397,15 @@ pub fn pointerType(ptr_desc: PtrType, sink: anytype) Err(@TypeOf(sink), ValError
 /// Validate leaf token spelling(s) of an `Expression` value without allocation.
 pub fn exprLeaf(expr: Expression, sink: anytype) Err(@TypeOf(sink), LeafError)!void {
     switch (expr) {
-        .integer_literal, .string_literal, .char_literal => |text| Literal.validate(switch (expr) {
-            .integer_literal => .integer,
-            .string_literal => .string,
-            else => .char,
-        }, text) catch |err| return sink.fail(&.{}, err),
+        .integer_literal, .float_literal, .string_literal, .char_literal => |text| Literal.validate(
+            switch (expr) {
+                .integer_literal => .integer,
+                .float_literal => .float,
+                .string_literal => .string,
+                else => .char,
+            },
+            text,
+        ) catch |err| return sink.fail(&.{}, err),
         .identifier, .enum_literal, .error_value => |text| Identifier.validate(
             .identifier,
             text,

@@ -1,7 +1,8 @@
 //! Safe typed literal constructors and single-token literal validators for `Expression`.
 //!
 //! Covers arbitrary-width unsigned and signed integers (`u8`..`u256`, `i8`..`i256`,
-//! `comptime_int`), arbitrary-width decimal and hexadecimal bigint strings, escaped Zig
+//! `comptime_int`), finite floating-point literals (`f16`..`f128`, `comptime_float`),
+//! arbitrary-width decimal and hexadecimal bigint strings, escaped Zig
 //! string and character literals, and zero-allocation `bool` / `null` / `undefined` values.
 //!
 //! ## Constructors and validators
@@ -10,22 +11,25 @@
 //!   values in `.decimal` (`42`) or lowercase `.hex` (`0x2a`).
 //! - `int(allocator, value)` formats any signed, unsigned, or `comptime_int` integer, wrapping
 //!   negative magnitudes structurally in `.unary = .{ .operator = .negation, ... }`.
+//! - `float(allocator, value)` formats any finite Zig float or `comptime_float` with full
+//!   round-trip precision, rejecting `NaN` and infinities with `error.InvalidLiteral` and
+//!   wrapping negative values (including `-0.0`) in `.unary = .{ .operator = .negation, ... }`.
 //! - `bigUint(allocator, base, digits)` validates and formats arbitrary-width decimal or hex
 //!   digit strings without allocating on invalid input.
 //! - `string` and `char` escape arbitrary bytes and Unicode scalar values via Zig `0.17.0`'s
 //!   `std.zig.fmtString` and `std.zig.fmtChar`.
-//! - `validate(kind, spelling)` verifies single-token `.number`, `.integer`, `.string`, and
-//!   `.char` spellings with zero heap allocation.
+//! - `validate(kind, spelling)` verifies single-token `.number`, `.integer`, `.float`,
+//!   `.string`, and `.char` spellings with zero heap allocation.
 //!
 //! ## Ownership and errors
 //!
-//! Allocating helpers (`uint`, `int`, `bigUint`, `string`, `char`) allocate token spellings —
-//! and, for negative integers in `int`, the inner magnitude `Expression` node — using
-//! `allocator`. Supply a parent arena allocator (such as `Builder.allocator()` or a
+//! Allocating helpers (`uint`, `int`, `float`, `bigUint`, `string`, `char`) allocate token
+//! spellings — and, for negative values in `int`/`float`, the inner magnitude `Expression`
+//! node — using `allocator`. Supply a parent arena allocator (such as `Builder.allocator()` or a
 //! caller-managed `std.heap.ArenaAllocator`) so descriptor allocations are released together
 //! after emission. Individual spellings do not need per-expression `deinit` when arena-owned;
-//! if allocated from a general-purpose allocator, free `.integer_literal`/`.string_literal`/
-//! `.char_literal` (and, for negative `int`, the `.unary.operand` node too).
+//! if allocated from a general-purpose allocator, free `.integer_literal`/`.float_literal`/
+//! `.string_literal`/`.char_literal` (and, for negative `int`/`float`, `.unary.operand` too).
 //!
 //! `boolean`, `null_value`, `undefined_value`, and `validate` allocate nothing.
 //! Non-allocation validation errors use `errors.LiteralError` (aliased here as `Error`).
@@ -63,9 +67,10 @@ pub const Base = enum { decimal, hex };
 /// Single-token literal grammar selector for `validate`:
 /// - `.number`: any valid Zig integer or float literal (`std.zig.parseNumberLiteral`).
 /// - `.integer`: any valid nonnegative Zig integer literal (decimal, hex, octal, or binary).
+/// - `.float`: any valid nonnegative Zig floating-point literal (decimal or hex float).
 /// - `.string`: double-quoted Zig string literal (`"..."`).
 /// - `.char`: single-quoted Zig character literal (`'a'`, `'\n'`, `'\u{1f600}'`).
-pub const Kind = enum { number, integer, string, char };
+pub const Kind = enum { number, integer, float, string, char };
 
 /// Format a nonnegative integer (`u8`..`u256`, `usize`, or nonnegative `comptime_int`)
 /// as a decimal (`.decimal`) or lowercase `0x...` hexadecimal (`.hex`) `.integer_literal`.
@@ -88,6 +93,17 @@ pub fn uint(allocator: Allocator, comptime base: Base, value: anytype) Allocator
     return .{ .integer_literal = try std.fmt.allocPrint(allocator, fmt, .{value}) };
 }
 
+fn wrapNegated(
+    allocator: Allocator,
+    magnitude: Expression,
+    owned: []const u8,
+) Allocator.Error!Expression {
+    errdefer allocator.free(owned);
+    const operand = try allocator.create(Expression);
+    operand.* = magnitude;
+    return .{ .unary = .{ .operator = .negation, .operand = operand } };
+}
+
 /// Format any signed, unsigned, or `comptime_int` integer as an `Expression`.
 ///
 /// Nonnegative values emit `.integer_literal`. Negative values format the unsigned magnitude
@@ -104,10 +120,39 @@ pub fn int(allocator: Allocator, value: anytype) Allocator.Error!Expression {
     const mag = if (!is_signed) value else if (ValueType == comptime_int) -value else @abs(value);
     const magnitude = try uint(allocator, .decimal, mag);
     if (!is_signed or value >= 0) return magnitude;
-    errdefer allocator.free(magnitude.integer_literal);
-    const operand = try allocator.create(Expression);
-    operand.* = magnitude;
-    return .{ .unary = .{ .operator = .negation, .operand = operand } };
+    return wrapNegated(allocator, magnitude, magnitude.integer_literal);
+}
+
+/// Format any finite Zig float (`f16`..`f128`) or `comptime_float` as an `Expression`.
+///
+/// Uses full-precision decimal rendering when it fits compactly (appending `.0` for whole
+/// numbers so the token always parses as a float) and falls back to full-precision scientific
+/// notation for extreme exponents. Negative values (including `-0.0`) wrap the positive
+/// `.float_literal` structurally in `.unary = .{ .operator = .negation, .operand = ... }`.
+///
+/// Rejects non-float types at compile time and `NaN`/infinities before allocating.
+///
+/// ### Errors
+///
+/// Returns `error.InvalidLiteral` for `NaN` or infinity, or `error.OutOfMemory`.
+pub fn float(allocator: Allocator, value: anytype) LitError!Expression {
+    const ValueType = @TypeOf(value);
+    const is_comptime = switch (@typeInfo(ValueType)) {
+        .comptime_float => true,
+        .float => false,
+        else => @compileError("expected float, found " ++ @typeName(ValueType)),
+    };
+    if (!is_comptime and !std.math.isFinite(value)) return error.InvalidLiteral;
+    const is_neg = if (is_comptime) value < 0 else std.math.signbit(value);
+    const mag = if (is_neg) -value else value;
+    var buf: [64]u8 = undefined;
+    const text = std.fmt.float.render(&buf, mag, .{ .mode = .decimal }) catch
+        (std.fmt.float.render(&buf, mag, .{ .mode = .scientific }) catch unreachable);
+    const suffix = if (std.mem.findAny(u8, text, ".eE") == null) ".0" else "";
+    const owned = try std.fmt.allocPrint(allocator, "{s}{s}", .{ text, suffix });
+    const magnitude: Expression = .{ .float_literal = owned };
+    if (!is_neg) return magnitude;
+    return wrapNegated(allocator, magnitude, owned);
 }
 
 /// Validate and format an arbitrary-width nonnegative integer string (`digits`) in `base`
@@ -176,6 +221,8 @@ pub const undefined_value: Expression = .{ .identifier = "undefined" };
 /// - `.number`: any legal Zig integer or float literal via `std.zig.parseNumberLiteral`.
 /// - `.integer`: any legal nonnegative Zig integer literal (decimal, hex, octal, or binary),
 ///   rejecting floats, signs, whitespace, leading zeros, and bad underscores.
+/// - `.float`: any legal nonnegative Zig floating-point literal (decimal or hex float),
+///   rejecting integers, signs, whitespace, trailing dots, and invalid exponents.
 /// - `.string`: double-quoted Zig string literal validated via `token_check.checkQuoted`.
 /// - `.char`: single-quoted Zig character literal validated via `std.zig.parseCharLiteral`.
 ///
@@ -186,10 +233,10 @@ pub const undefined_value: Expression = .{ .identifier = "undefined" };
 /// Returns `error.InvalidLiteral` when `spelling` is not a legal Zig literal of `kind`.
 pub fn validate(kind: Kind, spelling: []const u8) Error!void {
     const valid = switch (kind) {
-        .number, .integer => spelling.len != 0 and std.ascii.isDigit(spelling[0]) and
+        .number, .integer, .float => spelling.len != 0 and std.ascii.isDigit(spelling[0]) and
             switch (std.zig.parseNumberLiteral(spelling)) {
-                .int, .big_int => true,
-                .float => kind == .number,
+                .int, .big_int => kind != .float,
+                .float => kind != .integer,
                 .failure => false,
             },
         .string => token_check.checkQuoted(spelling, false, .validate),

@@ -1759,3 +1759,74 @@ test "nested access, slice, deref, unwrap, and assignment clean up every allocat
 test "deeply nested multi-tier operator emission cleans up every allocation failure" {
     try helpers.checkAllocationFailures(operatorAllocationScenario, .{});
 }
+
+test "float_literal and Literal.float emit, validate, and preserve 40-byte Expression size" {
+    const alloc = testing.allocator;
+    if (@sizeOf(usize) == 8) try comptime testing.expectEqual(@as(usize, 40), @sizeOf(Expr));
+
+    // Direct spelling emission (decimal, exponent, hex float) with parser & AstGen parity.
+    for ([_]struct { []const u8, [:0]const u8 }{
+        .{ "0.0", "pub const value = 0.0;" },
+        .{ "1.5", "pub const value = 1.5;" },
+        .{ "1_000.25e-2", "pub const value = 1_000.25e-2;" },
+        .{ "0x1.fp+3", "pub const value = 0x1.fp+3;" },
+    }) |case| {
+        try zast.Literal.validate(.float, case[0]);
+        try zast.Literal.validate(.number, case[0]);
+        try testing.expectError(error.InvalidLiteral, zast.Literal.validate(.integer, case[0]));
+        const decl: zast.Declaration = .{ .value = .{ .float_literal = case[0] } };
+        var owned = try helpers.emitOwnedDeclaration(alloc, decl, "value", .public);
+        defer owned.deinit(alloc);
+        try helpers.expectConstructedAst(alloc, &owned.tree, case[1]);
+        try helpers.expectAstGenCleanTree(alloc, owned.tree);
+    }
+
+    // Invalid spellings rejected by Literal.validate(.float, ...).
+    for ([_][]const u8{ "", "42", "0xff", "-1.5", "+1.5", "1.", "01.5", "nan", "inf" }) |bad| {
+        try testing.expectError(error.InvalidLiteral, zast.Literal.validate(.float, bad));
+    }
+
+    // Literal.float across float widths, whole numbers, negative zero, extreme exponents, NaN/Inf.
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const mem = arena.allocator();
+    const cases = .{
+        .{ 0.0, "pub const value = 0.0;" },
+        .{ @as(f64, -0.0), "pub const value = -0.0;" },
+        .{ @as(f16, 2.0), "pub const value = 2.0;" },
+        .{ @as(f32, -0.25), "pub const value = -0.25;" },
+        .{ @as(f64, 1.5), "pub const value = 1.5;" },
+        .{ @as(f80, 3.5), "pub const value = 3.5;" },
+        .{ @as(f128, 1e100), "pub const value = 1e100;" },
+    };
+    inline for (cases) |case| {
+        const expr = try zast.Literal.float(mem, case[0]);
+        const decl: zast.Declaration = .{ .value = expr };
+        var owned = try helpers.emitOwnedDeclaration(alloc, decl, "value", .public);
+        defer owned.deinit(alloc);
+        try helpers.expectConstructedAst(alloc, &owned.tree, case[1]);
+        try helpers.expectAstGenCleanTree(alloc, owned.tree);
+    }
+
+    // Extreme f128 max uses scientific fallback and parses back cleanly.
+    const max_f128 = try zast.Literal.float(mem, std.math.floatMax(f128));
+    try zast.Literal.validate(.float, max_f128.float_literal);
+    try testing.expectEqual(
+        std.math.floatMax(f128),
+        try std.fmt.parseFloat(f128, max_f128.float_literal),
+    );
+
+    // Non-finite floats fail with zero allocation.
+    var zero_alloc = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    for ([_]f64{
+        std.math.nan(f64),
+        std.math.inf(f64),
+        -std.math.inf(f64),
+    }) |non_finite| {
+        try testing.expectError(
+            error.InvalidLiteral,
+            zast.Literal.float(zero_alloc.allocator(), non_finite),
+        );
+    }
+    try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
+}
