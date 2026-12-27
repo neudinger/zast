@@ -116,6 +116,21 @@ const specs = [_]struct { struct { Sig, []const u8 }, []const u8, []const u8 }{
             "_ = try builder.expr(.postfix, .{ .base = &leaf, .unknown_field = 1 });",
         "no field named 'unknown_field' in struct 'Expression.Expression.Postfix'",
     },
+    .{
+        .{ .builder, "builder_ambiguous_string_operand" },
+        "_ = try builder.binary(.add, \"raw_text\", 1);",
+        "(use Expression.ident/Builder.ident or Builder.string for strings)",
+    },
+    .{
+        .{ .builder, "builder_ambiguous_enum_literal_operand" },
+        "_ = try builder.binary(.add, .foo, 1);",
+        "(use Expression.ident/Builder.ident or Builder.string for strings)",
+    },
+    .{
+        .{ .builder, "builder_fold_binary_empty" },
+        "_ = try builder.foldBinary(.add, .{});",
+        "foldBinary requires at least one operand",
+    },
 };
 
 pub const cases: []const Case = &cases_blk: {

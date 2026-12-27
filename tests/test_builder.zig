@@ -1288,6 +1288,90 @@ fn combinedRoadmapAllocationScenario(alloc: Allocator) !void {
     try helpers.finishAndRender(alloc, &ctx);
 }
 
+test "Builder combinators normalize operands, build types/calls/inits, and validate inputs" {
+    const alloc = testing.allocator;
+    var bld = Builder.init(alloc);
+    defer bld.deinit();
+
+    const Expr = Expression;
+    const field_ty = Expr.identPtr("Field");
+    const u8_ty = Expr.identPtr("u8");
+    const slice_ty = try bld.slice(u8_ty, .{ .is_const = true, .sentinel = Expr.intPtr(0) });
+    const ptr_ty = try bld.ptr(try bld.array(8, field_ty), .{
+        .is_const = true,
+        .alignment = Expr.intPtr(16),
+    });
+    const opt_ty = try bld.opt(Expr.ident("u32"));
+    const sum = try bld.foldBinary(.add_wrap, .{ Expr.ident("base"), 1, Expr.ident("delta") });
+    const call_res = try bld.callField(field_ty, "mix", .{ sum, true, @as(f64, 1.5) });
+    const target_path = try bld.path(&.{ "std", "math", "const" });
+    const init_rec = try bld.structInit(Expr.ident("Point"), &.{
+        .{ .name = "val", .value = call_res.* },
+    });
+    const init_arr = try bld.arrayInit(null, .{ 1, 2, 3 });
+    const cast_expr = try bld.builtinCall("@as", .{ Expr.ident("u32"), 0 });
+    const func_desc = try bld.func(&.{
+        try bld.param("Field", Expr.ident("type"), .{ .qualifier = .@"comptime" }),
+        try bld.param("state", ptr_ty, .{ .qualifier = .@"noalias" }),
+        try bld.param("name", slice_ty, .{}),
+        try bld.param("_", opt_ty, .{}),
+        try bld.param("extra", null, .{}),
+    }, Expr.ident("Point"), &.{
+        try bld.stmtDecl(.variable, "const", null, cast_expr),
+        try bld.stmtOpAssign(
+            .add_wrap,
+            try bld.ident("const"),
+            try bld.index(Expr.ident("state"), 0),
+        ),
+        try bld.stmtAssign(try bld.deref(Expr.ident("extra")), init_arr),
+        try bld.stmt(.@"if", .{
+            .condition = try bld.unary(.bool_not, Expr.ident("flag")),
+            .then_body = try bld.body(&.{try bld.stmtAssign(Expr.ident("_"), target_path)}),
+            .else_branch = .{ .body = try bld.body(try bld.stmtReturn(init_rec)) },
+        }),
+        try bld.stmtReturn(init_rec),
+    }, .{ .modifier = .@"inline" });
+
+    var owned = try helpers.emitOwnedDeclaration(alloc, func_desc, "demo", .public);
+    defer owned.deinit(alloc);
+    try helpers.expectConstructedAst(
+        alloc,
+        &owned.tree,
+        "pub inline fn demo(comptime Field: type, noalias state: *align(16) const [8]Field, " ++
+            "name: [:0]const u8, _: ?u32, extra: anytype) Point {\n" ++
+            "    var @\"const\" = @as(u32, 0);\n" ++
+            "    @\"const\" +%= state[0];\n" ++
+            "    extra.* = .{ 1, 2, 3 };\n" ++
+            "    if (!flag) {\n" ++
+            "        _ = std.math.@\"const\";\n" ++
+            "    } else return Point{ .val = Field.mix(base +% 1 +% delta, true, 1.5) };\n" ++
+            "    return Point{ .val = Field.mix(base +% 1 +% delta, true, 1.5) };\n" ++
+            "}",
+    );
+
+    // Zero-alloc pre-checks on builtinCall, path, stmtDeclRaw, and func modifier combos.
+    var zero_alloc = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    var fail_bld = Builder.init(zero_alloc.allocator());
+    defer fail_bld.deinit();
+    try testing.expectError(error.InvalidIdentifier, fail_bld.builtinCall("no_at", .{}));
+    try testing.expectError(error.EmptyIdentifier, fail_bld.path(&.{}));
+    try testing.expectError(error.InvalidIdentifier, fail_bld.stmtDeclRaw(.constant, "_", null, 1));
+    try testing.expectError(error.InvalidLiteral, fail_bld.func(&.{}, null, &.{}, .{
+        .modifier = .{ .@"extern" = "unquoted" },
+    }));
+    try testing.expectError(error.InvalidFunctionModifier, fail_bld.func(&.{}, null, &.{}, .{
+        .modifier = .@"inline",
+        .calling_convention = Expr.identPtr("c"),
+    }));
+    try testing.expectError(error.UnexpectedFunctionBody, fail_bld.func(
+        &.{},
+        null,
+        &.{dsl.retStmt(null)},
+        .{ .modifier = .{ .@"extern" = null } },
+    ));
+    try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
+}
+
 test "Builder.float formats finite floats and tracks owned allocations" {
     const alloc = testing.allocator;
     var bld = Builder.init(alloc);
