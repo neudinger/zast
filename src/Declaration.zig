@@ -125,9 +125,11 @@ pub const Test = struct {
     pub const Name = union(enum) {
         /// Unnamed `test { ... }`.
         none,
-        /// String-named `test "description" { ... }` (complete quoted Zig string literal).
+        /// String-named `test "description" { ... }` (complete non-empty, NUL-free quoted
+        /// Zig string literal).
         string: []const u8,
-        /// Identifier-named `test DeclName { ... }` (complete Zig identifier spelling).
+        /// Identifier-named `test DeclName { ... }` (complete Zig binding identifier;
+        /// unescaped `_` and primitives such as `u32` are rejected).
         identifier: []const u8,
     };
 

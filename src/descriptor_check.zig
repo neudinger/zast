@@ -252,6 +252,7 @@ pub fn container(desc: Container, sink: anytype) Err(@TypeOf(sink), DescError)!v
     }
     const need_type = desc.kind == .@"struct" or
         (desc.kind == .@"union" and desc.kind.@"union" == .untagged);
+    const layout = if (desc.kind == .@"struct") desc.kind.@"struct".layout else null;
     var fields_seen = false;
     var fields_ended = false;
     for (desc.members, 0..) |member, index| {
@@ -261,8 +262,11 @@ pub fn container(desc: Container, sink: anytype) Err(@TypeOf(sink), DescError)!v
                 const field_seg = namedOrIndexed("field", "fields", field.name, index);
                 if (need_type and field.type_expression == null)
                     return sink.fail(&.{field_seg}, error.MissingFieldType);
-                if ((field.is_comptime and desc.kind != .@"struct") or (field.alignment != null and
-                    (desc.kind == .@"enum" or field.type_expression == null)))
+                const bad_comptime = field.is_comptime and
+                    (layout != .automatic or field.value == null);
+                const bad_align = field.alignment != null and (desc.kind == .@"enum" or
+                    layout == .@"packed" or field.type_expression == null);
+                if (bad_comptime or bad_align)
                     return sink.fail(&.{field_seg}, error.InvalidFieldQualifier);
                 if (fields_ended) return failIdx(sink, "members", index, error.NonContiguousFields);
                 if (desc.kind == .@"enum") {
@@ -418,8 +422,11 @@ pub fn exprLeaf(expr: Expression, sink: anytype) Err(@TypeOf(sink), LeafError)!v
 pub fn testName(name: Test.Name, sink: anytype) Err(@TypeOf(sink), LeafError)!void {
     const check_res = switch (name) {
         .none => return,
-        .string => |text| Literal.validate(.string, text),
-        .identifier => |ident| Identifier.validate(.identifier, ident),
+        .string => |text| if (token_check.checkQuoted(text, true, .validate))
+            return
+        else
+            error.InvalidLiteral,
+        .identifier => |ident| validateNameRole(.binding, ident),
     };
     check_res catch |err| return failSlot(sink, "name", err);
 }

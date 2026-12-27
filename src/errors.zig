@@ -78,7 +78,8 @@ pub const DescriptorError = error{
     NonContiguousFields,
     /// A struct specifies a non-null `backing_type` when `layout != .@"packed"`.
     UnexpectedBackingType,
-    /// A container field uses `comptime` on a non-struct or `align` on an enum or untyped field.
+    /// A container field uses `comptime` outside an automatic `struct` or without a default
+    /// value, or uses `align` on an `enum`, `packed struct`, or untyped field.
     InvalidFieldQualifier,
     /// A `for` loop has zero inputs (`inputs.len == 0`).
     EmptyForInputs,
@@ -107,7 +108,7 @@ pub const LiteralError = error{
     /// A number, integer, string, character, doc-comment (`///`/`//!`), or `\\` multiline
     /// string literal spelling or value was invalid under Zig's literal grammar (for example,
     /// `codepoint > 0x10ffff`, bad digits, control bytes in doc comments or `\\` lines,
-    /// or an empty or NUL-containing `extern` library name).
+    /// or an empty or NUL-containing `extern` library or `test` string name).
     InvalidLiteral,
 };
 

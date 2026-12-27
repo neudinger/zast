@@ -33,8 +33,8 @@
 //! - `MissingBackingType`: inferred enum with `non_exhaustive = true`, explicit
 //!   field values, or a `_` field.
 //! - `MissingFieldType`: struct or untagged union field with `type_expression == null`.
-//! - `InvalidFieldQualifier`: `is_comptime` on a non-struct field, or `alignment`
-//!   on an enum field or a field without `type_expression`.
+//! - `InvalidFieldQualifier`: `is_comptime` outside an automatic `struct` or without
+//!   a default `value`, or `alignment` on an `enum`, `packed struct`, or untyped field.
 //! - `NonContiguousFields`: field appearing after a non-field member in any
 //!   `struct`, `union`, or `enum` container.
 //! - `InvalidDeclaration`, `InvalidComptimeDeclaration`, `InvalidFunctionModifier`,

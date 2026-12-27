@@ -713,6 +713,41 @@ test "field comptime and align qualifiers emit all container_field tags and vali
         .public,
         "pub const AlignedUnion = union(enum) { none, wide: u64 align(8), };",
     );
+
+    // Exhaustive struct layout x is_comptime x alignment x default matrix against Zig AstGen.
+    for ([_]Container.Layout{ .automatic, .@"extern", .@"packed" }) |layout| {
+        for ([_]bool{ false, true }) |is_comptime| {
+            for ([_]bool{ false, true }) |has_align| {
+                for ([_]bool{ false, true }) |has_default| {
+                    const candidate: Container = .{
+                        .kind = .{ .@"struct" = .{ .layout = layout } },
+                        .members = &.{.{ .field = .{
+                            .is_comptime = is_comptime,
+                            .name = "slot",
+                            .type_expression = u32_ty,
+                            .alignment = if (has_align) dsl.eight else null,
+                            .value = if (has_default) dsl.one else null,
+                        } }},
+                    };
+                    const valid = !(is_comptime and (layout != .automatic or !has_default)) and
+                        !(has_align and layout == .@"packed");
+                    var ctx = try AstContext.init(allocator);
+                    defer ctx.deinit(allocator);
+                    if (valid) {
+                        try ctx.emitChecked(allocator, candidate, "LayoutCase", .public);
+                        var checked_ast = try ctx.finishOwned(allocator);
+                        defer checked_ast.deinit(allocator);
+                        try helpers.expectAstGenCleanTree(allocator, checked_ast.tree);
+                    } else {
+                        try testing.expectError(
+                            error.InvalidFieldQualifier,
+                            ctx.emitChecked(allocator, candidate, "LayoutCase", .public),
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 test "union and enum containers reject non-contiguous fields with Validation parity" {

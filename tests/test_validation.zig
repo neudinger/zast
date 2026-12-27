@@ -561,12 +561,23 @@ test "W6 validation rejects bad docs, tests, decl/fn/field qualifiers, and liter
     for ([_]struct { Declaration.Test.Name, anyerror, Diagnostics.Code }{
         .{ .{ .string = "unquoted" }, error.InvalidLiteral, .invalid_literal },
         .{ .{ .string = "\"unterminated" }, error.InvalidLiteral, .invalid_literal },
+        .{ .{ .string = "\"\"" }, error.InvalidLiteral, .invalid_literal },
+        .{ .{ .string = "\"a\\x00b\"" }, error.InvalidLiteral, .invalid_literal },
         .{ .{ .string = "123" }, error.InvalidLiteral, .invalid_literal },
         .{ .{ .identifier = "" }, error.EmptyIdentifier, .invalid_identifier },
+        .{ .{ .identifier = "_" }, error.InvalidIdentifier, .invalid_identifier },
+        .{ .{ .identifier = "u32" }, error.InvalidIdentifier, .invalid_identifier },
         .{ .{ .identifier = "const" }, error.InvalidIdentifier, .invalid_identifier },
         .{ .{ .identifier = "a-b" }, error.InvalidIdentifier, .invalid_identifier },
         .{ .{ .identifier = "a + b" }, error.InvalidIdentifier, .invalid_identifier },
     }) |case| try helpers.expectCheckedTestRejected(.{ .name = case[0] }, case[1], case[2], "name");
+    for ([_]Declaration.Test.Name{
+        .{ .identifier = "@\"_\"" },
+        .{ .identifier = "@\"u32\"" },
+    }) |name| {
+        const decl: Declaration.Test = .{ .name = name };
+        _ = try Validation.validate(alloc, .{ .@"test" = &decl }, .{}, null);
+    }
 
     // T1.3: Declaration qualifiers (root, local, extern lib literals).
     try testing.expectEqual(
@@ -670,6 +681,44 @@ test "W6 validation rejects bad docs, tests, decl/fn/field qualifiers, and liter
             "union untyped align",
             dsl.unionOf(.inferred, &.{.{ .field = .{ .name = "empty", .alignment = dsl.four } }}),
             "field(\"empty\")",
+        },
+        .{
+            "struct comptime without default",
+            dsl.structOf(&.{.{ .field = .{
+                .is_comptime = true,
+                .name = "tag",
+                .type_expression = dsl.u8_ty,
+            } }}),
+            "field(\"tag\")",
+        },
+        .{
+            "packed struct comptime",
+            dsl.packedStruct(null, &.{.{ .field = .{
+                .is_comptime = true,
+                .name = "tag",
+                .type_expression = dsl.u8_ty,
+                .value = dsl.one,
+            } }}),
+            "field(\"tag\")",
+        },
+        .{
+            "extern struct comptime",
+            .{ .kind = .{ .@"struct" = .{ .layout = .@"extern" } }, .members = &.{.{ .field = .{
+                .is_comptime = true,
+                .name = "tag",
+                .type_expression = dsl.u8_ty,
+                .value = dsl.one,
+            } }} },
+            "field(\"tag\")",
+        },
+        .{
+            "packed struct align",
+            dsl.packedStruct(null, &.{.{ .field = .{
+                .name = "bits",
+                .type_expression = dsl.u8_ty,
+                .alignment = dsl.four,
+            } }}),
+            "field(\"bits\")",
         },
     }) |case| {
         errdefer std.debug.print("field qualifier case: {s}\n", .{case[0]});

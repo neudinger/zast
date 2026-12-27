@@ -1192,6 +1192,8 @@ test "Builder pre-checks reject invalid flat, W6, Modifier, and Postfix items wi
         .{ bad_id, bld.expr(.builtin_call, .{ .name = "missing_at", .arguments = &.{leaf} }) },
         .{ bad_id, bld.expr(.error_set_type, &.{ "ValidErr", "bad err" }) },
         .{ bad_id, bld.make(Declaration.Test, .{ .name = .{ .identifier = "const" } }) },
+        .{ bad_id, bld.make(Declaration.Test, .{ .name = .{ .identifier = "_" } }) },
+        .{ bad_id, bld.make(Declaration.Test, .{ .name = .{ .identifier = "u32" } }) },
         .{ bad_id, bld.expr(.error_value, "a-b") },
         .{ bad_lit, bld.make(Declaration.Modifier, .{ .@"extern" = "unquoted" }) },
         .{ bad_lit, bld.create(Declaration.Modifier, .{ .@"extern" = "\"\"" }) },
@@ -1217,6 +1219,8 @@ test "Builder pre-checks reject invalid flat, W6, Modifier, and Postfix items wi
             .type_expression = dsl.ident("i32"),
         }) },
         .{ bad_lit, bld.make(Declaration.Test, .{ .name = .{ .string = "unquoted" } }) },
+        .{ bad_lit, bld.make(Declaration.Test, .{ .name = .{ .string = "\"\"" } }) },
+        .{ bad_lit, bld.make(Declaration.Test, .{ .name = .{ .string = "\"a\\x00b\"" } }) },
     }) |case| try testing.expectError(case[0], case[1]);
     try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
 }

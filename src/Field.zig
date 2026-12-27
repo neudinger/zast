@@ -98,13 +98,15 @@ const Ast = std.zig.Ast;
 
 /// Optional `///` doc-comment text (without leading `///`), emitted before the field.
 doc_comment: ?[]const u8 = null,
-/// When `true`, emit `comptime` before the field name (valid only on `struct` fields).
+/// When `true`, emit `comptime` before the field name (valid only on automatic `struct`
+/// fields that also specify a default `value`).
 is_comptime: bool = false,
 /// Complete Zig identifier spelling, borrowed until emission finishes.
 name: []const u8,
 /// Optional `: T`; enum fields should leave this `null`.
 type_expression: ?Expression = null,
-/// Optional `align(expr)` qualifier emitted after `: T` (valid on typed struct/union fields).
+/// Optional `align(expr)` qualifier emitted after `: T` (valid on typed non-packed
+/// struct and union fields).
 alignment: ?Expression = null,
 /// Optional `= expression`; enum tag value or a struct field's default value.
 value: ?Expression = null,
