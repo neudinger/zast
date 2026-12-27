@@ -326,8 +326,9 @@ pub fn emitGroupedIf(expression: Expression, out: Emitter, needs_parens: bool) E
             try out.syntax(.r_bracket);
             const child = try emitTypeExpression(array.child_type.*, out);
             if (sent.unwrap()) |val| {
-                const rec: Ast.Node.ArrayTypeSentinel = .{ .sentinel = val, .elem_type = child };
-                return out.addNodeWithExtra(.array_type_sentinel, open, len, rec, .node_and_extra);
+                const spec: Ast.Node.ArrayTypeSentinel = .{ .sentinel = val, .elem_type = child };
+                const pair = .{ len, try out.addExtraStruct(spec) };
+                return out.addNode(.array_type_sentinel, open, .{ .node_and_extra = pair });
             }
             return out.addNode(.array_type, open, .{ .node_and_node = .{ len, child } });
         },
@@ -422,11 +423,12 @@ fn emitPointerType(desc: Expression.PointerType, out: Emitter) EmitError!NodeInd
     if (desc.is_volatile) try out.syntax(.keyword_volatile);
     const child = try emitTypeExpression(desc.child_type.*, out);
     if (addrspace_node != .none or (sent != .none and align_node != .none)) {
-        return out.addNodeWithExtra(.ptr_type, main, child, Ast.Node.PtrType{
+        const extra = try out.addExtraStruct(Ast.Node.PtrType{
             .sentinel = sent,
             .align_node = align_node,
             .addrspace_node = addrspace_node,
-        }, .extra_and_node);
+        });
+        return out.addNode(.ptr_type, main, .{ .extra_and_node = .{ extra, child } });
     }
     const tag: NodeTag = if (sent == .none) .ptr_type_aligned else .ptr_type_sentinel;
     return out.addNode(tag, main, .{

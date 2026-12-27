@@ -42,7 +42,7 @@ pub fn main(init: std.process.Init) !void {
     const c_lib = Expr.str("c").string_literal;
     const word_ty = Expr.ident("u32");
 
-    var frame = builder.structBuilder(.{});
+    var frame = builder.containerBuilder(.{ .@"struct" = .{} }, null);
     try frame.field("version", Expr.ident("u8"), 1, .{
         .doc_comment = "Compile-time protocol version tag.",
         .is_comptime = true,
@@ -63,7 +63,6 @@ pub fn main(init: std.process.Init) !void {
     try step_body.opAssign(.add_wrap, Expr.ident("scratch"), 1);
     try step_body.ret(Expr.ident("scratch"));
 
-    const Decl = zast.Declaration;
     const generic_ptr_ty = try builder.ptr(word_ty, .{ .@"addrspace" = generic_space });
     const generic_fn_ty = try builder.ptr(generic_sig, .{
         .@"addrspace" = generic_space,
@@ -71,33 +70,26 @@ pub fn main(init: std.process.Init) !void {
     });
     try support.printDeclarations(init, .{
         .{ try frame.finish(), "Frame", .public },
-        .{ Decl{ .value = generic_ptr_ty.* }, "GenericPtr", .public },
-        .{ Decl{ .value = generic_fn_ty.* }, "GenericFn", .public },
-        .{ Decl{
+        .{ try builder.decl(null, generic_ptr_ty, .{}), "GenericPtr", .public },
+        .{ try builder.decl(null, generic_fn_ty, .{}), "GenericFn", .public },
+        .{ try builder.decl(word_ty, 0, .{
             .kind = .variable,
             .modifier = .@"export",
-            .type_expression = word_ty,
             .alignment = Expr.intPtr(16),
-            .value = Expr.int(0),
-        }, "exported_count", .public },
-        .{ Decl{
+        }), "exported_count", .public },
+        .{ try builder.decl(word_ty, 0, .{
             .kind = .variable,
             .is_threadlocal = true,
-            .type_expression = word_ty,
             .alignment = Expr.intPtr(8),
-            .value = Expr.int(0),
-        }, "lane_state", .public },
-        .{ Decl{
+        }), "lane_state", .public },
+        .{ try builder.decl(word_ty, null, .{
             .kind = .variable,
             .modifier = .{ .@"extern" = c_lib },
-            .type_expression = word_ty,
-        }, "foreign_flag", .public },
-        .{ Decl{
-            .type_expression = word_ty,
+        }), "foreign_flag", .public },
+        .{ try builder.decl(word_ty, 7, .{
             .@"addrspace" = generic_space,
             .@"linksection" = Expr.strPtr(".rodata"),
-            .value = Expr.int(7),
-        }, "placed_word", .public },
+        }), "placed_word", .public },
         .{ try builder.func(&.{
             try builder.param("fmt", try builder.typeOf([*:0]const u8), .{}),
         }, Expr.ident("c_int"), &.{}, .{

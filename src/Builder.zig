@@ -16,12 +16,12 @@
 //!   keeping pointers address-stable and reusing already-owned subtrees, shared slices, and DAG
 //!   expressions in `O(1)` without exponential re-cloning. Shared pointers and slices inside
 //!   externally supplied DAGs are memoized within each call.
-//! - Scoped builders (`blockBuilder`, `structBuilder`, `enumBuilder`, `unionBuilder`) are
-//!   stack-local cursors backed by the parent arena and require no separate `deinit`. Passing
-//!   `&block_builder` to `body` or `func` on the same `Builder` reuses its accumulated slice in
-//!   `O(1)`. Note that `structBuilder`, `enumBuilder`, and `unionBuilder` borrow their initial
-//!   `options` / `tag` until `finish()` validates and clones them into the arena; likewise,
-//!   `BlockBuilder.label` is borrowed until `finish()` or `body()` validates and clones it.
+//! - Scoped builders (`blockBuilder`, `containerBuilder`) are stack-local cursors backed by
+//!   the parent arena and require no separate `deinit`. Passing `&block_builder` to `body` or
+//!   `func` on the same `Builder` reuses its accumulated slice in `O(1)`. Note that
+//!   `containerBuilder` borrows its initial `kind` and `doc_comment` until `finish()`
+//!   validates and clones them into the arena; likewise, `BlockBuilder.label` is borrowed
+//!   until `finish()` or `body()` validates and clones it.
 //! - Opaque `Expression.type_description` payloads (from `Expression.fromType`) retain their
 //!   descriptor pointer; pass descriptors allocated by this `Builder` or keep custom descriptors
 //!   alive until emission completes.
@@ -35,11 +35,11 @@
 //! - **Combinators** (`ptr`, `slice`, `array`, `opt`, `binary`, `unary`, `field`, `index`,
 //!   `deref`, `call`, `builtinCall`, `callField`, `path`, `foldBinary`, `structInit`,
 //!   `arrayInit`, `stmtDecl`, `stmtAssign`, `stmtOpAssign`, `stmtReturn`, `body`, `param`,
-//!   `func`) normalize `Expression`, `*const Expression`, `*Expression`, `bool`, integer, and
-//!   finite float operands automatically while rejecting ambiguous raw strings and bare enum
-//!   literals at compile time.
-//! - **Scoped builders** (`blockBuilder`, `structBuilder`, `enumBuilder`, `unionBuilder`) build
-//!   multi-statement blocks and container declarations ergonomically. `BlockBuilder.let` and
+//!   `decl`, `func`) normalize `Expression`, `*const Expression`, `*Expression`, `bool`,
+//!   integer, and finite float operands automatically while rejecting ambiguous raw strings
+//!   and bare enum literals at compile time.
+//! - **Scoped builders** (`blockBuilder`, `containerBuilder`) build multi-statement blocks
+//!   and `struct`/`enum`/`union` container declarations ergonomically. `BlockBuilder.let` and
 //!   `varDecl` escape names directly without reserving in `NameScope` (consistent with
 //!   `stmtDecl`); use `letFresh` or `reserveName` for deterministic collision avoidance.
 //! - **Type reflection & literals:** `typeOf` reflects concrete portable Zig types into type
@@ -170,24 +170,29 @@ pub const FuncOptions = struct {
     inferred_error_set: bool = false,
 };
 
-/// Options for `Builder.structBuilder` (layout, backing type, and container doc comment).
-pub const StructOptions = struct {
-    /// Struct memory layout (`.automatic`, `.@"extern"`, or `.@"packed"`).
-    layout: Container.Layout = .automatic,
-    /// Optional explicit integer backing type for `packed struct(T)`.
-    backing_type: ?Expression = null,
-    /// Optional `//!` container doc-comment text, validated and cloned by `finish()`.
+/// Options for `Builder.decl` (doc comment, mutability, linkage modifier, `threadlocal`,
+/// and alignment/address-space/link-section clauses).
+pub const DeclOptions = struct {
+    /// Optional `///` doc-comment text attached to the declaration.
     doc_comment: ?[]const u8 = null,
+    /// `.constant` (`const`, default) or `.variable` (`var`).
+    kind: BindingKind = .constant,
+    /// Global linkage modifier (`.none`, `.@"export"`, or `.@"extern"`).
+    modifier: Declaration.Modifier = .none,
+    /// When `true`, emit `threadlocal` before `var` (global `.variable` bindings only).
+    is_threadlocal: bool = false,
+    /// Optional alignment clause expression (`align(expr)`).
+    alignment: ?ExprPtr = null,
+    /// Optional address-space clause expression (`addrspace(expr)`).
+    @"addrspace": ?ExprPtr = null,
+    /// Optional link-section clause expression (`linksection(expr)`).
+    @"linksection": ?ExprPtr = null,
 };
 
-/// Options for `Builder.enumBuilder` (backing type, non-exhaustive catch-all, and doc comment).
-pub const EnumOptions = struct {
-    /// Optional explicit integer backing type for `enum(T)`.
-    backing_type: ?Expression = null,
-    /// Whether to emit a trailing `_` catch-all prong (`enum(T) { ..., _ }`).
-    non_exhaustive: bool = false,
-    /// Optional `//!` container doc-comment text, validated and cloned by `finish()`.
-    doc_comment: ?[]const u8 = null,
+/// Options for `Builder.structInit` and `Builder.arrayInit`.
+pub const InitOptions = struct {
+    /// Append a trailing comma after the final non-empty entry (multiline formatting).
+    trailing_comma: bool = false,
 };
 
 /// Backing arena owning every string, slice, and descriptor allocated by this builder.
@@ -369,7 +374,8 @@ pub const ContainerBuilder = struct {
         return self.field(raw_name, null, value, .{});
     }
 
-    fn addConst(
+    /// Append a `[pub] const <escaped raw_name>[: type_expr] = <value>;` member.
+    pub fn constDecl(
         self: *Self,
         visibility: Declaration.Visibility,
         raw_name: []const u8,
@@ -386,27 +392,8 @@ pub const ContainerBuilder = struct {
         } });
     }
 
-    /// Append a `pub const <escaped raw_name>[: type_expr] = <value>;` member.
-    pub fn pubConst(
-        self: *Self,
-        raw_name: []const u8,
-        type_expr: anytype,
-        value: anytype,
-    ) BuildError!void {
-        return self.addConst(.public, raw_name, type_expr, value);
-    }
-
-    /// Append a private `const <escaped raw_name>[: type_expr] = <value>;` member.
-    pub fn constDecl(
-        self: *Self,
-        raw_name: []const u8,
-        type_expr: anytype,
-        value: anytype,
-    ) BuildError!void {
-        return self.addConst(.private, raw_name, type_expr, value);
-    }
-
-    fn addMethod(
+    /// Append a `[pub] fn <escaped raw_name>(...)` member.
+    pub fn method(
         self: *Self,
         visibility: Declaration.Visibility,
         raw_name: []const u8,
@@ -420,30 +407,6 @@ pub const ContainerBuilder = struct {
             .declaration = try self.builder.func(params, return_type, statements, options),
             .visibility = visibility,
         } });
-    }
-
-    /// Append a `pub fn <escaped raw_name>(...)` member.
-    pub fn pubMethod(
-        self: *Self,
-        raw_name: []const u8,
-        params: []const Param,
-        return_type: anytype,
-        statements: anytype,
-        options: FuncOptions,
-    ) FuncError!void {
-        return self.addMethod(.public, raw_name, params, return_type, statements, options);
-    }
-
-    /// Append a private `fn <escaped raw_name>(...)` member.
-    pub fn method(
-        self: *Self,
-        raw_name: []const u8,
-        params: []const Param,
-        return_type: anytype,
-        statements: anytype,
-        options: FuncOptions,
-    ) FuncError!void {
-        return self.addMethod(.private, raw_name, params, return_type, statements, options);
     }
 
     /// Validate, deep-clone, and append any `Container.Member` (`field`, `declaration`,
@@ -473,39 +436,16 @@ pub fn blockBuilder(self: *Builder, label: ?[]const u8) BlockBuilder {
     return .{ .builder = self, .label = label };
 }
 
-/// Create a stack-local `ContainerBuilder` for a `struct` container.
+/// Create a stack-local `ContainerBuilder` for any `struct`, `enum`, or `union` container.
 ///
-/// `options` (`backing_type`, `doc_comment`) are borrowed until `finish()` clones them.
-pub fn structBuilder(self: *Builder, options: StructOptions) ContainerBuilder {
-    return .{
-        .builder = self,
-        .doc_comment = options.doc_comment,
-        .kind = .{ .@"struct" = .{
-            .layout = options.layout,
-            .backing_type = options.backing_type,
-        } },
-    };
-}
-
-/// Create a stack-local `ContainerBuilder` for an `enum` container.
-///
-/// `options` (`backing_type`, `doc_comment`) are borrowed until `finish()` clones them.
-pub fn enumBuilder(self: *Builder, options: EnumOptions) ContainerBuilder {
-    return .{
-        .builder = self,
-        .doc_comment = options.doc_comment,
-        .kind = .{ .@"enum" = .{
-            .backing_type = options.backing_type,
-            .non_exhaustive = options.non_exhaustive,
-        } },
-    };
-}
-
-/// Create a stack-local `ContainerBuilder` for a `union` container.
-///
-/// `tag` is borrowed until `finish()` clones it into the arena.
-pub fn unionBuilder(self: *Builder, tag: Container.UnionTag) ContainerBuilder {
-    return .{ .builder = self, .kind = .{ .@"union" = tag } };
+/// `kind` and `doc_comment` are borrowed until `finish()` validates and clones them into the
+/// arena.
+pub fn containerBuilder(
+    self: *Builder,
+    kind: Container.Kind,
+    doc_comment: ?[]const u8,
+) ContainerBuilder {
+    return .{ .builder = self, .kind = kind, .doc_comment = doc_comment };
 }
 
 /// Create a new owning builder backed by `backing_allocator`.
@@ -831,10 +771,16 @@ pub fn foldBinary(self: *Builder, operator: BinOp, operands: anytype) BuildError
     return acc.?;
 }
 
-fn initExpr(self: *Builder, type_ptr: ?ExprPtr, entries: InitEntries) AllocError!ExprPtr {
+fn initExpr(
+    self: *Builder,
+    type_ptr: ?ExprPtr,
+    entries: InitEntries,
+    options: InitOptions,
+) AllocError!ExprPtr {
     return self.box(Expression{ .initializer = try self.box(Expression.Initializer{
         .type_expression = type_ptr,
         .entries = entries,
+        .trailing_comma = options.trailing_comma,
     }) });
 }
 
@@ -843,15 +789,23 @@ pub fn structInit(
     self: *Builder,
     type_expr: anytype,
     fields: []const InitField,
+    options: InitOptions,
 ) BuildError!ExprPtr {
     const type_ptr = try self.toOpt(ExprPtr, type_expr);
-    return self.initExpr(type_ptr, .{ .fields = try self.cloneAs([]const InitField, fields) });
+    const owned = try self.cloneAs([]const InitField, fields);
+    return self.initExpr(type_ptr, .{ .fields = owned }, options);
 }
 
 /// Allocate an array/tuple initializer (`[Type]{ elem0, elem1, ... }`).
-pub fn arrayInit(self: *Builder, type_expr: anytype, elements: anytype) BuildError!ExprPtr {
+pub fn arrayInit(
+    self: *Builder,
+    type_expr: anytype,
+    elements: anytype,
+    options: InitOptions,
+) BuildError!ExprPtr {
     const type_ptr = try self.toOpt(ExprPtr, type_expr);
-    return self.initExpr(type_ptr, .{ .elements = try self.toOwnedSlice(Expression, elements) });
+    const owned = try self.toOwnedSlice(Expression, elements);
+    return self.initExpr(type_ptr, .{ .elements = owned }, options);
 }
 
 /// Construct a local `const`/`var` statement, escaping `raw_name`.
@@ -952,6 +906,45 @@ pub fn param(
     else
         .@"anytype";
     return .{ .name = name, .qualifier = options.qualifier, .type_spec = spec };
+}
+
+fn hasOperand(operand: anytype) bool {
+    const Operand = @TypeOf(operand);
+    return Operand != @TypeOf(null) and (@typeInfo(Operand) != .optional or operand != null);
+}
+
+/// Allocate a global `Declaration` after pre-checking `options` and operand presence.
+///
+/// Pass `null` for `type_expr` to infer the type, or `null` for `value` on `.@"extern"`
+/// declarations. Both `type_expr` and `value` normalize standard `Builder` operands
+/// (`Expression`, `*const Expression`, `*Expression`, `bool`, integer, or finite float).
+/// Validates `doc_comment`, `extern` library spelling, and `descriptor_check.declaration`
+/// before allocating; pass the returned `*const Declaration` to `AstContext.emitChecked` or
+/// `Container.Member`.
+pub fn decl(
+    self: *Builder,
+    type_expr: anytype,
+    value: anytype,
+    options: DeclOptions,
+) FuncError!*const Declaration {
+    try descriptor_check.docComment(options.doc_comment);
+    try descriptor_check.externLibrary(options.modifier);
+    const sentinel = Expression.ident("void");
+    var desc: Declaration = .{
+        .doc_comment = options.doc_comment,
+        .kind = options.kind,
+        .modifier = options.modifier,
+        .is_threadlocal = options.is_threadlocal,
+        .type_expression = if (hasOperand(type_expr)) sentinel else null,
+        .alignment = options.alignment,
+        .@"addrspace" = options.@"addrspace",
+        .@"linksection" = options.@"linksection",
+        .value = if (hasOperand(value)) sentinel else null,
+    };
+    try descriptor_check.declaration(desc, null);
+    desc.type_expression = try self.toOpt(Expression, type_expr);
+    desc.value = try self.toOpt(Expression, value);
+    return self.create(Declaration, desc);
 }
 
 /// Allocate a named `FunctionDeclaration` after pre-checking `options` and `statements`.

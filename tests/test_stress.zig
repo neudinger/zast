@@ -170,7 +170,7 @@ fn emitWideConstructs(alloc: Allocator, ctx: *AstContext, width: usize) !void {
         args[idx] = val;
     }
 
-    const init_val = try bld.structInit(null, fields);
+    const init_val = try bld.structInit(null, fields, .{});
     try ctx.emitChecked(alloc, Declaration{ .value = init_val.* }, "wide_struct", .public);
 
     const call_expr = try bld.call(Expression.ident("sink"), args);

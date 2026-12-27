@@ -374,7 +374,10 @@ test "Builder constructs types, operators, access, control flow, and declaration
     const one = try bld.uint(1);
     const four = try bld.uint(4);
 
-    var status_bld = bld.enumBuilder(.{ .backing_type = u8_ty, .non_exhaustive = true });
+    var status_bld = bld.containerBuilder(.{ .@"enum" = .{
+        .backing_type = u8_ty,
+        .non_exhaustive = true,
+    } }, null);
     try status_bld.enumTag("const", zero);
     try status_bld.enumTag("ready", one);
     const status_enum = try status_bld.finish();
@@ -386,7 +389,7 @@ test "Builder constructs types, operators, access, control flow, and declaration
         \\};
     );
 
-    var payload_bld = bld.unionBuilder(.inferred);
+    var payload_bld = bld.containerBuilder(.{ .@"union" = .inferred }, null);
     try payload_bld.field("empty", null, null, .{});
     try payload_bld.field("code", u8_ty, null, .{});
     const payload_union = try payload_bld.finish();
@@ -409,18 +412,15 @@ test "Builder constructs types, operators, access, control flow, and declaration
     const idx = Expression.ident("index");
     const slot = Expression.ident("slot");
 
-    const init_struct = try bld.expr(.initializer, &.{
-        .entries = .{ .fields = &.{
-            .{ .name = try bld.escape("const"), .value = Builder.boolean(true).* },
-            .{ .name = "label", .value = (try bld.string("a\"b\n")).* },
-            .{ .name = "tag", .value = (try bld.enumLit("ready")).* },
-            .{ .name = "mark", .value = (try bld.char('\n')).* },
-            .{ .name = "neg", .value = (try bld.int(std.math.minInt(i64))).* },
-            .{ .name = "empty", .value = Builder.nullExpr().* },
-        } },
-        .trailing_comma = true,
-    });
-    const init_arr = try bld.arrayInit(try bld.array(four, u8_ty), .{ zero, one });
+    const init_struct = try bld.structInit(null, &.{
+        .{ .name = try bld.escape("const"), .value = Builder.boolean(true).* },
+        .{ .name = "label", .value = (try bld.string("a\"b\n")).* },
+        .{ .name = "tag", .value = (try bld.enumLit("ready")).* },
+        .{ .name = "mark", .value = (try bld.char('\n')).* },
+        .{ .name = "neg", .value = (try bld.int(std.math.minInt(i64))).* },
+        .{ .name = "empty", .value = Builder.nullExpr().* },
+    }, .{ .trailing_comma = true });
+    const init_arr = try bld.arrayInit(try bld.array(four, u8_ty), .{ zero, one }, .{});
     const hex_ff = try bld.uintHex(@as(u64, 0xff));
     const negated = try bld.unary(
         .bit_not,
@@ -493,10 +493,10 @@ test "Builder constructs types, operators, access, control flow, and declaration
         try bld.param("_", usize_ty, .{}),
     }, ret_ty, &fn_body, .{});
 
-    var record_bld = bld.structBuilder(.{});
+    var record_bld = bld.containerBuilder(.{ .@"struct" = .{} }, null);
     try record_bld.field("count", usize_ty, zero, .{});
-    try record_bld.pubConst("Prime", null, try bld.bigUintHex("ffffffff00000001"));
-    try record_bld.pubConst("Kind", null, Expression.fromType(status_enum));
+    try record_bld.constDecl(.public, "Prime", null, try bld.bigUintHex("ffffffff00000001"));
+    try record_bld.constDecl(.public, "Kind", null, Expression.fromType(status_enum));
     try record_bld.addMember(dsl.fnMem("run", kitchen_fn, .public));
     const record = try record_bld.finish();
     try helpers.expectRenderedNamed(record, "Record", .public,
@@ -1273,11 +1273,11 @@ fn scopedBuildersScenario(alloc: Allocator) !void {
     defer bld.deinit();
 
     const Expr = Expression;
-    var reading = bld.structBuilder(.{ .doc_comment = "Scaled reading." });
+    var reading = bld.containerBuilder(.{ .@"struct" = .{} }, "Scaled reading.");
     try reading.field("value", Expr.ident("u32"), 0, .{});
     try reading.field("const", Expr.ident("bool"), true, .{});
-    try reading.pubConst("limit", Expr.ident("u32"), 100);
-    try reading.constDecl("bias", null, 1);
+    try reading.constDecl(.public, "limit", Expr.ident("u32"), 100);
+    try reading.constDecl(.private, "bias", null, 1);
 
     var method_body = bld.blockBuilder(null);
     const cur = try method_body.let("cur", try bld.field(Expr.ident("self"), "value"));
@@ -1289,21 +1289,21 @@ fn scopedBuildersScenario(alloc: Allocator) !void {
 
     const self_ptr = try bld.ptr(Expr.ident("Reading"), .{ .is_const = true });
     const raw_stmts_ptr = method_body.statements().ptr;
-    try reading.pubMethod("scaled", &.{
+    try reading.method(.public, "scaled", &.{
         try bld.param("self", self_ptr, .{}),
         try bld.param("factor", Expr.ident("u32"), .{}),
     }, Expr.ident("u32"), &method_body, .{});
-    try reading.method("noop", &.{}, null, &.{}, .{});
+    try reading.method(.private, "noop", &.{}, null, &.{}, .{});
     try reading.addMember(.{ .@"test" = .{ .name = .{ .string = "\"smoke\"" } } });
 
-    var status = bld.enumBuilder(.{
+    var status = bld.containerBuilder(.{ .@"enum" = .{
         .backing_type = Expr.ident("u8"),
         .non_exhaustive = true,
-    });
+    } }, null);
     try status.enumTag("ok", 0);
     try status.enumTag("const", 1);
 
-    var payload = bld.unionBuilder(.inferred);
+    var payload = bld.containerBuilder(.{ .@"union" = .inferred }, "Tagged payload.");
     try payload.field("none", null, null, .{});
     try payload.field("count", Expr.ident("u32"), null, .{});
 
@@ -1343,6 +1343,7 @@ fn scopedBuildersScenario(alloc: Allocator) !void {
         \\    _,
         \\};
         \\pub const Payload = union(enum) {
+        \\    //! Tagged payload.
         \\    none,
         \\    count: u32,
         \\};
@@ -1481,8 +1482,8 @@ test "Builder combinators normalize operands, build types/calls/inits, and valid
     const target_path = try bld.path(&.{ "std", "math", "const" });
     const init_rec = try bld.structInit(Expr.ident("Point"), &.{
         .{ .name = "val", .value = call_res.* },
-    });
-    const init_arr = try bld.arrayInit(null, .{ 1, 2, 3 });
+    }, .{});
+    const init_arr = try bld.arrayInit(null, .{ 1, 2, 3 }, .{});
     const cast_expr = try bld.builtinCall("@as", .{ Expr.ident("u32"), 0 });
     const func_desc = try bld.func(&.{
         try bld.param("Field", Expr.ident("type"), .{ .qualifier = .@"comptime" }),
@@ -1621,7 +1622,7 @@ test "Builder edge cases: comptime -0.0, cross-builder blocks, tuples, labels, f
         try testing.expectError(error.InvalidIdentifier, bad_blk.finish());
         try testing.expectError(error.InvalidIdentifier, bad_blk.body());
 
-        var bad_struct = bld.structBuilder(.{ .doc_comment = "bad\tdoc" });
+        var bad_struct = bld.containerBuilder(.{ .@"struct" = .{} }, "bad\tdoc");
         try bad_struct.field("item", Expression.ident("u32"), null, .{});
         const before_owned = bld.owned_ptrs.count();
         try testing.expectError(error.InvalidLiteral, bad_struct.finish());
@@ -1711,11 +1712,10 @@ test "Builder edge cases: comptime -0.0, cross-builder blocks, tuples, labels, f
     {
         var bld = Builder.init(alloc);
         defer bld.deinit();
-        var bad_packed = bld.structBuilder(.{
-            .doc_comment = "Valid doc comment.",
+        var bad_packed = bld.containerBuilder(.{ .@"struct" = .{
             .layout = .@"packed",
             .backing_type = .{ .identifier = "bad type" },
-        });
+        } }, "Valid doc comment.");
         try bad_packed.field("slot", Expression.ident("u8"), null, .{});
         const before_owned = bld.owned_ptrs.count();
         try testing.expectError(error.InvalidIdentifier, bad_packed.finish());
@@ -1852,9 +1852,53 @@ fn ergonomicsAndAllocScenario(alloc: Allocator) !void {
     _ = try bld.stmtAssign(input, @as(usize, 7));
     // Added: literal text "7" only (1, not 2).
     try testing.expectEqual(@as(usize, 1), bld.owned_ptrs.count() - before_assign);
+
+    // 5. Root Builder.decl and trailing_comma on structInit/arrayInit.
+    var doc_buf = "Trace width metadata.".*;
+    const meta_decl = try bld.decl(Expression.typeOf(usize), @as(usize, 16), .{
+        .doc_comment = &doc_buf,
+    });
+    const placed_var = try bld.decl(Expression.ident("u32"), @as(u32, 0), .{
+        .kind = .variable,
+        .modifier = .@"export",
+        .is_threadlocal = true,
+        .alignment = Expression.intPtr(16),
+        .@"addrspace" = Expression.tagPtr("generic"),
+        .@"linksection" = Expression.strPtr(".data"),
+    });
+    const extern_decl = try bld.decl(Expression.ident("c_int"), null, .{
+        .kind = .variable,
+        .modifier = .{ .@"extern" = "\"c\"" },
+    });
+    const multi_struct = try bld.structInit(Expression.ident("Cfg"), &.{
+        .{ .name = "width", .value = Expression.int(4) },
+    }, .{ .trailing_comma = true });
+    const multi_array = try bld.arrayInit(null, .{ 1, 2 }, .{ .trailing_comma = true });
+    @memset(&doc_buf, 'Z');
+
+    var decl_ctx = try AstContext.init(alloc);
+    defer decl_ctx.deinit(alloc);
+    try decl_ctx.emitChecked(alloc, meta_decl, "trace_width", .public);
+    try decl_ctx.emitChecked(alloc, placed_var, "lane_state", .public);
+    try decl_ctx.emitChecked(alloc, extern_decl, "errno_sym", .public);
+    try decl_ctx.emitChecked(alloc, try bld.decl(null, multi_struct, .{}), "cfg", .public);
+    try decl_ctx.emitChecked(alloc, try bld.decl(null, multi_array, .{}), "pair", .public);
+    var decl_owned = try decl_ctx.finishOwned(alloc);
+    defer decl_owned.deinit(alloc);
+    try helpers.expectConstructedAst(
+        alloc,
+        &decl_owned.tree,
+        "/// Trace width metadata.\n" ++
+            "pub const trace_width: usize = 16;\n" ++
+            "pub export threadlocal var lane_state: u32 align(16) addrspace(.generic) " ++
+            "linksection(\".data\") = 0;\n" ++
+            "pub extern \"c\" var errno_sym: c_int;\n" ++
+            "pub const cfg = Cfg{\n    .width = 4,\n};\n" ++
+            "pub const pair = .{\n    1,\n    2,\n};\n",
+    );
 }
 
-test "Builder body(expr), BlockBuilder.discard, mutable slice fast path, and OOM" {
+test "Builder body(expr), BlockBuilder.discard, decl, mutable slice fast path, and OOM" {
     try ergonomicsAndAllocScenario(testing.allocator);
     try helpers.checkAllocationFailures(ergonomicsAndAllocScenario, .{});
 
@@ -1865,4 +1909,145 @@ test "Builder body(expr), BlockBuilder.discard, mutable slice fast path, and OOM
     var blk = bld.blockBuilder(null);
     const bad_discard: Expression = .{ .identifier = "1bad" };
     try testing.expectError(error.InvalidIdentifier, blk.discard(bad_discard));
+
+    // Zero-alloc pre-checks on Builder.decl invalid combinations.
+    var zero_alloc = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var fail_bld = Builder.init(zero_alloc.allocator());
+    defer fail_bld.deinit();
+    const u32_ty = Expression.ident("u32");
+    try testing.expectError(error.InvalidLiteral, fail_bld.decl(null, 1, .{
+        .doc_comment = "bad\tdoc",
+    }));
+    try testing.expectError(error.InvalidLiteral, fail_bld.decl(u32_ty, null, .{
+        .modifier = .{ .@"extern" = "unquoted" },
+    }));
+    try testing.expectError(error.InvalidDeclaration, fail_bld.decl(u32_ty, null, .{}));
+    try testing.expectError(error.InvalidDeclaration, fail_bld.decl(u32_ty, 1, .{
+        .is_threadlocal = true,
+    }));
+    try testing.expectError(error.InvalidDeclaration, fail_bld.decl(u32_ty, 1, .{
+        .modifier = .{ .@"extern" = null },
+    }));
+    try testing.expectError(error.InvalidDeclaration, fail_bld.decl(null, null, .{
+        .modifier = .{ .@"extern" = null },
+    }));
+    try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
+}
+
+test "ContainerBuilder.constDecl validates name before allocating, decl and union deep-clone" {
+    const alloc = testing.allocator;
+
+    // 1. P1 regression: constDecl validates raw_name before allocating or validating value.
+    {
+        var zero_alloc = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        var fail_bld = Builder.init(zero_alloc.allocator());
+        defer fail_bld.deinit();
+        var struct_bld = fail_bld.containerBuilder(.{ .@"struct" = .{} }, null);
+        try testing.expectError(
+            error.EmptyIdentifier,
+            struct_bld.constDecl(.public, "", null, @as(u32, 42)),
+        );
+        try testing.expectError(
+            error.EmptyIdentifier,
+            struct_bld.constDecl(.public, "", null, std.math.nan(f64)),
+        );
+        try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
+    }
+
+    // 2. Builder.decl deep-clones doc_comment, clauses, value, and extern library string.
+    {
+        var bld = Builder.init(alloc);
+        defer bld.deinit();
+
+        var doc_placed = "Placed global state.".*;
+        var doc_ext = "External C symbol.".*;
+        var type_buf = "u32".*;
+        var ext_type_buf = "c_int".*;
+        var align_buf = "16".*;
+        var addr_buf = "generic".*;
+        var sect_buf = "\".data\"".*;
+        var lib_buf = "\"c\"".*;
+        var val_buf = "7".*;
+
+        var type_expr: Expression = .{ .identifier = &type_buf };
+        var ext_type_expr: Expression = .{ .identifier = &ext_type_buf };
+        var align_expr: Expression = .{ .integer_literal = &align_buf };
+        var addr_expr: Expression = .{ .enum_literal = &addr_buf };
+        var sect_expr: Expression = .{ .string_literal = &sect_buf };
+        var val_expr: Expression = .{ .integer_literal = &val_buf };
+
+        const placed_decl = try bld.decl(&type_expr, &val_expr, .{
+            .doc_comment = &doc_placed,
+            .kind = .variable,
+            .modifier = .@"export",
+            .alignment = &align_expr,
+            .@"addrspace" = &addr_expr,
+            .@"linksection" = &sect_expr,
+        });
+        const ext_decl = try bld.decl(&ext_type_expr, null, .{
+            .doc_comment = &doc_ext,
+            .kind = .variable,
+            .modifier = .{ .@"extern" = &lib_buf },
+        });
+
+        for ([_][]u8{
+            &doc_placed, &doc_ext,  &type_buf, &ext_type_buf,
+            &align_buf,  &addr_buf, &sect_buf, &lib_buf,
+            &val_buf,
+        }) |buf| @memset(buf, 'Z');
+        for ([_]*Expression{
+            &type_expr, &ext_type_expr, &align_expr, &addr_expr, &sect_expr, &val_expr,
+        }) |slot| slot.* = Expression.int(999);
+
+        var ctx = try AstContext.init(alloc);
+        defer ctx.deinit(alloc);
+        try ctx.emitChecked(alloc, placed_decl, "placed_state", .public);
+        try ctx.emitChecked(alloc, ext_decl, "ext_sym", .public);
+        var owned = try ctx.finishOwned(alloc);
+        defer owned.deinit(alloc);
+        try helpers.expectConstructedAst(
+            alloc,
+            &owned.tree,
+            "/// Placed global state.\n" ++
+                "pub export var placed_state: u32 align(16) addrspace(.generic) " ++
+                "linksection(\".data\") = 7;\n" ++
+                "/// External C symbol.\n" ++
+                "pub extern \"c\" var ext_sym: c_int;\n",
+        );
+    }
+
+    // 3. containerBuilder union deep-clones doc_comment and tag, and keeps owned_ptrs on error.
+    {
+        var bld = Builder.init(alloc);
+        defer bld.deinit();
+
+        var union_doc = "Union container docs.".*;
+        var tag_buf = "TagEnum".*;
+        var tag_expr: Expression = .{ .identifier = &tag_buf };
+        var union_bld = bld.containerBuilder(
+            .{ .@"union" = .{ .enum_type = tag_expr } },
+            &union_doc,
+        );
+        try union_bld.field("item", Expression.ident("u32"), null, .{});
+        const union_desc = try union_bld.finish();
+        @memset(&union_doc, 'Z');
+        @memset(&tag_buf, 'Z');
+        tag_expr = Expression.int(999);
+
+        try helpers.expectRenderedNamed(union_desc, "TaggedUnion", .public,
+            \\pub const TaggedUnion = union(TagEnum) {
+            \\    //! Union container docs.
+            \\    item: u32,
+            \\};
+        );
+
+        var bad_union = bld.containerBuilder(
+            .{ .@"union" = .{ .enum_type = .{ .identifier = "bad tag" } } },
+            "Valid doc.",
+        );
+        try bad_union.field("item", Expression.ident("u32"), null, .{});
+        const before_owned = bld.owned_ptrs.count();
+        try testing.expectError(error.InvalidIdentifier, bad_union.finish());
+        try testing.expectEqual(before_owned, bld.owned_ptrs.count());
+    }
 }

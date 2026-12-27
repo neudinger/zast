@@ -65,7 +65,7 @@ pub fn main(init: std.process.Init) !void {
     const opt_word = try builder.typeOf(?u32);
 
     // 1. Tagged union used by the `switch` statement with `inline` pointer captures.
-    var command_union = builder.unionBuilder(.inferred);
+    var command_union = builder.containerBuilder(.{ .@"union" = .inferred }, null);
     try command_union.field("add", Expr.ident("u32"), null, .{});
     try command_union.field("sub", Expr.ident("u32"), null, .{});
     try command_union.field("clear", null, null, .{});

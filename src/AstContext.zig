@@ -32,9 +32,8 @@
 //!   Zig source, and releases the intermediate `OwnedAst` in one call.
 //! - `emitter(allocator)` returns a stack-local `Emitter` cursor exposing all
 //!   low-level buffer operations (`addNode`, `token`, `syntax`, `syntaxList`,
-//!   `addExtra`, `addExtraStruct`, `addNodeWithExtra`, `addDeclaration`,
-//!   `optLabel`, `captures`, `optCapture`, `lineToken`, `docComment`, and
-//!   `lastTokenTag`).
+//!   `addExtra`, `addExtraStruct`, `addDeclaration`, `optLabel`, `captures`,
+//!   `optCapture`, `lineToken`, `docComment`, and `lastTokenTag`).
 //!
 //! ## Ownership and errors
 //!
@@ -767,9 +766,6 @@ pub const Emitter = struct {
     /// Target `AstContext` receiving tokens, nodes, `extra_data`, and declarations.
     context: *Self,
 
-    /// Node-data slot order used by `addNodeWithExtra`.
-    pub const ExtraOrder = enum { node_and_extra, extra_and_node };
-
     /// Append a syntax node and return its index without registering it at root.
     ///
     /// - `main` identifies its principal token, not necessarily its first one.
@@ -949,22 +945,6 @@ pub const Emitter = struct {
             };
         }
         return self.addExtra(&words);
-    }
-
-    /// Append `record` to `extra_data`, then attach it alongside `node` in `order`.
-    pub fn addNodeWithExtra(
-        self: Emitter,
-        tag: Ast.Node.Tag,
-        main: Ast.TokenIndex,
-        node: Ast.Node.Index,
-        record: anytype,
-        comptime order: ExtraOrder,
-    ) ResultError!Ast.Node.Index {
-        const extra = try self.addExtraStruct(record);
-        return self.addNode(tag, main, switch (order) {
-            .node_and_extra => .{ .node_and_extra = .{ node, extra } },
-            .extra_and_node => .{ .extra_and_node = .{ extra, node } },
-        });
     }
 
     /// Register a top-level declaration node index in root declaration order.

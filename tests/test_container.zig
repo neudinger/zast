@@ -344,10 +344,14 @@ test "Builder.create builds packed structs with explicit backing types" {
 
     const self_type = try builder.builtinCall("@This", .{});
     const self_low = try builder.field(Expr.ident("self"), "low");
-    var wide_builder = builder.structBuilder(.{ .layout = .@"packed", .backing_type = wide_ty.* });
+    var wide_builder = builder.containerBuilder(.{ .@"struct" = .{
+        .layout = .@"packed",
+        .backing_type = wide_ty.*,
+    } }, null);
     try wide_builder.field("low", word_ty, null, .{});
     try wide_builder.field("high", word_ty, null, .{});
-    try wide_builder.pubMethod(
+    try wide_builder.method(
+        .public,
         "getLow",
         &.{try builder.param("self", self_type, .{})},
         word_ty,

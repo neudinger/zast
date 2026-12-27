@@ -953,7 +953,7 @@ pub fn mixLanes(values: *const [3]u64, seed: ?u64) u64 {
 
 Run with `zig build run-builder`. `Builder` is an optional arena-backed facade
 that constructs ordinary `zast` descriptors emitted through `AstContext`. This
-example combines `structBuilder`, `blockBuilder` (with SSA-returning `varDecl`
+example combines `containerBuilder`, `blockBuilder` (with SSA-returning `varDecl`
 and `letFresh`), `typeOf`, combinators (`index`, `binary`, `unary`, `stmtAssign`,
 `body`, `param`, `func`), `reset`, keyword/punctuation/capture escaping
 (`escape`, `escapeCapture`), wide decimal/hex, signed `minInt`, string, char,
@@ -1136,7 +1136,7 @@ pub export fn headerLength(header: PacketHeader) callconv(.c) u16 {
 ```
 
 Run with `zig build run-function-modifiers`. Demonstrates
-`Builder.structBuilder` for explicit `packed struct(u32)` backing integers
+`Builder.containerBuilder` for explicit `packed struct(u32)` backing integers
 alongside `Builder.blockBuilder`, `Builder.typeOf`, `Builder.ptr`, and
 `Builder.func` for `inline fn`, `noinline fn`, `export fn`, bare and
 library-qualified `extern fn`, `noalias` parameters, inferred error sets
@@ -1232,5 +1232,5 @@ and `align(expr)` qualifiers, pointer `addrspace(...)`, `Declaration` `export`,
 `addrspace(...)`, and `linksection(...)` across global and local aligned
 layouts, and `FunctionDeclaration` variadic (`...`), `addrspace(...)`,
 `linksection(...)`, and `doc_comment` clauses constructed via `Builder`
-(`structBuilder`, `blockBuilder`, `typeOf`, `ptr`, and `func`). ELF section
+(`containerBuilder`, `blockBuilder`, `typeOf`, `ptr`, `decl`, and `func`). ELF section
 names (`.rodata`, `.text`) are illustrative.

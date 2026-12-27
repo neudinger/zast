@@ -44,10 +44,10 @@ pub fn main(init: std.process.Init) !void {
     const elem_ty = Expr.ident("T");
     const header_ty = Expr.ident("PacketHeader");
 
-    var packet_header = builder.structBuilder(.{
+    var packet_header = builder.containerBuilder(.{ .@"struct" = .{
         .layout = .@"packed",
         .backing_type = Expr.ident("u32"),
-    });
+    } }, null);
     try packet_header.field("version", Expr.ident("u8"), null, .{});
     try packet_header.field("flags", Expr.ident("u8"), null, .{});
     try packet_header.field("length", Expr.ident("u16"), null, .{});

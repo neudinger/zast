@@ -143,6 +143,7 @@ pub fn emit(field: @This(), out: AstContext.Emitter) errors.EmitError!Ast.Node.I
     const val_idx = val.unwrap() orelse return out.addNode(.container_field_align, field_token, .{
         .node_and_node = .{ type_node, align_idx },
     });
-    const extra: Ast.Node.ContainerField = .{ .align_expr = align_idx, .value_expr = val_idx };
-    return out.addNodeWithExtra(.container_field, field_token, type_node, extra, .node_and_extra);
+    const spec: Ast.Node.ContainerField = .{ .align_expr = align_idx, .value_expr = val_idx };
+    const extra = try out.addExtraStruct(spec);
+    return out.addNode(.container_field, field_token, .{ .node_and_extra = .{ type_node, extra } });
 }

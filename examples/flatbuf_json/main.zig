@@ -21,10 +21,10 @@ pub fn toAst(allocator: std.mem.Allocator, schema: Schema) !zast.AstContext.Owne
     for (schema.enums) |schema_enum| {
         if (schema_enum.is_union or schema_enum.underlying_type.base_type != .UByte)
             return error.UnsupportedEnumBacking;
-        var enum_desc = builder.enumBuilder(.{
+        var enum_desc = builder.containerBuilder(.{ .@"enum" = .{
             .backing_type = zast.Expression.ident("u8"),
             .non_exhaustive = schema_enum.values.len < 256,
-        });
+        } }, null);
         for (schema_enum.values) |enum_value| {
             const value = std.math.cast(u8, enum_value.value) orelse return error.InvalidEnumValue;
             try enum_desc.enumTag(enum_value.name, value);
@@ -39,7 +39,7 @@ pub fn toAst(allocator: std.mem.Allocator, schema: Schema) !zast.AstContext.Owne
 
     for (schema.objects) |object| {
         if (object.is_struct) return error.UnsupportedObject;
-        var struct_desc = builder.structBuilder(.{});
+        var struct_desc = builder.containerBuilder(.{ .@"struct" = .{} }, null);
         for (object.fields) |field| {
             if (field.type.base_type != .UInt or field.type.index != -1 or
                 field.optional or field.deprecated or field.required or field.offset64)

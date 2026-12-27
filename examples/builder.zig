@@ -1,5 +1,5 @@
 //! Run with `zig build run-builder`.
-//! `Builder` owns generated descriptors in an arena (`structBuilder`,
+//! `Builder` owns generated descriptors in an arena (`containerBuilder`,
 //! `blockBuilder`, `typeOf`, `reset`), escapes keywords, punctuation, and
 //! captures (`escape`, `escapeCapture`), formats wide typed literals
 //! (`bigUintDecimal`, `bigUintHex`, `int`, `string`, `char`, `boolean`,
@@ -40,28 +40,31 @@ pub fn main(init: std.process.Init) !void {
     var builder = zast.Builder.init(init.gpa);
     defer builder.deinit();
 
-    var literals = builder.structBuilder(.{});
+    var literals = builder.containerBuilder(.{ .@"struct" = .{} }, null);
     try literals.field("const", Expr.ident("bool"), true, .{});
     try literals.field("lane-id", Expr.ident("u8"), 0, .{});
-    try literals.pubConst(
+    try literals.constDecl(
+        .public,
         "prime",
         Expr.ident("u64"),
         try builder.uintHex(@as(u64, 0xffffffff00000001)),
     );
-    try literals.pubConst(
+    try literals.constDecl(
+        .public,
         "decimal_wide",
         Expr.ident("u256"),
         try builder.bigUintDecimal("123456789012345678901234567890"),
     );
-    try literals.pubConst(
+    try literals.constDecl(
+        .public,
         "wide",
         Expr.ident("u256"),
         try builder.bigUintHex("100000000000000000000000000000001"),
     );
-    try literals.pubConst("min_signed", Expr.ident("i64"), std.math.minInt(i64));
+    try literals.constDecl(.public, "min_signed", Expr.ident("i64"), std.math.minInt(i64));
     const label_val = try builder.string("line1\nline2");
-    try literals.pubConst("label", try builder.typeOf([]const u8), label_val);
-    try literals.pubConst("separator", Expr.ident("u8"), try builder.char('\n'));
+    try literals.constDecl(.public, "label", try builder.typeOf([]const u8), label_val);
+    try literals.constDecl(.public, "separator", Expr.ident("u8"), try builder.char('\n'));
     try support.printDeclaration(init, try literals.finish(), "Literals", .public);
 
     // Release the previous arena and `NameScope` before building the next declaration.

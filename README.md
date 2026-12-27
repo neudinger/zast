@@ -339,11 +339,11 @@ directly with borrowed descriptors without `Builder`.
 
 Use `Builder` when constructing AST descriptions dynamically in loops. It owns
 copied descriptors in an arena via concrete `create`, `make`, `expr`, `stmt`,
-scoped `blockBuilder`/`structBuilder`/`enumBuilder`/`unionBuilder` cursors,
+scoped `blockBuilder`/`containerBuilder` cursors,
 high-frequency combinators (`ptr`, `slice`, `array`, `opt`, `binary`, `unary`,
 `field`, `index`, `deref`, `call`, `builtinCall`, `callField`, `path`,
 `foldBinary`, `structInit`, `arrayInit`, `stmtDecl`, `stmtAssign`,
-`stmtOpAssign`, `stmtReturn`, `body`, `param`, `func`), comptime `typeOf`,
+`stmtOpAssign`, `stmtReturn`, `body`, `param`, `decl`, `func`), comptime `typeOf`,
 `reset`, and leaf helpers (`float`, `int`, `uint`, `bigUint*`, `string`,
 `char`), escapes keywords, punctuation, and captures via `escape`/`escapeCapture`,
 and generates deterministic collision-free names via `NameScope` (`reserveName`,
@@ -395,7 +395,7 @@ statements, and `orelse break :label` via `Builder`.
 Emit explicit `packed struct(u32)` backing integers alongside `inline`,
 `noinline`, `export`, bare `extern`, and `extern "c"` functions, `noalias`
 parameters, inferred error sets (`!T`), `align(16)`, and `callconv(.c)` on both
-declarations and function pointer types via `Builder.structBuilder`,
+declarations and function pointer types via `Builder.containerBuilder`,
 `Builder.blockBuilder`, `Builder.typeOf`, `Builder.ptr`, and `Builder.func`.
 
 ## 28. Doc comments, tests, and literal expressions
@@ -420,7 +420,7 @@ Combine `Field` `comptime` and `align(expr)` qualifiers, pointer `addrspace(...)
 `Declaration` `export`/`extern "c"`/`threadlocal`/`align`/`addrspace`/`linksection`
 layouts (global and local aligned bindings), and `FunctionDeclaration` variadic
 (`...`), `addrspace(...)`, `linksection(...)`, and `doc_comment` clauses via
-`Builder` (`structBuilder`, `blockBuilder`, `typeOf`, `ptr`, and `func`).
+`Builder` (`containerBuilder`, `blockBuilder`, `typeOf`, `ptr`, `decl`, and `func`).
 
 ## Complete runner
 
