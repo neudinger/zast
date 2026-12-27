@@ -48,83 +48,56 @@ pub fn main(init: std.process.Init) !void {
     const err_word = Expr.typeOf(anyerror!u32);
     const out_deref = try bld.deref(Expr.ident("out"));
     const step = Expr.identPtr("step");
-    const slot = Expr.identPtr("slot");
 
     const size_of_word = try bld.builtinCall("@sizeOf", .{Expr.ident("u32")});
     const compile_err = try bld.builtinCall("@compileError", .{Expr.str("expected 32-bit word")});
     var step_blk = bld.blockBuilder("step_blk");
-    const raw_val = try step_blk.let("raw", Expr{ .@"catch" = .{
-        .left = step,
-        .capture = "err",
-        .right = try bld.expr(.@"return", Expr.identPtr("err")),
-    } });
-    const step_brk: zast.Block.Jump = .{
-        .label = "step_blk",
-        .value = (try bld.binary(.add_wrap, raw_val, 1)).*,
-    };
-    try step_blk.append(.{ .expression = .{ .@"break" = &step_brk } });
-    const step_block = try bld.expr(.block, &(try step_blk.finish()));
+    const raw_val = try step_blk.let(
+        "raw",
+        try bld.catchExpr(step, "err", try bld.expr(.@"return", Expr.identPtr("err"))),
+    );
+    try step_blk.breakStmt("step_blk", try bld.binary(.add_wrap, raw_val, 1));
     const lane_word = try bld.builtinCall("@as", .{ Expr.ident("u32"), Expr.ident("lane") });
 
     var body = bld.blockBuilder(null);
-    try body.append(try bld.stmt(.@"comptime", try bld.body(.{try bld.stmt(.@"if", &.{
-        .condition = try bld.binary(.bang_equal, size_of_word, 4),
-        .then_body = try bld.body(compile_err),
-    })})));
-    try body.append(try bld.stmtDecl(
-        .constant,
+    try body.comptimeStmt(.{try bld.stmtIf(
+        try bld.binary(.bang_equal, size_of_word, 4),
+        compile_err,
+        null,
+        .{},
+    )});
+    const word_bytes = try body.letTyped(
         "word_bytes",
         Expr.ident("u32"),
-        Expr{ .@"comptime" = size_of_word },
-    ));
-    const base = try body.let(
-        "base",
-        try bld.binary(.@"orelse", Expr.ident("seed"), Expr.ident("word_bytes")),
+        try bld.comptimeExpr(size_of_word),
     );
-    const backup = try body.let("backup", Expr{ .@"catch" = .{
-        .left = step,
-        .right = Expr.intPtr(1),
-    } });
-    try body.append(.{
-        .@"defer" = try bld.body(try bld.stmtAssign(try bld.index(out_deref, 3), base)),
-    });
-    try body.append(.{ .@"errdefer" = try bld.body(.{
+    const base = try body.let("base", try bld.orelseExpr(Expr.ident("seed"), word_bytes));
+    const backup = try body.let("backup", try bld.catchExpr(step, null, 1));
+    try body.deferStmt(try bld.stmtAssign(try bld.index(out_deref, 3), base));
+    try body.errdeferStmt(.{
         try bld.stmtAssign(try bld.index(out_deref, 0), 0),
         try bld.stmtAssign(try bld.index(out_deref, 1), 0),
-    }) });
-    const delta = try body.let("delta", step_block);
-    try body.append(.{ .declaration = .{
-        .name = "slot",
-        .kind = .variable,
-        .is_comptime = true,
-        .type_expression = Expr.identPtr("usize"),
-        .value = Expr.intPtr(0),
-    } });
-    try body.append(try bld.stmt(.@"for", &.{
-        .is_inline = true,
-        .inputs = &.{.{ .range = .{ .start = Expr.int(0), .end = Expr.int(4) } }},
-        .captures = &.{.{ .name = "lane" }},
-        .body = try bld.body(.{
-            try bld.stmtOpAssign(
-                .add_wrap,
-                try bld.index(out_deref, slot),
-                try bld.binary(.add_wrap, delta, lane_word),
-            ),
-            try bld.stmtOpAssign(.add, slot, 1),
-        }),
-    }));
+    });
+    const delta = try body.let("delta", try bld.blockExpr(&step_blk));
+    const slot = try body.localDecl(
+        .variable,
+        "slot",
+        Expr.ident("usize"),
+        0,
+        .{ .is_comptime = true },
+    );
+    try body.forStmt(.{try bld.forRange(0, 4)}, &.{.{ .name = "lane" }}, .{
+        try bld.stmtOpAssign(
+            .add_wrap,
+            try bld.index(out_deref, slot),
+            try bld.binary(.add_wrap, delta, lane_word),
+        ),
+        try bld.stmtOpAssign(.add, slot, 1),
+    }, .{ .is_inline = true });
     const lane_index = try body.varDecl("lane_index", Expr.ident("usize"), 0);
-    try body.append(try bld.stmt(.@"while", &.{
-        .condition = try bld.binary(.less_than, lane_index, 4),
-        .continue_expression = &.{ .assignment = .{
-            .operator = .add,
-            .target = lane_index.*,
-            .value = Expr.int(1),
-        } },
-        .body = try bld.body(.{
-            try bld.stmtOpAssign(.bit_or, try bld.index(out_deref, lane_index), backup),
-        }),
-    }));
+    try body.whileStmt(try bld.binary(.less_than, lane_index, 4), .{
+        try bld.stmtOpAssign(.bit_or, try bld.index(out_deref, lane_index), backup),
+    }, .{ .continue_expression = try bld.contOpAssign(.add, lane_index, 1) });
     try body.ret(try bld.foldBinary(.add_wrap, .{ base, delta, try bld.index(out_deref, 2) }));
 
     const eval_opcode = try bld.func(&.{

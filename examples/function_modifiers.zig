@@ -56,15 +56,10 @@ pub fn main(init: std.process.Init) !void {
     const src_lane = try bld.index(try bld.deref(Expr.ident("src")), Expr.ident("lane"));
     var add_body = bld.blockBuilder(null);
     const total = try add_body.varDecl("total", elem_ty, 0);
-    try add_body.append(try bld.stmt(.@"for", &.{
-        .is_inline = true,
-        .inputs = &.{.{ .range = .{ .start = Expr.int(0), .end = Expr.int(4) } }},
-        .captures = &.{.{ .name = "lane" }},
-        .body = try bld.body(.{
-            try bld.stmtOpAssign(.add_wrap, dst_lane, src_lane),
-            try bld.stmtOpAssign(.add_wrap, total, dst_lane),
-        }),
-    }));
+    try add_body.forStmt(.{try bld.forRange(0, 4)}, &.{.{ .name = "lane" }}, .{
+        try bld.stmtOpAssign(.add_wrap, dst_lane, src_lane),
+        try bld.stmtOpAssign(.add_wrap, total, dst_lane),
+    }, .{ .is_inline = true });
     try add_body.ret(total);
 
     const header_len = try bld.field(Expr.ident("header"), "length");
@@ -87,7 +82,7 @@ pub fn main(init: std.process.Init) !void {
             try bld.param("state", Expr.ident("u32"), .{}),
             try bld.param("byte", Expr.ident("u8"), .{}),
         }, Expr.ident("u32"), &.{}, .{
-            .modifier = .{ .@"extern" = Expr.str("c").string_literal },
+            .modifier = .{ .@"extern" = try bld.externLib("c") },
             .calling_convention = c_callconv,
         }), "crc32Step", .public },
         .{ fence_fn, "platformFence", .private },

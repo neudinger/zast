@@ -16,10 +16,10 @@ comptime {
 }
 
 const doc_files = [_][]const u8{
-    "AstContext.zig", "Block.zig",               "Builder.zig",     "ChildNodes.zig",
-    "Container.zig",  "ControlFlow.zig",         "Declaration.zig", "Expression.zig",
-    "Field.zig",      "FunctionDeclaration.zig", "Identifier.zig",  "Literal.zig",
-    "Validation.zig", "errors.zig",              "root.zig",
+    "AstContext.zig", "Block.zig",       "Builder.zig",             "ChildNodes.zig",
+    "Container.zig",  "ControlFlow.zig", "Declaration.zig",         "Expression.zig",
+    "Field.zig",      "FileBuilder.zig", "FunctionDeclaration.zig", "Identifier.zig",
+    "Literal.zig",    "Validation.zig",  "errors.zig",              "root.zig",
 };
 
 const simple_example_slugs = [_][]const u8{

@@ -415,7 +415,7 @@ pub fn emitRoot(
                 context.tokens.items(.tag),
                 &.{.container_doc_comment},
             ) != null;
-            const doc_err: ?anyerror = if (context.declarations.items.len != 0 or has_non_doc)
+            const doc_err: ?errors.Error = if (context.declarations.items.len != 0 or has_non_doc)
                 error.InvalidLifecycle
             else if (doc_bytes.len > base_opts.max_emitted_bytes)
                 error.ByteBudgetExceeded

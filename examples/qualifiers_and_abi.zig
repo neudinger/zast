@@ -38,7 +38,7 @@ pub fn main(init: std.process.Init) !void {
     defer bld.deinit();
 
     const generic_space = Expr.tagPtr("generic");
-    const c_lib = Expr.str("c").string_literal;
+    const c_lib = try bld.externLib("c");
     const word_ty = Expr.ident("u32");
 
     var frame = bld.containerBuilder(.{ .@"struct" = .{} }, null);
@@ -52,14 +52,15 @@ pub fn main(init: std.process.Init) !void {
     });
 
     var step_body = bld.blockBuilder(null);
-    try step_body.append(.{ .declaration = .{
-        .name = "scratch",
-        .kind = .variable,
-        .alignment = Expr.intPtr(8),
-        .value = try bld.deref(Expr.ident("ptr")),
-    } });
-    try step_body.opAssign(.add_wrap, Expr.ident("scratch"), 1);
-    try step_body.ret(Expr.ident("scratch"));
+    const scratch = try step_body.localDecl(
+        .variable,
+        "scratch",
+        null,
+        try bld.deref(Expr.ident("ptr")),
+        .{ .alignment = Expr.intPtr(8) },
+    );
+    try step_body.opAssign(.add_wrap, scratch, 1);
+    try step_body.ret(scratch);
 
     const generic_ptr_ty = try bld.ptr(word_ty, .{ .@"addrspace" = generic_space });
     const generic_fn_ty = try bld.ptr(Expr.typeOf(fn (u32) callconv(.c) u32), .{

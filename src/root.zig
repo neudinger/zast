@@ -59,6 +59,7 @@
 //! | `Identifier` | Safe identifier escaping, validation, and deterministic `NameScope` |
 //! | `Literal` | Wide/signed int, `float`, bigint, string, char, and primitive literal helpers |
 //! | `Builder` | Arena-backed facade: combinators, scoped builders, `typeOf`, `create`/`make` |
+//! | `FileBuilder` | Optional single-file facade unifying `Builder`, `AstContext`, and imports |
 //! | `Validation` | Preflight `O(|V| + |E|)` DAG validation, `Diagnostics`, & AST invariants |
 //! | `Diagnostics` | Re-export of `Validation.Diagnostics` (codes, graph paths, formatted errors) |
 //! | `AstContext` | Unmanaged token, source, node, and extra-data storage for one file |
@@ -142,6 +143,8 @@ pub const Literal = @import("Literal.zig");
 /// Optional arena-backed owning facade with combinators, scoped builders, `typeOf`,
 /// and concrete `expr`/`stmt`/`create`/`make`.
 pub const Builder = @import("Builder.zig");
+/// Optional single-file facade unifying `Builder`, `AstContext`, and deduplicated imports.
+pub const FileBuilder = @import("FileBuilder.zig");
 /// Preflight `O(|V| + |E|)` descriptor-graph validator, `Diagnostics`, and AST invariants.
 pub const Validation = @import("Validation.zig");
 /// Structured validation diagnostic codes, graph paths, and owned formatted diagnostics

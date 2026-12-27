@@ -952,14 +952,15 @@ pub fn mixLanes(values: *const [3]u64, seed: ?u64) u64 {
 ```
 
 Run with `zig build run-builder`. `Builder` is an optional arena-backed facade
-that constructs ordinary `zast` descriptors emitted through `AstContext`. This
-example combines `containerBuilder`, `blockBuilder` (with SSA-returning `varDecl`
-and `letFresh`), `typeOf`, combinators (`index`, `binary`, `unary`, `stmtAssign`,
-`body`, `param`, `func`), `reset`, keyword/punctuation/capture escaping
-(`escape`, `escapeCapture`), wide decimal/hex, signed `minInt`, string, char,
-and `undefined` literals (`Literal`), deterministic collision-free temporary
-names (`NameScope` via `reserveName`/`freshName`), and shared DAG expression
-reuse (`values[0]`) inside a dynamic loop.
+that constructs ordinary `zast` descriptors emitted through `AstContext` (or
+together with `AstContext` via `FileBuilder`). This example combines
+`containerBuilder`, `blockBuilder` (with SSA-returning `varDecl`, `letFresh`,
+and `ifStmt`), `typeOf`, combinators (`index`, `binary`, `unary`, `stmtAssign`,
+`param`, `func`), `reset`, keyword/punctuation/capture escaping (`escape`,
+`escapeCapture`), wide decimal/hex, signed `minInt`, string, char, and
+`undefined` literals (`Literal`), deterministic collision-free temporary names
+(`NameScope` via `reserveName`/`freshName`), and shared DAG expression reuse
+(`values[0]`) inside a dynamic loop.
 
 ## 24. Preflight validation and diagnostics
 
@@ -1096,12 +1097,12 @@ pub fn scanRows(rows: []const []const ?u32, threshold: u32) ?u32 {
 
 Run with `zig build run-switch-and-labels`. Covers labeled `switch` expressions
 with multi-item prongs, inclusive ranges, value captures, and
-`continue :state_switch` (`Builder.expr(.@"continue", ...)`), `switch`
-statements with `inline` multi-item prongs, pointer captures (`|*amount|`), and
-`inline else =>`, labeled `for` and `while` loops, labeled block statements
-(`guard_blk`), labeled `continue`/`break` expressions embedded via
-`Builder.stmt(.expression, ...)`, and `orelse break :col_loop`
-(`Builder.expr(.@"break", ...)`).
+`continue :state_switch` (`Builder.switchBuilder` and `Builder.continueExpr`),
+`switch` statements with `inline` multi-item prongs, pointer captures
+(`|*amount|`), and `inline else =>`, labeled `for` and `while` loops
+(`BlockBuilder.forStmt`/`whileStmt`), labeled block statements (`guard_blk`),
+labeled `continue`/`break` statements (`stmtBreak`/`breakStmt`), and
+`orelse break :col_loop` (`Builder.orelseExpr` + `Builder.breakExpr`).
 
 ## 27. Function modifiers and packed struct backing
 

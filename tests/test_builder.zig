@@ -1963,3 +1963,318 @@ test "Builder deinit is idempotent, foldBinary checks empty slices, and body acc
         bld.make(Ctrl.Capture, .{ .name = "_", .by_pointer = true }),
     );
 }
+
+test "Builder type, postfix, structInit, control-flow, SwitchBuilder, and Container helpers" {
+    const alloc = testing.allocator;
+    var bld = Builder.init(alloc);
+    defer bld.deinit();
+
+    // 1. Type combinators + toExpr(*const Container / *const FunctionDeclaration).
+    const many_ty = try bld.manyPtr(u8_ty, .{
+        .is_const = true,
+        .is_volatile = true,
+        .sentinel = Expr.intPtr(0),
+        .alignment = Expr.intPtr(4),
+    });
+    const c_ptr_ty = try bld.cPtr(u8_ty, .{ .is_const = true });
+    const slice_ty = try bld.slice(u32_ty, .{
+        .is_const = true,
+        .is_allowzero = true,
+        .alignment = Expr.intPtr(8),
+        .@"addrspace" = Expr.tagPtr("generic"),
+        .sentinel = Expr.intPtr(0),
+    });
+    const arr_sent = try bld.arraySentinel(4, 0, u8_ty);
+    const err_set = try bld.errSet(&.{ "Bad", "const" });
+    const empty_err = try bld.errSet(&.{});
+    const err_union = try bld.errUnion(err_set, slice_ty);
+    const cb_ty = try bld.fnType(
+        &.{try bld.param(null, u32_ty, .{})},
+        null,
+        .{ .is_var_args = true, .calling_convention = Expr.tagPtr("c") },
+    );
+
+    var inner_rec = bld.containerBuilder(.{ .@"struct" = .{} }, null);
+    try inner_rec.field("value", u32_ty, 0, .{});
+    const inner_ptr = try inner_rec.finish();
+    const fn_ptr = try bld.func(&.{}, u32_ty, &.{}, .{});
+
+    var types_cont = bld.containerBuilder(.{ .@"struct" = .{} }, "Type showcase.");
+    try types_cont.constDecl(.public, "Many", null, many_ty);
+    try types_cont.constDecl(.public, "CPtr", null, c_ptr_ty);
+    try types_cont.constDecl(.public, "ErrUnion", null, err_union);
+    try types_cont.constDecl(.public, "EmptyErr", null, empty_err);
+    try types_cont.constDecl(.public, "ArrSent", null, arr_sent);
+    try types_cont.constDecl(.public, "Cb", null, cb_ty);
+    try types_cont.decl(.public, "Inner", null, inner_ptr, .{ .doc_comment = "Nested struct." });
+    try types_cont.constDecl(.public, "FnSig", null, fn_ptr);
+    try types_cont.varDecl(.private, "counter", u32_ty, 0);
+    try types_cont.testDecl("inner check", .{try bld.stmtExpr(try bld.thisExpr())});
+    try types_cont.testDeclIdent("Inner", .{try bld.stmtReturn(null)});
+    try helpers.expectRenderedNamed(
+        try types_cont.finish(),
+        "Types",
+        .public,
+        "pub const Types = struct {\n" ++
+            "    //! Type showcase.\n" ++
+            "    pub const Many = [*:0]align(4) const volatile u8;\n" ++
+            "    pub const CPtr = [*c]const u8;\n" ++
+            "    pub const ErrUnion = error{ Bad, @\"const\" }!" ++
+            "[:0]align(8) addrspace(.generic) allowzero const u32;\n" ++
+            "    pub const EmptyErr = error{};\n" ++
+            "    pub const ArrSent = [4:0]u8;\n" ++
+            "    pub const Cb = fn (u32, ...) callconv(.c) void;\n" ++
+            "    /// Nested struct.\n" ++
+            "    pub const Inner = struct {\n" ++
+            "        value: u32 = 0,\n" ++
+            "    };\n" ++
+            "    pub const FnSig = fn () u32;\n" ++
+            "    var counter: u32 = 0;\n" ++
+            "    test \"inner check\" {\n" ++
+            "        @This();\n" ++
+            "    }\n" ++
+            "    test Inner {\n" ++
+            "        return;\n" ++
+            "    }\n" ++
+            "};",
+    );
+
+    // 2. Postfix (unwrap, subslice, fieldPath), ergonomic structInit (anonymous, pairs, empty).
+    const base = Expr.ident("items");
+    const chained = try bld.fieldPath(try bld.unwrap(base), &.{ "meta", "len" });
+    const same_base = try bld.fieldPath(base, &.{});
+    try testing.expectEqualStrings("items", same_base.identifier);
+    const anon_init = try bld.structInit(null, .{
+        .flag = true,
+        .count = chained,
+        .sub = try bld.subslice(base, 0, 2, 0),
+        .open = try bld.subslice(base, 1, null, null),
+        .empty = try bld.structInit(null, .{}, .{}),
+    }, .{ .trailing_comma = true });
+    const pair_init = try bld.structInit(Expr.ident("Cfg"), .{
+        .{ "a-b", 1 },
+        .{ "const", try bld.errorVal("const") },
+    }, .{});
+    const init_arr = try bld.arrayInit(null, .{ anon_init, pair_init }, .{
+        .trailing_comma = true,
+    });
+    const init_decl = try bld.decl(null, init_arr, .{});
+    try helpers.expectRenderedNamed(init_decl, "inits", .public,
+        \\pub const inits = .{
+        \\    .{
+        \\        .flag = true,
+        \\        .count = items.?.meta.len,
+        \\        .sub = items[0..2 :0],
+        \\        .open = items[1..],
+        \\        .empty = .{},
+        \\    },
+        \\    Cfg{ .@"a-b" = 1, .@"const" = error.@"const" },
+        \\};
+    );
+
+    // 3. Control-flow combinators, BlockBuilder, SwitchBuilder + post-finish UAF isolation.
+    var sw_bld = try bld.switchBuilder(null, Expr.ident("tag"));
+    try sw_bld.case(0, 10);
+    const val_plus_one = try bld.binary(.add, Expr.ident("val"), 1);
+    try sw_bld.caseRange(1, 3, try bld.cap("val", false), val_plus_one, .{});
+    try sw_bld.caseItems(.{ 4, try bld.switchRange(5, 6) }, null, 20, .{ .is_inline = true });
+    try sw_bld.elseCase(Builder.unreachableExpr());
+    const frozen_sw = try sw_bld.finish();
+    for (0..8) |extra_idx| try sw_bld.case(extra_idx + 10, extra_idx);
+    sw_bld.prongs.items[0].capture = .{ .name = "bad id" };
+
+    var inner_blk = bld.blockBuilder("inner_blk");
+    try inner_blk.breakStmt("inner_blk", 7);
+    const blk_val: Block = .{ .statements = &.{try bld.stmtAssign(Expr.ident("idx"), 2)} };
+    const ptr_blk_body = try bld.body(&blk_val);
+    try testing.expect(ptr_blk_body == .block);
+
+    var body_bld = bld.blockBuilder(null);
+    const num = try body_bld.letTyped("num", u32_ty, try bld.ifExpr(
+        Expr.ident("flag"),
+        try bld.tryExpr(Expr.ident("fallible")),
+        try bld.catchExpr(Expr.ident("fallible"), "err", Expr.ident("err")),
+        .{ .payload_capture = try bld.cap("val", false), .else_capture = "none" },
+    ));
+    const idx = try body_bld.localDecl(
+        .variable,
+        "idx",
+        usize_ty,
+        0,
+        .{ .alignment = Expr.intPtr(4) },
+    );
+    try body_bld.whileStmt(
+        try bld.binary(.less_than, idx, num),
+        .{try bld.stmtContinue(null, null)},
+        .{
+            .continue_expression = try bld.contAssign(idx, try bld.binary(.add, idx, 1)),
+            .else_body = try bld.body(try bld.stmtAssign(idx, 0)),
+        },
+    );
+    try body_bld.forStmt(
+        .{ try bld.forExpr(base), try bld.forRange(0, null) },
+        &.{ try bld.cap("elem", true), try bld.cap("_", false) },
+        .{try bld.stmtExpr(frozen_sw)},
+        .{ .else_body = try bld.body(try bld.stmtAssign(idx, 1)) },
+    );
+    try body_bld.blockStmt(&inner_blk);
+    try body_bld.retVoid();
+
+    const cf_fn = try bld.func(&.{}, null, &body_bld, .{});
+    try helpers.expectRenderedNamed(cf_fn, "runAll", .public,
+        \\pub fn runAll() void {
+        \\    const num: u32 = if (flag) |val| try fallible else |none| fallible catch |err| err;
+        \\    var idx: usize align(4) = 0;
+        \\    while (idx < num) : (idx = idx + 1) {
+        \\        continue;
+        \\    } else idx = 0;
+        \\    for (items, 0..) |*elem, _| {
+        \\        switch (tag) {
+        \\            0 => 10,
+        \\            1...3 => |val| val + 1,
+        \\            inline 4, 5...6 => 20,
+        \\            else => unreachable,
+        \\        }
+        \\    } else idx = 1;
+        \\    inner_blk: {
+        \\        break :inner_blk 7;
+        \\    }
+        \\    return;
+        \\}
+    );
+
+    // 4. Error paths on new Builder helpers (including eager structural pre-checks).
+    try testing.expectError(error.InvalidLiteral, bld.externLib(""));
+    try testing.expectError(error.InvalidLiteral, bld.externLib("a\x00b"));
+    try testing.expectError(error.InvalidLiteral, bld.importExpr(""));
+    try testing.expectError(error.InvalidLiteral, bld.importExpr("a\x00b"));
+    try testing.expectError(error.InvalidLiteral, bld.testDecl("", &.{}));
+    try testing.expectError(error.InvalidLiteral, bld.testDecl("a\x00b", &.{}));
+    var labeled_blk = bld.blockBuilder("bad_lbl");
+    try testing.expectError(error.InvalidDeclaration, bld.testDecl(null, &labeled_blk));
+    try testing.expectError(
+        error.InvalidComptimeDeclaration,
+        bld.stmtDeclWithOptions(.constant, "x", u32_ty, 1, .{ .is_comptime = true }),
+    );
+    try testing.expectError(error.InvalidIdentifier, bld.cap("_", true));
+    try testing.expectError(
+        error.InvalidDeclaration,
+        bld.stmtIf(Expr.ident("cond"), 1, null, .{ .else_capture = "err" }),
+    );
+    try testing.expectError(
+        error.InvalidDeclaration,
+        bld.stmtWhile(Expr.ident("cond"), &.{}, .{ .else_capture = "err" }),
+    );
+    try testing.expectError(error.EmptyForInputs, bld.stmtFor(.{}, &.{}, &.{}, .{}));
+    try testing.expectError(
+        error.CaptureCountMismatch,
+        bld.stmtFor(.{Expr.ident("items")}, &.{}, &.{}, .{}),
+    );
+    const bad_branch = try bld.stmtDecl(.constant, "local", null, 1);
+    try testing.expectError(error.InvalidBranchStatement, bld.stmtDefer(bad_branch));
+    try testing.expectError(error.InvalidBranchStatement, bld.stmtErrdefer(bad_branch));
+    try testing.expectError(error.InvalidBranchStatement, bld.stmtComptime(bad_branch));
+    try testing.expectError(
+        error.InvalidBranchStatement,
+        bld.stmtIf(Expr.ident("cond"), bad_branch, null, .{}),
+    );
+    var err_sw = try bld.switchBuilder(null, Expr.ident("tag"));
+    try testing.expectError(error.InvalidSwitchProng, err_sw.caseItems(.{}, null, 1, .{}));
+    try testing.expectError(error.InvalidBranchStatement, err_sw.case(0, bad_branch));
+}
+
+fn fileBuilderScenario(alloc: Allocator) !void {
+    var file = try zast.FileBuilder.init(alloc);
+    defer file.deinit();
+
+    try file.comment("Generated file.");
+    try file.doc("FileBuilder test module.");
+    try file.constDecl(.public, "prior", null, 1);
+    const prior_imp = try file.importDecl("prior", "prior_mod");
+    try testing.expectEqualStrings("prior_0", prior_imp.identifier);
+    const std_mod = try file.importDecl("std", "std");
+    const std_dup = try file.importDecl("std", "std");
+    try testing.expectEqual(std_mod, std_dup);
+    const other_std = try file.importDecl("std", "other_std");
+    try testing.expectEqualStrings("std_0", other_std.identifier);
+    const raw_quoted = try file.importDecl("@\"std\"", "quoted_mod");
+    try testing.expectEqualStrings("@\"@\\\"std\\\"\"", raw_quoted.identifier);
+
+    var rec = file.builder.containerBuilder(.{ .@"struct" = .{} }, null);
+    try rec.field("count", Expr.ident("u32"), 0, .{});
+    try file.container(.public, "Record", &rec, .{ .doc_comment = "A documented record." });
+    try file.constDecl(.public, "debug", null, try file.builder.field(std_mod, "debug"));
+    try file.varDecl(.private, "hits", Expr.ident("usize"), 0);
+    var fn_body = file.builder.blockBuilder(null);
+    try fn_body.ret(try file.builder.field(other_std, "value"));
+    try file.func(.public, "getVal", &.{}, Expr.ident("u32"), &fn_body, .{});
+    try file.testDecl("smoke", .{try file.builder.stmtReturn(null)});
+    try file.testDeclIdent("Record", .{try file.builder.stmtReturn(null)});
+
+    const rendered = try file.finishRenderAlloc();
+    defer alloc.free(rendered);
+    try testing.expectEqualStrings(
+        \\// Generated file.
+        \\//! FileBuilder test module.
+        \\pub const prior = 1;
+        \\const prior_0 = @import("prior_mod");
+        \\const std = @import("std");
+        \\const std_0 = @import("other_std");
+        \\const @"@\"std\"" = @import("quoted_mod");
+        \\/// A documented record.
+        \\pub const Record = struct {
+        \\    count: u32 = 0,
+        \\};
+        \\pub const debug = std.debug;
+        \\var hits: usize = 0;
+        \\pub fn getVal() u32 {
+        \\    return std_0.value;
+        \\}
+        \\test "smoke" {
+        \\    return;
+        \\}
+        \\test Record {
+        \\    return;
+        \\}
+        \\
+    , rendered);
+    file.deinit();
+    file.deinit();
+}
+
+test "FileBuilder unifies Builder and AstContext with deduplicated imports and OOM safety" {
+    try fileBuilderScenario(testing.allocator);
+    try helpers.checkAllocationFailures(fileBuilderScenario, .{});
+
+    const alloc = testing.allocator;
+    var file = try zast.FileBuilder.init(alloc);
+    defer file.deinit();
+    try testing.expectError(error.InvalidLiteral, file.importDecl("bad", ""));
+    try testing.expectError(error.InvalidLiteral, file.importDecl("bad", "a\x00b"));
+    try testing.expect(!file.builder.scope.contains("bad"));
+
+    const bare_struct: Container = .{ .kind = .{ .@"struct" = .{} } };
+    try file.container(.public, "Empty", bare_struct, .{});
+    var owned = try file.finishOwned();
+    defer owned.deinit(alloc);
+    const rendered = try owned.renderAlloc(alloc);
+    defer alloc.free(rendered);
+    try testing.expectEqualStrings("pub const Empty = struct {};\n", rendered);
+
+    // Finalized and post-deinit calls fail closed with InvalidLifecycle and leave scope intact.
+    try testing.expectError(error.InvalidLifecycle, file.importDecl("late", "late_mod"));
+    try testing.expect(!file.builder.scope.contains("late"));
+    const bad_cont: Container = .{
+        .kind = .{ .@"struct" = .{} },
+        .members = &.{.{ .field = .{ .name = "bad id", .type_expression = u8_ty } }},
+    };
+    try testing.expectError(error.InvalidLifecycle, file.container(.public, "A", bad_cont, .{}));
+    try testing.expectError(error.InvalidLifecycle, file.container(.public, "A", &bad_cont, .{}));
+
+    file.deinit();
+    try testing.expectError(error.InvalidLifecycle, file.comment("after deinit"));
+    try testing.expectError(error.InvalidLifecycle, file.doc("after deinit"));
+    try testing.expectError(error.InvalidLifecycle, file.importDecl("x", "std"));
+    try testing.expectError(error.InvalidLifecycle, file.constDecl(.public, "x", null, 1));
+    file.deinit();
+}

@@ -465,6 +465,7 @@ pub const AstInvariants = struct {
         base: NodeTag,
         layout: ?DataField = null,
         main_tok: ?TokenTag = null,
+        prev_tok: ?TokenTag = null,
         first_kind: FirstKind = .main,
         is_member: bool = false,
         member_only: bool = false,
@@ -584,22 +585,22 @@ pub const AstInvariants = struct {
 
     fn baseMainToken(base: NodeTag) ?TokenTag {
         return switch (base) {
-            .identifier, .enum_literal => .identifier,
-            .number_literal => .number_literal,
-            .string_literal => .string_literal,
-            .char_literal => .char_literal,
+            inline .identifier, .number_literal, .string_literal, .char_literal => |tag| @field(
+                TokenTag,
+                @tagName(tag),
+            ),
+            .enum_literal => .identifier,
             .unreachable_literal => .keyword_unreachable,
             .anyframe_literal, .anyframe_type => .keyword_anyframe,
             .grouped_expression => .l_paren,
-            .@"return" => .keyword_return,
-            .@"break" => .keyword_break,
-            .@"continue" => .keyword_continue,
-            .@"defer" => .keyword_defer,
-            .@"errdefer" => .keyword_errdefer,
-            .@"comptime" => .keyword_comptime,
-            .@"try" => .keyword_try,
-            .@"catch" => .keyword_catch,
-            .@"orelse" => .keyword_orelse,
+            inline .@"return", .@"break", .@"continue", .@"defer", .@"errdefer" => |tag| @field(
+                TokenTag,
+                "keyword_" ++ @tagName(tag),
+            ),
+            inline .@"comptime", .@"try", .@"catch", .@"orelse" => |tag| @field(
+                TokenTag,
+                "keyword_" ++ @tagName(tag),
+            ),
             .@"if", .if_simple => .keyword_if,
             .@"while", .while_simple, .while_cont => .keyword_while,
             .@"for", .for_simple => .keyword_for,
@@ -673,6 +674,12 @@ pub const AstInvariants = struct {
                 .base = base,
                 .layout = layout,
                 .main_tok = baseMainToken(base),
+                .prev_tok = if (first_kind != .main_minus_1)
+                    null
+                else if (base == .asm_output or base == .asm_input)
+                    .l_bracket
+                else
+                    .period,
                 .first_kind = first_kind,
                 .is_member = is_member,
                 .member_only = member_only,
@@ -1031,6 +1038,8 @@ pub const AstInvariants = struct {
             const tok_tag = self.token_tags[tok];
             const tok_len = self.token_tags.len;
             if (meta.main_tok) |want| if (tok_tag != want) return error.InvalidAstInvariant;
+            if (meta.prev_tok) |want| if (!self.view.isTokenPrecededByTags(tok, &.{want}))
+                return error.InvalidAstInvariant;
             if (meta.is_container) {
                 if (tok_tag != .keyword_struct and tok_tag != .keyword_enum and
                     tok_tag != .keyword_union and tok_tag != .keyword_opaque)
@@ -1046,28 +1055,19 @@ pub const AstInvariants = struct {
             switch (meta.base) {
                 .@"switch" => if (tok_tag != .keyword_switch and tok_tag != .identifier)
                     return error.InvalidAstInvariant,
-                .error_value => if (tok + 2 >= tok_len) return error.InvalidAstInvariant,
+                .error_value, .asm_output, .asm_input => if (tok + 2 >= tok_len)
+                    return error.InvalidAstInvariant,
                 .error_set_decl => {
                     const lbrace, const rbrace = data.token_and_token;
                     if (lbrace >= rbrace or self.token_tags[lbrace] != .l_brace or
                         self.token_tags[rbrace] != .r_brace) return error.InvalidAstInvariant;
                 },
                 .anyframe_type => if (tok + 1 >= tok_len) return error.InvalidAstInvariant,
-                .enum_literal, .array_init_dot => {
-                    if (!self.view.isTokenPrecededByTags(tok, &.{.period}))
-                        return error.InvalidAstInvariant;
-                },
-                .asm_output, .asm_input => if (!self.view.isTokenPrecededByTags(
-                    tok,
-                    &.{.l_bracket},
-                ) or tok + 2 >= tok_len) return error.InvalidAstInvariant,
                 .builtin_call_two => if (tag == .builtin_call_two and
                     data.opt_node_and_opt_node[0] == .none and
                     data.opt_node_and_opt_node[1] == .none and tok + 2 >= tok_len)
                     return error.InvalidAstInvariant,
                 .array_init_dot_two, .struct_init_dot_two => {
-                    if (!self.view.isTokenPrecededByTags(tok, &.{.period}))
-                        return error.InvalidAstInvariant;
                     const first, const second = data.opt_node_and_opt_node;
                     if (first == .none and second == .none and tok + 1 >= tok_len)
                         return error.InvalidAstInvariant;
@@ -1076,11 +1076,7 @@ pub const AstInvariants = struct {
                         try self.expectMinTok(second, 3);
                     }
                 },
-                .struct_init_dot => {
-                    if (!self.view.isTokenPrecededByTags(tok, &.{.period}))
-                        return error.InvalidAstInvariant;
-                    try self.expectRangeMinTok(data.extra_range, 3);
-                },
+                .struct_init_dot => try self.expectRangeMinTok(data.extra_range, 3),
                 .struct_init_one => try self.expectMinTok(data.node_and_opt_node[1], 3),
                 .struct_init => {
                     const range = self.view.extraData(data.node_and_extra[1], Ast.Node.SubRange);

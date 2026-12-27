@@ -208,6 +208,27 @@ const specs = [_]struct { struct { Sig, []const u8 }, []const u8, []const u8 }{
         "_ = zast.Declaration.Local{ .name = \"x\", .modifier = .@\"export\" };",
         "no field named 'modifier' in struct 'Declaration.Local'",
     },
+    .{
+        .{ .alloc, "file_builder_container_invalid_type" },
+        "var file = try zast.FileBuilder.init(alloc);\n    " ++
+            "try file.container(.public, \"Bad\", @as(u32, 1), .{});",
+        "FileBuilder.container expects Container, *const Container, or ContainerBuilder; found u32",
+    },
+    .{
+        .{ .builder, "builder_struct_init_anon_ambiguous_string" },
+        "_ = try builder.structInit(null, .{ .name = \"raw\" }, .{});",
+        "(use Expression.ident/Builder.ident or Builder.string for strings)",
+    },
+    .{
+        .{ .builder, "builder_struct_init_pair_ambiguous_enum" },
+        "_ = try builder.structInit(null, .{.{ \"mode\", .fast }}, .{});",
+        "(use Expression.ident/Builder.ident or Builder.string for strings)",
+    },
+    .{
+        .{ .builder, "builder_c_ptr_allowzero" },
+        "_ = try builder.cPtr(zast.Expression.ident(\"u8\"), .{ .is_allowzero = true });",
+        "no field named 'is_allowzero' in struct 'Builder.CPtrOptions'",
+    },
 };
 
 pub const cases: []const Case = &cases_blk: {

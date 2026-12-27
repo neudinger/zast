@@ -78,12 +78,12 @@ pub fn main(init: std.process.Init) !void {
     var body = bld.blockBuilder(null);
     const scratch = try body.varDecl("scratch", Expr.ident("u64"), zast.Builder.undefExpr());
     const inv_cap = try bld.unary(.bit_not, try bld.identRaw(escaped_capture));
-    try body.append(try bld.stmt(.@"if", &.{
-        .condition = Expr.identPtr("seed"),
-        .payload_capture = .{ .name = escaped_capture },
-        .then_body = try bld.body(.{try bld.stmtAssign(scratch, inv_cap)}),
-        .else_branch = .{ .body = try bld.body(.{try bld.stmtAssign(scratch, first_lane)}) },
-    }));
+    try body.ifStmt(
+        Expr.ident("seed"),
+        .{try bld.stmtAssign(scratch, inv_cap)},
+        .{try bld.stmtAssign(scratch, first_lane)},
+        .{ .payload_capture = .{ .name = escaped_capture } },
+    );
 
     var running = scratch;
     for (1..3) |lane_idx| {

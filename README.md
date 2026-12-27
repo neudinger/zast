@@ -337,17 +337,25 @@ directly with borrowed descriptors without `Builder`.
 [Example guide](docs/examples.md#23-owning-builder) ·
 [Runnable example](examples/builder.zig) · [Related tests](tests/test_builder.zig)
 
-Use `Builder` when constructing AST descriptions dynamically in loops. It owns
-copied descriptors in an arena via concrete `create`, `make`, `expr`, `stmt`,
-scoped `blockBuilder`/`containerBuilder` cursors,
-high-frequency combinators (`ptr`, `slice`, `array`, `opt`, `binary`, `unary`,
-`field`, `index`, `deref`, `call`, `builtinCall`, `callField`, `path`,
-`foldBinary`, `structInit`, `arrayInit`, `stmtDecl`, `stmtAssign`,
-`stmtOpAssign`, `stmtReturn`, `body`, `param`, `decl`, `func`), comptime `typeOf`,
-`reset`, and leaf helpers (`float`, `int`, `uint`, `bigUint*`, `string`,
-`char`), escapes keywords, punctuation, and captures via `escape`/`escapeCapture`,
-and generates deterministic collision-free names via `NameScope` (`reserveName`,
-`freshName`, `identRaw`).
+Use `Builder` (or `FileBuilder`, which unifies `Builder`, `AstContext`, and
+deduplicated `@import` declarations) when constructing AST descriptions
+dynamically in loops. `Builder` owns copied descriptors in an arena via
+concrete `create`, `make`, `expr`, `stmt`, scoped `blockBuilder` /
+`containerBuilder` / `switchBuilder` cursors, type/postfix/control-flow
+combinators (`ptr`, `slice`, `manyPtr`, `cPtr`, `array`, `arraySentinel`,
+`opt`, `errSet`, `errUnion`, `fnType`, `binary`, `unary`, `field`, `fieldPath`,
+`index`, `deref`, `unwrap`, `subslice`, `call`, `builtinCall`, `callField`,
+`path`, `foldBinary`, `structInit` with anonymous structs or pairs, `arrayInit`,
+`ifExpr`, `tryExpr`, `orelseExpr`, `catchExpr`, `breakExpr`, `continueExpr`,
+`errorVal`, `unreachableExpr`, `comptimeExpr`, `blockExpr`, `importExpr`,
+`thisExpr`, `stmt*`, `body`, `cap`, `contAssign`, `contOpAssign`, `forExpr`,
+`forRange`, `param`, `decl`, `func`, `testDecl`, `externLib`), comptime
+`typeOf`, `reset`, and leaf helpers (`float`, `int`, `uint`, `bigUint*`,
+`string`, `char`). It escapes keywords, punctuation, and captures via
+`escape`/`escapeCapture` (note: `Builder.ident("u32")` escapes primitives to
+`@"u32"`; use `Expression.ident("u32")`, `Builder.identRaw("u32")`, or
+`Builder.typeOf(u32)` for primitive types) and generates deterministic
+collision-free names via `NameScope` (`reserveName`, `freshName`, `identRaw`).
 
 ## 24. Preflight validation and diagnostics
 
@@ -482,6 +490,30 @@ install all 29 binaries):
 | `zig build run-json-schema` (or `zig build run`) | [Original JSON playground](examples/json_schema/main.zig) | [Containers](tests/test_container.zig) |
 | `zig build run-flatbuf-json` | [Small FlatBuffers schema JSON example](examples/flatbuf_json/README.md) | [JSON example](tests/test_flatbuf_json.zig) |
 | `zig build run-computational-evaluator` | [Generic computational evaluator](examples/computational_evaluator.zig) | [Generated evaluator](tests/test_generated_evaluator.zig) (`zig build test-generated`) |
+
+## Integrating a `zast` generator in `build.zig`
+
+Run your host generator executable during `zig build` and expose its captured
+stdout as a target `*std.Build.Module` (the same pattern used in this repo's
+`build.zig` for `flatbuf_json` and `computational_evaluator`):
+
+```zig
+const zast_dep = b.dependency("zast", .{ .target = b.graph.host });
+const gen_exe = b.addExecutable(.{
+    .name = "my-codegen",
+    .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/codegen.zig"),
+        .target = b.graph.host,
+        .imports = &.{.{ .name = "zast", .module = zast_dep.module("zast") }},
+    }),
+});
+const gen_run = b.addRunArtifact(gen_exe);
+const generated_mod = b.createModule(.{
+    .root_source_file = gen_run.captureStdOut(.{ .basename = "generated.zig" }),
+    .target = target,
+    .optimize = optimize,
+});
+```
 
 ## Stress testing and benchmarks
 
