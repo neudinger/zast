@@ -18,6 +18,9 @@ const std = @import("std");
 const zast = @import("zast");
 const support = @import("support.zig");
 const ast = support.ast;
+const Expr = zast.Expression;
+const Param = zast.FunctionDeclaration.Parameter;
+const Stmt = zast.Block.Statement;
 
 pub fn main(init: std.process.Init) !void {
     const callback: zast.FunctionDeclaration = .{
@@ -27,33 +30,33 @@ pub fn main(init: std.process.Init) !void {
             .{ .error_set_type = &.{"Missing"} },
         ),
     };
-    const left = ast.ident("left");
+    const left = Expr.ident("left");
     const combine: zast.FunctionDeclaration = .{
         .parameters = &.{
-            ast.param("flag", ast.ident("bool")),
-            ast.param("left", ast.ident("u32")),
-            ast.param("right", ast.ident("u32")),
-            ast.param("delta", ast.ident("i32")),
+            Param.typed("flag", Expr.ident("bool")),
+            Param.typed("left", Expr.ident("u32")),
+            Param.typed("right", Expr.ident("u32")),
+            Param.typed("delta", Expr.ident("i32")),
         },
-        .return_type = ast.ident("bool"),
+        .return_type = Expr.ident("bool"),
         .body = .{ .statements = &.{
-            ast.localVal(
+            Stmt.let(
                 "scaled",
-                ast.bin(.mul_wrap, ast.bin(.add_wrap, left, ast.ident("right")), ast.int("2")),
+                ast.bin(.mul_wrap, ast.bin(.add_wrap, left, Expr.ident("right")), Expr.int(2)),
             ),
-            ast.localVal("masked", ast.bin(.bit_and, ast.unary(.bit_not, left), ast.int("15"))),
-            ast.localVal("wrapped", ast.bin(
+            Stmt.let("masked", ast.bin(.bit_and, ast.unary(.bit_not, left), Expr.int(15))),
+            Stmt.let("wrapped", ast.bin(
                 .add_wrap,
-                .{ .grouped = ast.ref(ast.unary(.negation_wrap, ast.ident("delta"))) },
-                ast.int("1"),
+                .{ .grouped = ast.ref(ast.unary(.negation_wrap, Expr.ident("delta"))) },
+                Expr.int(1),
             )),
             ast.ret(ast.bin(
                 .bool_and,
-                ast.unary(.bool_not, ast.ident("flag")),
+                ast.unary(.bool_not, Expr.ident("flag")),
                 ast.bin(
                     .bool_or,
-                    ast.bin(.greater_or_equal, ast.ident("scaled"), ast.ident("masked")),
-                    ast.bin(.equal_equal, ast.ident("wrapped"), ast.int("0")),
+                    ast.bin(.greater_or_equal, Expr.ident("scaled"), Expr.ident("masked")),
+                    ast.bin(.equal_equal, Expr.ident("wrapped"), Expr.int(0)),
                 ),
             )),
         } },

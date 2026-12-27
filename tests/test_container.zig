@@ -31,7 +31,6 @@ const dsl = @import("dsl.zig");
 const helpers = @import("helpers.zig");
 const Ast = std.zig.Ast;
 const AstContext = zast.AstContext;
-const Bld = dsl.Bld;
 const Builder = zast.Builder;
 const Container = zast.Container;
 const Decl = zast.Declaration;
@@ -343,19 +342,19 @@ test "Builder.create builds packed structs with explicit backing types" {
         "pub const PacketHeader = packed struct(u32) { version: u8, flags: u8, length: u16, };",
     );
 
-    const bld: Bld = .{ .builder = &builder };
-    const self_type = try bld.builtinCall("@This", &.{});
-    const self_low = try bld.field(try builder.ident("self"), "low");
-    const get_low = try builder.create(FnDecl, .{
-        .parameters = &.{dsl.param("self", self_type.*)},
-        .return_type = word_ty.*,
-        .body = .{ .statements = &.{try bld.retStmt(self_low)} },
-    });
-    const wide_with_method = try builder.create(Container, dsl.packedStruct(wide_ty.*, &.{
-        fieldMem("low", word_ty.*, null),
-        fieldMem("high", word_ty.*, null),
-        dsl.fnMem("getLow", get_low, .public),
-    }));
+    const self_type = try builder.builtinCall("@This", .{});
+    const self_low = try builder.field(Expr.ident("self"), "low");
+    var wide_builder = builder.structBuilder(.{ .layout = .@"packed", .backing_type = wide_ty.* });
+    try wide_builder.field("low", word_ty, null, .{});
+    try wide_builder.field("high", word_ty, null, .{});
+    try wide_builder.pubMethod(
+        "getLow",
+        &.{try builder.param("self", self_type, .{})},
+        word_ty,
+        .{try builder.stmtReturn(self_low)},
+        .{},
+    );
+    const wide_with_method = try wide_builder.finish();
     try expectOwnedTagged(
         wide_with_method,
         "SplitWord",

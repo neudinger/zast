@@ -26,52 +26,54 @@ const std = @import("std");
 const zast = @import("zast");
 const support = @import("support.zig");
 const ast = support.ast;
+const Expr = zast.Expression;
+const Param = zast.FunctionDeclaration.Parameter;
+const Stmt = zast.Block.Statement;
 
 /// Build the checked AST containing `evaluateTransition` and `evaluateGenericBatch`.
 ///
 /// The caller owns the returned `OwnedAst` and releases it with `deinit(allocator)`.
 pub fn buildAst(allocator: std.mem.Allocator) !zast.AstContext.OwnedAst {
     // Borrowed child descriptors remain on the stack until both emissions complete.
-    const field = ast.ident("Field");
-    const zero = ast.int("0");
-    const one = ast.int("1");
-    const row_array: zast.Expression = .{
-        .array_type = .{ .length = ast.ref(ast.int("9")), .child_type = ast.ref(field) },
+    const field = Expr.ident("Field");
+    const field_ptr = Expr.identPtr("Field");
+    const zero = Expr.int(0);
+    const one = Expr.int(1);
+    const row_array: Expr = .{
+        .array_type = .{ .length = Expr.intPtr(9), .child_type = field_ptr },
     };
-    const next_array: zast.Expression = .{
-        .array_type = .{ .length = ast.ref(one), .child_type = ast.ref(field) },
+    const next_array: Expr = .{
+        .array_type = .{ .length = Expr.intPtr(1), .child_type = field_ptr },
     };
-    const next_idx = ast.bin(.add, ast.ident("index"), one);
-    const bit = ast.ident("bit");
-    const state = ast.ident("state");
-    const field_param = ast.qualParam("Field", .@"comptime", ast.ident("type"));
+    const next_idx = ast.bin(.add, Expr.ident("index"), one);
+    const bit = Expr.ident("bit");
+    const state = Expr.ident("state");
+    const field_param = Param.comptimeTyped("Field", Expr.ident("type"));
     const evaluate_transition: zast.FunctionDeclaration = .{
         .parameters = &.{
             field_param,
-            ast.param("current", ast.ptr(row_array, true)),
-            ast.param("next", ast.ptr(next_array, true)),
-            ast.param("constraints", ast.ptr(row_array, false)),
+            Param.typed("current", Expr.constPtrTo(ast.ref(row_array))),
+            Param.typed("next", Expr.constPtrTo(ast.ref(next_array))),
+            Param.typed("constraints", Expr.ptrTo(ast.ref(row_array))),
         },
         .body = .{ .statements = &.{
-            ast.localVal("state", ast.index(ast.ident("current"), zero)),
-            ast.localVal("next_value", ast.index(ast.ident("next"), zero)),
-            ast.assign(
-                null,
-                ast.index(ast.ident("constraints"), zero),
+            Stmt.let("state", ast.index(Expr.ident("current"), zero)),
+            Stmt.let("next_value", ast.index(Expr.ident("next"), zero)),
+            Stmt.assign(
+                ast.index(Expr.ident("constraints"), zero),
                 ast.methodCall(field, "sub", &.{
-                    ast.ident("next_value"),
+                    Expr.ident("next_value"),
                     ast.methodCall(field, "mul", &.{ state, state }),
                 }),
             ),
             .{ .@"for" = .{
                 .is_inline = true,
-                .inputs = &.{.{ .range = .{ .start = zero, .end = ast.int("8") } }},
+                .inputs = &.{.{ .range = .{ .start = zero, .end = Expr.int(8) } }},
                 .captures = &.{.{ .name = "index" }},
                 .body = ast.block(&.{
-                    ast.localVal("bit", ast.index(ast.ident("current"), next_idx)),
-                    ast.assign(
-                        null,
-                        ast.index(ast.ident("constraints"), next_idx),
+                    Stmt.let("bit", ast.index(Expr.ident("current"), next_idx)),
+                    Stmt.assign(
+                        ast.index(Expr.ident("constraints"), next_idx),
                         ast.methodCall(field, "mul", &.{
                             bit,
                             ast.methodCall(field, "sub", &.{ bit, ast.field(field, "one") }),
@@ -82,28 +84,28 @@ pub fn buildAst(allocator: std.mem.Allocator) !zast.AstContext.OwnedAst {
         } },
     };
 
-    const reader = ast.ident("reader");
-    const sample = ast.ident("sample");
+    const reader = Expr.ident("reader");
+    const sample = Expr.ident("sample");
     const batch_diff = ast.methodCall(field, "sub", &.{
         sample,
-        ast.methodCall(reader, "get", &.{ast.bin(.sub, ast.ident("index"), one)}),
+        ast.methodCall(reader, "get", &.{ast.bin(.sub, Expr.ident("index"), one)}),
     });
     const evaluate_generic_batch: zast.FunctionDeclaration = .{
         .parameters = &.{
             field_param,
-            .{ .name = "reader", .type_spec = .@"anytype" },
-            ast.param("output", ast.sliceOf(field, false, null)),
+            Param.anytypeParam("reader"),
+            Param.typed("output", Expr.sliceOf(field_ptr)),
         },
         .body = .{ .statements = &.{.{ .@"for" = .{
             .inputs = &.{
-                .{ .expression = ast.ident("output") },
+                .{ .expression = Expr.ident("output") },
                 .{ .range = .{ .start = zero, .end = null } },
             },
             .captures = &.{ .{ .name = "slot", .by_pointer = true }, .{ .name = "index" } },
             .body = ast.block(&.{
-                ast.localVal("sample", ast.methodCall(reader, "get", &.{ast.ident("index")})),
-                ast.assign(null, ast.deref(ast.ident("slot")), .{ .@"if" = &.{
-                    .condition = ast.ref(ast.bin(.equal_equal, ast.ident("index"), zero)),
+                Stmt.let("sample", ast.methodCall(reader, "get", &.{Expr.ident("index")})),
+                Stmt.assign(ast.deref(Expr.ident("slot")), .{ .@"if" = &.{
+                    .condition = ast.ref(ast.bin(.equal_equal, Expr.ident("index"), zero)),
                     .then_expression = ast.ref(sample),
                     .else_expression = ast.ref(batch_diff),
                 } }),

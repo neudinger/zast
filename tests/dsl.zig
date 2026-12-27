@@ -1,5 +1,4 @@
-//! Shared compile-time descriptor constructors and concrete `Builder` shorthands
-//! for component tests (`test_*.zig`).
+//! Shared compile-time descriptor constructors for component tests (`test_*.zig`).
 //!
 //! Eliminates repetitive `&.{ ... }` pointer-boxing and nested union scaffolding
 //! across parser-differential and compiled-smoke tests while producing ordinary
@@ -7,7 +6,6 @@
 
 const zast = @import("zast");
 const Block = zast.Block;
-const Builder = zast.Builder;
 const Container = zast.Container;
 const ControlFlow = zast.ControlFlow;
 const Declaration = zast.Declaration;
@@ -17,7 +15,6 @@ const Param = FnDecl.Parameter;
 const Qual = FnDecl.Qualifier;
 const Member = Container.Member;
 const Vis = Declaration.Visibility;
-const DeclKind = @FieldType(Declaration, "kind");
 const Stmt = Block.Statement;
 const AssignOp = Block.CompoundAssignOperator;
 const Body = ControlFlow.Body;
@@ -268,72 +265,3 @@ pub fn forStmt(
         .else_body = else_body,
     } };
 }
-
-pub const Bld = struct {
-    builder: *Builder,
-
-    pub fn field(self: Bld, base: Ptr, name: []const u8) !Ptr {
-        return self.builder.expr(.postfix, .{ .base = base, .operation = .{ .field = name } });
-    }
-    pub fn index(self: Bld, base: Ptr, idx: Ptr) !Ptr {
-        return self.builder.expr(.postfix, .{ .base = base, .operation = .{ .index = idx } });
-    }
-    pub fn deref(self: Bld, base: Ptr) !Ptr {
-        return self.builder.expr(.postfix, .{ .base = base, .operation = .deref });
-    }
-    pub fn unwrap(self: Bld, base: Ptr) !Ptr {
-        return self.builder.expr(.postfix, .{ .base = base, .operation = .unwrap_optional });
-    }
-    pub fn slice(self: Bld, base: Ptr, start: Ptr, end: ?Ptr, sent: ?Ptr) !Ptr {
-        const spec: Expr.Postfix.Slice = .{ .start = start, .end = end, .sentinel = sent };
-        return self.builder.expr(.postfix, .{ .base = base, .operation = .{ .slice = &spec } });
-    }
-    pub fn bin(self: Bld, tag: Expr.BinaryOperator, left: Ptr, right: Ptr) !Ptr {
-        return self.builder.expr(.binary, .{ .operator = tag, .left = left, .right = right });
-    }
-    pub fn call(self: Bld, callee: Ptr, args: []const Expr) !Ptr {
-        return self.builder.expr(.call, .{ .callee = callee, .arguments = args });
-    }
-    pub fn builtinCall(self: Bld, name: []const u8, args: []const Expr) !Ptr {
-        return self.builder.expr(.builtin_call, .{ .name = name, .arguments = args });
-    }
-    pub fn ptrType(self: Bld, spec: Expr.PointerType) !Ptr {
-        return self.builder.expr(.pointer_type, &spec);
-    }
-    pub fn optType(self: Bld, child: Ptr) !Ptr {
-        return self.builder.expr(.optional_type, child);
-    }
-    pub fn arrType(self: Bld, len: anytype, child: Ptr) !Ptr {
-        const len_ptr: Ptr = if (@typeInfo(@TypeOf(len)) == .pointer)
-            len
-        else
-            try self.builder.uint(len);
-        return self.builder.expr(.array_type, .{ .length = len_ptr, .child_type = child });
-    }
-    pub fn param(name: ?[]const u8, type_expr: ?Expr, qual: Qual) Param {
-        const spec: FnDecl.TypeSpec = if (type_expr) |expr| .{ .explicit = expr } else .@"anytype";
-        return .{ .name = name, .qualifier = qual, .type_spec = spec };
-    }
-    pub fn declStmt(self: Bld, kind: DeclKind, name: []const u8, typ: ?Expr, val: Expr) !Stmt {
-        const decl: Declaration = .{ .kind = kind, .type_expression = typ, .value = val };
-        return self.builder.stmt(.declaration, .{ .name = name, .declaration = decl });
-    }
-    pub fn assignStmt(self: Bld, tag: ?AssignOp, target: Expr, val: Expr) !Stmt {
-        return self.builder.stmt(.assignment, .{ .operator = tag, .target = target, .value = val });
-    }
-    pub fn setStmt(self: Bld, target: Expr, val: Expr) !Stmt {
-        return self.assignStmt(null, target, val);
-    }
-    pub fn retStmt(self: Bld, val: ?Ptr) !Stmt {
-        return self.builder.stmt(.expression, .{ .@"return" = val });
-    }
-    pub fn exprBody(self: Bld, expr: Expr) !Body {
-        return .{ .statement = try self.builder.create(Stmt, .{ .expression = expr }) };
-    }
-    pub fn stmtBody(self: Bld, stmt: Stmt) !Body {
-        return .{ .statement = try self.builder.create(Stmt, stmt) };
-    }
-    pub fn blockBody(self: Bld, stmts: []const Stmt) !Body {
-        return .{ .block = try self.builder.make(Block, .{ .statements = stmts }) };
-    }
-};

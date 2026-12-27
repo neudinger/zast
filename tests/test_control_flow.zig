@@ -38,7 +38,6 @@ const generated_smoke = @import("generated_smoke");
 const dsl = @import("dsl.zig");
 const helpers = @import("helpers.zig");
 const AstContext = zast.AstContext;
-const Bld = dsl.Bld;
 const Block = zast.Block;
 const Builder = zast.Builder;
 const Container = zast.Container;
@@ -1168,11 +1167,10 @@ fn emitControlFlowSweep(alloc: Allocator) !void {
 fn extendedControlFlowOomScenario(alloc: Allocator) !void {
     var bld = Builder.init(alloc);
     defer bld.deinit();
-    const ops: Bld = .{ .builder = &bld };
 
     const one_val = try bld.uint(1);
     const zero_val = try bld.uint(0);
-    const fallback = try ops.bin(.@"orelse", try bld.ident("maybe_seed"), one_val);
+    const fallback = try bld.binary(.@"orelse", Expr.ident("maybe_seed"), one_val);
     const guarded = try bld.expr(.@"catch", .{
         .left = try bld.ident("acc"),
         .capture = "err",
@@ -1190,34 +1188,30 @@ fn extendedControlFlowOomScenario(alloc: Allocator) !void {
         .label = "dispatch",
         .condition = try bld.ident("opcode"),
         .prongs = &.{
-            prong(&.{range_item}, try ops.exprBody(blk_val.*)),
-            prong(null, try ops.exprBody(fallback.*)),
+            prong(&.{range_item}, try bld.body(Stmt{ .expression = blk_val.* })),
+            prong(null, try bld.body(Stmt{ .expression = fallback.* })),
         },
     });
-    const u32_ty = try bld.identRaw("u32");
-    const func = try bld.create(FnDecl, .{
-        .parameters = &.{
-            Bld.param("opcode", (try bld.identRaw("u8")).*, .none),
-            Bld.param("maybe_seed", (try ops.optType(u32_ty)).*, .none),
-        },
-        .return_type = u32_ty.*,
-        .body = .{ .statements = &.{
-            try bld.stmt(.@"comptime", .{ .block = .{} }),
-            try bld.stmt(.declaration, .{
-                .name = "slot",
-                .declaration = .{
-                    .kind = .variable,
-                    .is_comptime = true,
-                    .type_expression = (try bld.identRaw("usize")).*,
-                    .value = zero_val.*,
-                },
-            }),
-            try ops.assignStmt(.add, (try bld.ident("slot")).*, one_val.*),
-            try bld.stmt(.@"defer", .{ .block = .{} }),
-            try bld.stmt(.@"errdefer", .{ .block = .{} }),
-            try ops.retStmt(switch_expr),
-        } },
-    });
+    const u32_ty = Expr.ident("u32");
+    const func = try bld.func(&.{
+        try bld.param("opcode", Expr.ident("u8"), .{}),
+        try bld.param("maybe_seed", try bld.opt(u32_ty), .{}),
+    }, u32_ty, .{
+        try bld.stmt(.@"comptime", .{ .block = .{} }),
+        try bld.stmt(.declaration, .{
+            .name = "slot",
+            .declaration = .{
+                .kind = .variable,
+                .is_comptime = true,
+                .type_expression = Expr.ident("usize"),
+                .value = zero_val.*,
+            },
+        }),
+        try bld.stmtOpAssign(.add, Expr.ident("slot"), one_val),
+        try bld.stmt(.@"defer", .{ .block = .{} }),
+        try bld.stmt(.@"errdefer", .{ .block = .{} }),
+        try bld.stmtReturn(switch_expr),
+    }, .{});
     var context = try AstContext.init(alloc);
     defer context.deinit(alloc);
     try context.emitChecked(alloc, func, "run", .public);

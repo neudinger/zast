@@ -24,45 +24,49 @@ const std = @import("std");
 const zast = @import("zast");
 const support = @import("support.zig");
 const ast = support.ast;
+const Expr = zast.Expression;
+const Param = zast.FunctionDeclaration.Parameter;
+const Stmt = zast.Block.Statement;
+const Member = zast.Container.Member;
 
 pub fn main(init: std.process.Init) !void {
     const tags: zast.Container = .{
-        .kind = .{ .@"enum" = .{ .backing_type = ast.ident("u8") } },
+        .kind = .{ .@"enum" = .{ .backing_type = Expr.ident("u8") } },
         .members = &.{
-            ast.fieldMem("none", null, ast.int("0")),
-            ast.fieldMem("text", null, ast.int("1")),
+            ast.fieldMem("none", null, Expr.int(0)),
+            ast.fieldMem("text", null, Expr.int(1)),
         },
     };
     const options: zast.Container = .{
         .kind = .{ .@"struct" = .{} },
-        .members = &.{ast.fieldMem("enabled", ast.ident("bool"), ast.ident("false"))},
+        .members = &.{ast.fieldMem("enabled", Expr.ident("bool"), Expr.ident("false"))},
     };
     const storage_type: zast.Container = .{
         .kind = .{ .@"struct" = .{} },
         .members = &.{ast.fieldMem(
             "buffer",
             .{ .array_type = .{
-                .length = ast.ref(ast.ident("capacity")),
-                .child_type = ast.ref(ast.ident("u8")),
+                .length = Expr.identPtr("capacity"),
+                .child_type = Expr.identPtr("u8"),
             } },
-            ast.ident("undefined"),
+            Expr.ident("undefined"),
         )},
     };
     const storage: zast.FunctionDeclaration = .{
-        .parameters = &.{ast.qualParam("capacity", .@"comptime", ast.ident("usize"))},
-        .return_type = ast.ident("type"),
-        .body = .{ .statements = &.{ast.retPtr(&.{ .container = &storage_type })} },
+        .parameters = &.{Param.comptimeTyped("capacity", Expr.ident("usize"))},
+        .return_type = Expr.ident("type"),
+        .body = .{ .statements = &.{Stmt.ret(&.{ .container = &storage_type })} },
     };
     const generated: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
         .{ .declaration = .{ .name = "std", .declaration = .{ .value = .{ .builtin_call = .{
             .name = "@import",
-            .arguments = &.{.{ .string_literal = "\"std\"" }},
+            .arguments = &.{Expr.str("std")},
         } } } } },
-        ast.pubConst("Counts", null, .{ .call = .{
-            .callee = ast.ref(ast.field(ast.ident("std"), "EnumArray")),
-            .arguments = &.{ .{ .container = &tags }, ast.ident("u32") },
+        Member.pubConst("Counts", null, .{ .call = .{
+            .callee = ast.ref(ast.field(Expr.ident("std"), "EnumArray")),
+            .arguments = &.{ .{ .container = &tags }, Expr.ident("u32") },
         } }),
-        ast.pubConst("Options", null, .{ .container = &options }),
+        Member.pubConst("Options", null, .{ .container = &options }),
         .{ .function = .{ .name = "Storage", .visibility = .public, .declaration = &storage } },
     } };
     try support.printDeclaration(init, &generated, "Generated", .public);

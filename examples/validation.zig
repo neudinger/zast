@@ -29,6 +29,9 @@ const std = @import("std");
 const zast = @import("zast");
 const support = @import("support.zig");
 const ast = support.ast;
+const Expr = zast.Expression;
+const Param = zast.FunctionDeclaration.Parameter;
+const Stmt = zast.Block.Statement;
 const Diagnostics = zast.Validation.Diagnostics;
 
 fn printRejected(
@@ -77,7 +80,7 @@ pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
 
     // 1. Measure a shared DAG, an opaque `fromType` node, and a raw-spelling check.
-    const wire = ast.ident("wire");
+    const wire = Expr.ident("wire");
     const doubled: zast.Expression = .{
         .binary = .{ .operator = .add_wrap, .left = &wire, .right = &wire },
     };
@@ -127,16 +130,18 @@ pub fn main(init: std.process.Init) !void {
     var cyclic: zast.Expression = .{ .identifier = "placeholder" };
     cyclic = .{ .unary = .{ .operator = .negation, .operand = &cyclic } };
     const cyclic_decl: zast.Declaration = .{ .value = cyclic };
-    const word_param = ast.param("wire", ast.ident("u32"));
+    const word_param = Param.typed("wire", Expr.ident("u32"));
     const invalid_fn: zast.FunctionDeclaration = .{
         .parameters = &.{word_param},
-        .return_type = ast.ident("u32"),
-        .body = .{ .statements = &.{ast.ret(ast.bin(.add_wrap, wire, ast.ident("bad wire")))} },
+        .return_type = Expr.ident("u32"),
+        .body = .{ .statements = &.{
+            ast.ret(ast.bin(.add_wrap, wire, .{ .identifier = "bad wire" })),
+        } },
     };
     const bad_extern: zast.Declaration = .{
         .modifier = .{ .@"extern" = null },
-        .type_expression = ast.ident("u32"),
-        .value = ast.int("1"),
+        .type_expression = Expr.ident("u32"),
+        .value = Expr.int(1),
     };
     const bad_enum: zast.Container = .{
         .kind = .{ .@"enum" = .{} },
@@ -159,8 +164,8 @@ pub fn main(init: std.process.Init) !void {
     // 3. Recover on the exact same untouched context, verify AST invariants, and finalize.
     const evaluate_fn: zast.FunctionDeclaration = .{
         .parameters = &.{word_param},
-        .return_type = ast.ident("u32"),
-        .body = .{ .statements = &.{ast.retPtr(&squared)} },
+        .return_type = Expr.ident("u32"),
+        .body = .{ .statements = &.{Stmt.ret(&squared)} },
     };
     try context.emitChecked(allocator, &evaluate_fn, "evaluate", .public);
     try zast.Validation.AstInvariants.validate(&context);

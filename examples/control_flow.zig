@@ -55,59 +55,63 @@ const std = @import("std");
 const zast = @import("zast");
 const support = @import("support.zig");
 const ast = support.ast;
+const Expr = zast.Expression;
+const Param = zast.FunctionDeclaration.Parameter;
+const Stmt = zast.Block.Statement;
 
-fn addToTotal(comptime rhs: zast.Expression) zast.Block.Statement {
-    return ast.assign(null, ast.ident("total"), ast.bin(.add, ast.ident("total"), rhs));
+fn addToTotal(comptime rhs: Expr) Stmt {
+    return Stmt.assign(Expr.ident("total"), ast.bin(.add, Expr.ident("total"), rhs));
 }
 
 pub fn main(init: std.process.Init) !void {
-    const uint_type = ast.ident("usize");
-    const zero = ast.int("0");
-    const one = ast.int("1");
-    const two = ast.int("2");
-    const slot_deref = ast.deref(ast.ident("slot"));
-    const return_err: zast.Expression = .{ .@"return" = ast.ref(ast.ident("err")) };
+    const uint_type = Expr.ident("usize");
+    const uint_ptr = Expr.identPtr("usize");
+    const zero = Expr.int(0);
+    const one = Expr.int(1);
+    const two = Expr.int(2);
+    const slot_deref = ast.deref(Expr.ident("slot"));
+    const return_err: Expr = .{ .@"return" = Expr.identPtr("err") };
     const add_one_body = ast.block(&.{addToTotal(one)});
     const else_if_limit = ast.ifStmt(
-        ast.ref(ast.bin(.equal_equal, ast.ident("limit"), zero)),
+        ast.ref(ast.bin(.equal_equal, Expr.ident("limit"), zero)),
         ast.block(&.{ast.ret(zero)}),
         add_one_body,
     );
     const advance_fn: zast.FunctionDeclaration = .{
-        .parameters = &.{ast.param("index", ast.ptr(uint_type, false))},
-        .body = .{ .statements = &.{ast.assign(.add, ast.deref(ast.ident("index")), one)} },
+        .parameters = &.{Param.typed("index", Expr.ptrTo(uint_ptr))},
+        .body = .{ .statements = &.{ast.assign(.add, ast.deref(Expr.ident("index")), one)} },
     };
     const accumulate: zast.FunctionDeclaration = .{
         .parameters = &.{
-            ast.param("items", ast.sliceOf(uint_type, false, null)),
-            ast.param("limit", uint_type),
-            ast.param("seed", .{ .optional_type = ast.ref(uint_type) }),
-            ast.param("step", .{ .error_union_type = .{
-                .error_set = ast.ref(ast.ident("anyerror")),
-                .payload_type = ast.ref(uint_type),
+            Param.typed("items", Expr.sliceOf(uint_ptr)),
+            Param.typed("limit", uint_type),
+            Param.typed("seed", .{ .optional_type = uint_ptr }),
+            Param.typed("step", .{ .error_union_type = .{
+                .error_set = Expr.identPtr("anyerror"),
+                .payload_type = uint_ptr,
             } }),
         },
         .inferred_error_set = true,
         .return_type = uint_type,
         .body = .{ .statements = &.{
             ast.localVar("total", uint_type, .{ .@"if" = &.{
-                .condition = ast.ref(ast.ident("step")),
+                .condition = Expr.identPtr("step"),
                 .payload_capture = .{ .name = "extra" },
-                .then_expression = ast.ref(ast.ident("extra")),
+                .then_expression = Expr.identPtr("extra"),
                 .else_capture = "err",
                 .else_expression = &return_err,
             } }),
             .{ .@"if" = .{
-                .condition = ast.ref(ast.ident("seed")),
+                .condition = Expr.identPtr("seed"),
                 .payload_capture = .{ .name = "bonus" },
-                .then_body = ast.block(&.{addToTotal(ast.ident("bonus"))}),
+                .then_body = ast.block(&.{addToTotal(Expr.ident("bonus"))}),
                 .else_branch = .{ .body = .{ .statement = &else_if_limit } },
             } },
             .{ .@"while" = .{
-                .condition = ast.ref(ast.ident("step")),
+                .condition = Expr.identPtr("step"),
                 .payload_capture = .{ .name = "extra" },
                 .body = ast.block(&.{
-                    addToTotal(ast.ident("extra")),
+                    addToTotal(Expr.ident("extra")),
                     .{ .expression = .{ .@"break" = &.{} } },
                 }),
                 .else_branch = .{
@@ -117,19 +121,19 @@ pub fn main(init: std.process.Init) !void {
             } },
             .{ .@"for" = .{
                 .inputs = &.{
-                    .{ .expression = ast.ident("items") },
+                    .{ .expression = Expr.ident("items") },
                     .{ .range = .{ .start = zero, .end = null } },
                 },
                 .captures = &.{ .{ .name = "slot", .by_pointer = true }, .{ .name = "index" } },
                 .body = ast.block(&.{
                     ast.ifStmt(
-                        ast.ref(ast.bin(.equal_equal, ast.ident("index"), zero)),
+                        ast.ref(ast.bin(.equal_equal, Expr.ident("index"), zero)),
                         .{ .statement = &.{ .expression = .{ .@"continue" = &.{} } } },
                         null,
                     ),
-                    ast.assign(null, slot_deref, .{ .@"if" = &.{
+                    Stmt.assign(slot_deref, .{ .@"if" = &.{
                         .condition = ast.ref(ast.bin(.equal_equal, slot_deref, zero)),
-                        .then_expression = ast.ref(one),
+                        .then_expression = Expr.intPtr(1),
                         .else_expression = ast.ref(slot_deref),
                     } }),
                 }),
@@ -139,7 +143,7 @@ pub fn main(init: std.process.Init) !void {
                 .is_inline = true,
                 .inputs = &.{.{ .range = .{ .start = zero, .end = two } }},
                 .captures = &.{.{ .name = "offset" }},
-                .body = ast.block(&.{addToTotal(ast.ident("offset"))}),
+                .body = ast.block(&.{addToTotal(Expr.ident("offset"))}),
             } },
             ast.local("stage", .{
                 .kind = .variable,
@@ -149,29 +153,29 @@ pub fn main(init: std.process.Init) !void {
             }),
             .{ .@"while" = .{
                 .is_inline = true,
-                .condition = ast.ref(ast.bin(.less_than, ast.ident("stage"), two)),
+                .condition = ast.ref(ast.bin(.less_than, Expr.ident("stage"), two)),
                 .continue_expression = &.{ .assignment = .{
                     .operator = .add,
-                    .target = ast.ident("stage"),
+                    .target = Expr.ident("stage"),
                     .value = one,
                 } },
-                .body = ast.block(&.{addToTotal(ast.ident("stage"))}),
+                .body = ast.block(&.{addToTotal(Expr.ident("stage"))}),
             } },
             ast.localVar("count", uint_type, zero),
             .{ .@"while" = .{
-                .condition = ast.ref(ast.bin(.less_than, ast.ident("count"), ast.ident("limit"))),
+                .condition = ast.ref(ast.bin(.less_than, Expr.ident("count"), Expr.ident("limit"))),
                 .continue_expression = &.{ .expression = .{ .call = .{
-                    .callee = ast.ref(ast.ident("advance")),
-                    .arguments = &.{ast.unary(.address_of, ast.ident("count"))},
+                    .callee = Expr.identPtr("advance"),
+                    .arguments = &.{ast.unary(.address_of, Expr.ident("count"))},
                 } } },
                 .body = ast.block(&.{ast.ifStmt(
-                    ast.ref(ast.bin(.equal_equal, ast.ident("count"), ast.int("4"))),
+                    ast.ref(ast.bin(.equal_equal, Expr.ident("count"), Expr.int(4))),
                     ast.block(&.{.{ .expression = .{ .@"break" = &.{} } }}),
-                    ast.block(&.{addToTotal(ast.ident("count"))}),
+                    ast.block(&.{addToTotal(Expr.ident("count"))}),
                 )}),
                 .else_branch = .{ .body = add_one_body },
             } },
-            ast.ret(ast.ident("total")),
+            Stmt.ret(Expr.identPtr("total")),
         } },
     };
     try support.printDeclarations(init, .{

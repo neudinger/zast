@@ -10,8 +10,6 @@ const BinOp = Expr.BinaryOperator;
 const UnaryOp = Expr.UnaryOperator;
 const Stmt = zast.Block.Statement;
 const AssignOp = zast.Block.CompoundAssignOperator;
-const Param = zast.FunctionDeclaration.Parameter;
-const Qualifier = zast.FunctionDeclaration.Qualifier;
 const Member = zast.Container.Member;
 const Body = zast.ControlFlow.Body;
 const Ptr = *const Expr;
@@ -74,22 +72,6 @@ pub const ast = struct {
     inline fn optRef(comptime value: ?Expr) ?Ptr {
         return if (value) |item| ref(item) else null;
     }
-    pub inline fn ident(comptime name: []const u8) Expr {
-        return comptime .{ .identifier = name };
-    }
-    pub inline fn int(comptime digits: []const u8) Expr {
-        return comptime .{ .integer_literal = digits };
-    }
-    pub inline fn ptr(comptime child: Expr, comptime is_const: bool) Expr {
-        return comptime .{ .pointer_type = &.{ .child_type = ref(child), .is_const = is_const } };
-    }
-    pub inline fn sliceOf(comptime elem: Expr, comptime is_const: bool, comptime sent: ?Expr) Expr {
-        return comptime .{ .pointer_type = &.{
-            .kind = .{ .slice = optRef(sent) },
-            .child_type = ref(elem),
-            .is_const = is_const,
-        } };
-    }
     pub inline fn bin(comptime tag: BinOp, comptime lhs: Expr, comptime rhs: Expr) Expr {
         return comptime .{ .binary = .{ .operator = tag, .left = ref(lhs), .right = ref(rhs) } };
     }
@@ -118,9 +100,6 @@ pub const ast = struct {
     pub inline fn ret(comptime value: ?Expr) Stmt {
         return comptime .{ .expression = .{ .@"return" = optRef(value) } };
     }
-    pub fn retPtr(value: ?Ptr) Stmt {
-        return .{ .expression = .{ .@"return" = value } };
-    }
     pub fn block(statements: []const Stmt) Body {
         return .{ .block = .{ .statements = statements } };
     }
@@ -131,17 +110,8 @@ pub const ast = struct {
             .else_branch = if (else_body) |body| .{ .body = body } else null,
         } };
     }
-    pub fn param(name: ?[]const u8, type_expr: Expr) Param {
-        return .{ .name = name, .type_spec = .{ .explicit = type_expr } };
-    }
-    pub fn qualParam(name: ?[]const u8, qual: Qualifier, type_expr: Expr) Param {
-        return .{ .name = name, .qualifier = qual, .type_spec = .{ .explicit = type_expr } };
-    }
     pub fn local(name: []const u8, decl: zast.Declaration) Stmt {
         return .{ .declaration = .{ .name = name, .declaration = decl } };
-    }
-    pub fn localVal(name: []const u8, value: Expr) Stmt {
-        return local(name, .{ .value = value });
     }
     pub fn localVar(name: []const u8, type_expr: ?Expr, value: Expr) Stmt {
         return local(name, .{ .kind = .variable, .type_expression = type_expr, .value = value });
@@ -151,8 +121,5 @@ pub const ast = struct {
     }
     pub fn fieldMem(name: []const u8, type_expr: ?Expr, value: ?Expr) Member {
         return .{ .field = .{ .name = name, .type_expression = type_expr, .value = value } };
-    }
-    pub fn pubConst(name: []const u8, type_expr: ?Expr, value: Expr) Member {
-        return Member.pubConst(name, type_expr, value);
     }
 };

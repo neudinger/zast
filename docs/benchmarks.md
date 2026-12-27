@@ -38,7 +38,7 @@ zig build bench -Doptimize=ReleaseFast
 | deep left-expr 256 | 520 | 527 | 1 | 1,332 | 85.8 | 36 | 6.02 ms | 598.4 us | 1.94 ms |
 | deep right-expr 256 | 775 | 1,037 | 1 | 1,842 | 115.2 | 44 | 5.78 ms | 1.32 ms | 2.05 ms |
 | shared diamond DAG (8) | 640 | 771 | 1 | 1,552 | 28.5 | 28 | 2.61 ms | 658.2 us | 1.76 ms |
-| Gate B mixed kernel | 159 | 325 | 63 | 1,403 | 55.4 | 37 | 3.62 ms | 593.5 us | 4.95 ms |
+| Gate B mixed kernel | 159 | 325 | 63 | 1,403 | 68.3 | 37 | 3.71 ms | 598.2 us | 4.91 ms |
 
 ### `ReleaseSafe` (`zig build bench -Doptimize=ReleaseSafe`)
 
@@ -53,7 +53,7 @@ zig build bench -Doptimize=ReleaseFast
 | deep left-expr 256 | 520 | 527 | 1 | 1,332 | 115.2 | 35 | 103.6 us | 25.6 us | 65.5 us |
 | deep right-expr 256 | 775 | 1,037 | 1 | 1,842 | 115.2 | 45 | 123.5 us | 45.3 us | 101.5 us |
 | shared diamond DAG (8) | 640 | 771 | 1 | 1,552 | 28.5 | 30 | 41.0 us | 29.1 us | 55.2 us |
-| Gate B mixed kernel | 159 | 325 | 63 | 1,403 | 64.3 | 37 | 67.7 us | 20.6 us | 61.3 us |
+| Gate B mixed kernel | 159 | 325 | 63 | 1,403 | 69.4 | 38 | 63.1 us | 21.1 us | 62.7 us |
 
 ### `ReleaseFast` (`zig build bench -Doptimize=ReleaseFast`)
 
@@ -68,7 +68,7 @@ zig build bench -Doptimize=ReleaseFast
 | deep left-expr 256 | 520 | 527 | 1 | 1,332 | 98.3 | 34 | 60.2 us | 17.2 us | 42.2 us |
 | deep right-expr 256 | 775 | 1,037 | 1 | 1,842 | 98.3 | 36 | 72.1 us | 26.7 us | 73.8 us |
 | shared diamond DAG (8) | 640 | 771 | 1 | 1,552 | 23.2 | 24 | 20.8 us | 18.2 us | 34.8 us |
-| Gate B mixed kernel | 159 | 325 | 63 | 1,403 | 65.7 | 32 | 31.0 us | 15.0 us | 45.8 us |
+| Gate B mixed kernel | 159 | 325 | 63 | 1,403 | 64.7 | 31 | 29.7 us | 15.5 us | 46.7 us |
 
 ## Standalone Zig compilation of the 1,000-statement kernel
 

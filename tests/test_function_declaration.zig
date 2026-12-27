@@ -33,7 +33,6 @@ const testing = std.testing;
 const Ast = std.zig.Ast;
 const Token = std.zig.Token;
 const AstContext = zast.AstContext;
-const Bld = dsl.Bld;
 const Block = zast.Block;
 const Container = zast.Container;
 const Decl = zast.Declaration;
@@ -1008,7 +1007,7 @@ test "modifier, extern body, library, and function_type clause errors report exa
     // 2. extern with non-empty or labeled body -> UnexpectedFunctionBody across emitters.
     var builder = zast.Builder.init(alloc);
     defer builder.deinit();
-    const builder_ret = try (Bld{ .builder = &builder }).retStmt(null);
+    const builder_ret = try builder.stmtReturn(null);
     const bad_bodies = [_]Block{
         .{ .statements = &.{retStmt(null)} },
         .{ .label = "body_blk", .statements = &.{} },
@@ -1236,27 +1235,21 @@ test "modifier, !T, align, addrspace, linksection, and callconv matrix matches Z
 test "Builder constructs functions with extern libraries, noalias, !T, align, and callconv" {
     var bld = zast.Builder.init(testing.allocator);
     defer bld.deinit();
-    const ops: Bld = .{ .builder = &bld };
 
-    const type_id = try bld.identRaw("type");
-    const elem_id = try bld.ident("T");
-    const word_id = try bld.identRaw("u32");
-    const arr_ty = try ops.arrType(4, elem_id);
-    const src_ty = try ops.ptrType(.{ .child_type = arr_ty, .is_const = true });
-    const dst_ty = try ops.ptrType(.{ .child_type = arr_ty });
-    const src_deref = try ops.deref(try bld.ident("src"));
-    const src_first = try ops.index(src_deref, try bld.uint(0));
-    const inline_fn = try bld.create(FnDecl, .{
+    const elem_id = Expr.ident("T");
+    const word_id = Expr.ident("u32");
+    const arr_ty = try bld.array(4, elem_id);
+    const src_first = try bld.index(try bld.deref(Expr.ident("src")), 0);
+    const inline_fn = try bld.func(&.{
+        try bld.param("T", Expr.ident("type"), .{ .qualifier = .@"comptime" }),
+        try bld.param("src", try bld.ptr(arr_ty, .{ .is_const = true }), .{
+            .qualifier = .@"noalias",
+        }),
+        try bld.param("dst", try bld.ptr(arr_ty, .{}), .{ .qualifier = .@"noalias" }),
+    }, elem_id, .{try bld.stmtReturn(src_first)}, .{
         .modifier = .@"inline",
-        .parameters = &.{
-            qualParam("T", .@"comptime", type_id.*),
-            qualParam("src", .@"noalias", src_ty.*),
-            qualParam("dst", .@"noalias", dst_ty.*),
-        },
-        .return_type = elem_id.*,
         .inferred_error_set = true,
-        .alignment = (try bld.uint(16)).*,
-        .body = .{ .statements = &.{try ops.retStmt(src_first)} },
+        .alignment = Expr.intPtr(16),
     });
     try helpers.expectRenderedNamed(
         inline_fn,
@@ -1272,8 +1265,8 @@ test "Builder constructs functions with extern libraries, noalias, !T, align, an
     raw_lib[0] = 'z';
     const extern_fn = try bld.create(FnDecl, .{
         .modifier = .{ .@"extern" = quoted_lib },
-        .parameters = &.{ param("count", word_id.*), param("mask", word_id.*) },
-        .return_type = word_id.*,
+        .parameters = &.{ param("count", word_id), param("mask", word_id) },
+        .return_type = word_id,
         .alignment = (try bld.uint(16)).*,
         .calling_convention = (try bld.enumLit("c")).*,
     });
@@ -1388,29 +1381,26 @@ fn genericOomScenario(alloc: Allocator) !void {
 fn modifierBuilderOomScenario(alloc: Allocator) !void {
     var bld = zast.Builder.init(alloc);
     defer bld.deinit();
-    const ops: Bld = .{ .builder = &bld };
 
-    const word_id = try bld.identRaw("u32");
-    const ptr_ty = try ops.ptrType(.{ .child_type = word_id, .is_const = true });
-    const sum_expr = try ops.bin(
+    const word_id = Expr.ident("u32");
+    const ptr_ty = try bld.ptr(word_id, .{ .is_const = true });
+    const sum_expr = try bld.binary(
         .add_wrap,
-        try ops.deref(try bld.ident("src")),
-        try bld.ident("scale"),
+        try bld.deref(Expr.ident("src")),
+        Expr.ident("scale"),
     );
-    const inline_fn = try bld.create(FnDecl, .{
+    const inline_fn = try bld.func(&.{
+        try bld.param("src", ptr_ty, .{ .qualifier = .@"noalias" }),
+        try bld.param("scale", word_id, .{}),
+    }, word_id, .{try bld.stmtReturn(sum_expr)}, .{
         .modifier = .@"inline",
-        .parameters = &.{ qualParam("src", .@"noalias", ptr_ty.*), param("scale", word_id.*) },
-        .return_type = word_id.*,
         .inferred_error_set = true,
-        .alignment = (try bld.uint(16)).*,
-        .body = .{ .statements = &.{try ops.retStmt(sum_expr)} },
+        .alignment = Expr.intPtr(16),
     });
-    const extern_fn = try bld.create(FnDecl, .{
+    const extern_fn = try bld.func(&.{try bld.param("value", word_id, .{})}, word_id, &.{}, .{
         .modifier = .{ .@"extern" = "\"c\"" },
-        .parameters = &.{param("value", word_id.*)},
-        .return_type = word_id.*,
-        .alignment = (try bld.uint(16)).*,
-        .calling_convention = (try bld.enumLit("c")).*,
+        .alignment = Expr.intPtr(16),
+        .calling_convention = try bld.enumLit("c"),
     });
     try helpers.renderAndFree(alloc, inline_fn, "step", .public);
     try helpers.renderAndFree(alloc, extern_fn, "nativeStep", .public);

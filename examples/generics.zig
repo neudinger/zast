@@ -21,22 +21,25 @@ const std = @import("std");
 const zast = @import("zast");
 const support = @import("support.zig");
 const ast = support.ast;
+const Expr = zast.Expression;
+const Param = zast.FunctionDeclaration.Parameter;
+const Stmt = zast.Block.Statement;
 
 pub fn main(init: std.process.Init) !void {
-    const item_type = ast.ident("Item");
-    const source = ast.ident("source");
-    const zero = ast.int("0");
+    const item_type = Expr.ident("Item");
+    const source = Expr.ident("source");
+    const zero = Expr.int(0);
     const read_first: zast.FunctionDeclaration = .{
         .parameters = &.{
-            ast.qualParam("Item", .@"comptime", ast.ident("type")),
-            .{ .name = "source", .type_spec = .@"anytype" },
-            ast.param("fallback", item_type),
+            Param.comptimeTyped("Item", Expr.ident("type")),
+            Param.anytypeParam("source"),
+            Param.typed("fallback", item_type),
         },
         .return_type = item_type,
         .body = .{ .statements = &.{
             ast.ifStmt(
                 ast.ref(ast.bin(.equal_equal, ast.methodCall(source, "len", &.{}), zero)),
-                .{ .statement = ast.ref(ast.ret(ast.ident("fallback"))) },
+                .{ .statement = ast.ref(Stmt.ret(Expr.identPtr("fallback"))) },
                 null,
             ),
             ast.ret(ast.methodCall(source, "get", &.{zero})),
@@ -44,24 +47,26 @@ pub fn main(init: std.process.Init) !void {
     };
     const forward_all: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = "writer", .type_spec = .@"anytype" },
-            .{ .name = "items", .type_spec = .@"anytype" },
+            Param.anytypeParam("writer"),
+            Param.anytypeParam("items"),
         },
-        .body = .{ .statements = &.{
-            .{ .expression = ast.methodCall(ast.ident("writer"), "write", &.{ast.ident("items")}) },
-        } },
+        .body = .{ .statements = &.{.{ .expression = ast.methodCall(
+            Expr.ident("writer"),
+            "write",
+            &.{Expr.ident("items")},
+        ) }} },
     };
     const copy_tagged: zast.FunctionDeclaration = .{
         .parameters = &.{
             .{ .name = "label", .qualifier = .@"comptime", .type_spec = .@"anytype" },
             .{ .name = "target", .qualifier = .@"noalias", .type_spec = .@"anytype" },
-            .{ .name = "source", .type_spec = .@"anytype" },
+            Param.anytypeParam("source"),
         },
         .body = .{ .statements = &.{
             .{ .expression = ast.methodCall(
-                ast.ident("target"),
+                Expr.ident("target"),
                 "writeTagged",
-                &.{ ast.ident("label"), source },
+                &.{ Expr.ident("label"), source },
             ) },
         } },
     };

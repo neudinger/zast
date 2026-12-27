@@ -48,9 +48,12 @@ const std = @import("std");
 const zast = @import("zast");
 const support = @import("support.zig");
 const ast = support.ast;
+const Expr = zast.Expression;
+const Param = zast.FunctionDeclaration.Parameter;
+const Stmt = zast.Block.Statement;
 
-fn trapIf(comptime condition: zast.Expression) zast.Block.Statement {
-    const trap: zast.Block.Statement = .{ .expression = .unreachable_literal };
+fn trapIf(comptime condition: Expr) Stmt {
+    const trap: Stmt = .{ .expression = .unreachable_literal };
     return ast.ifStmt(ast.ref(condition), .{ .statement = &trap }, null);
 }
 
@@ -66,35 +69,35 @@ pub fn main(init: std.process.Init) !void {
         .{},
     );
 
-    const byte_type = ast.ident("u8");
-    const status_type = ast.ident("Status");
-    const zero = ast.int("0");
-    const ready_lit: zast.Expression = .{ .enum_literal = "ready" };
+    const byte_type = Expr.ident("u8");
+    const status_type = Expr.ident("Status");
+    const zero = Expr.int(0);
+    const ready_lit = Expr.tag("ready");
     const status_default = ast.field(status_type, "default");
 
     try context.emitChecked(allocator, zast.Declaration{
         .doc_comment = "Banner emitted as a multiline string literal.",
-        .type_expression = ast.sliceOf(byte_type, true, null),
+        .type_expression = Expr.constSliceOf(Expr.identPtr("u8")),
         .value = .{ .multiline_string_literal = &.{ "zast syntax coverage", "line two" } },
     }, "banner", .public);
 
-    const invalid_err: zast.Expression = .{ .error_value = "InvalidInput" };
+    const invalid_err = Expr.err("InvalidInput");
     const check_fn: zast.FunctionDeclaration = .{
         .doc_comment = "Convert a status code into an error union.",
-        .parameters = &.{ast.param("self", status_type)},
+        .parameters = &.{Param.typed("self", status_type)},
         .return_type = .{ .error_union_type = .{
-            .error_set = ast.ref(ast.ident("anyerror")),
-            .payload_type = ast.ref(byte_type),
+            .error_set = Expr.identPtr("anyerror"),
+            .payload_type = Expr.identPtr("u8"),
         } },
         .body = .{ .statements = &.{ast.ret(.{ .@"switch" = &.{
-            .condition = ast.ref(ast.ident("self")),
+            .condition = Expr.identPtr("self"),
             .prongs = &.{
                 .{
                     .items = &.{.{ .expression = ready_lit }},
                     .body = .{ .statement = &.{ .expression = zero } },
                 },
                 .{
-                    .items = &.{.{ .expression = .{ .enum_literal = "invalid" } }},
+                    .items = &.{.{ .expression = Expr.tag("invalid") }},
                     .body = .{ .statement = &.{ .expression = invalid_err } },
                 },
             },
@@ -113,7 +116,7 @@ pub fn main(init: std.process.Init) !void {
             .{ .field = .{
                 .doc_comment = "Input failed validation.",
                 .name = "invalid",
-                .value = ast.int("1"),
+                .value = Expr.int(1),
             } },
             .{ .declaration = .{
                 .name = "default",
@@ -126,8 +129,8 @@ pub fn main(init: std.process.Init) !void {
             } },
             .{ .function = .{ .name = "check", .declaration = &check_fn, .visibility = .public } },
             .{ .@"test" = .{ .body = .{ .statements = &.{
-                ast.localVal("code", ast.unary(.@"try", check_call)),
-                trapIf(ast.bin(.bang_equal, ast.ident("code"), zero)),
+                Stmt.let("code", ast.unary(.@"try", check_call)),
+                trapIf(ast.bin(.bang_equal, Expr.ident("code"), zero)),
             } } } },
         },
     };
@@ -139,7 +142,7 @@ pub fn main(init: std.process.Init) !void {
     try context.emitRoot(allocator, .@"test", zast.Declaration.Test{
         .name = .{ .string = "\"banner is non-empty\"" },
         .body = .{ .statements = &.{
-            trapIf(ast.bin(.equal_equal, ast.field(ast.ident("banner"), "len"), zero)),
+            trapIf(ast.bin(.equal_equal, ast.field(Expr.ident("banner"), "len"), zero)),
         } },
     }, .{});
     try context.emitRoot(allocator, .@"test", zast.Declaration.Test{

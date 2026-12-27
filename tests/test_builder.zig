@@ -7,7 +7,6 @@ const Allocator = std.mem.Allocator;
 const zast = @import("zast");
 const dsl = @import("dsl.zig");
 const helpers = @import("helpers.zig");
-const Bld = dsl.Bld;
 const AstContext = zast.AstContext;
 const Block = zast.Block;
 const Builder = zast.Builder;
@@ -289,47 +288,37 @@ test "Identifier.decode and NameScope normalize collisions, repeat, and guard ov
 }
 
 fn buildDynamicFunctionInLoop(bld: *Builder, scratch: Allocator) !*const FunctionDeclaration {
-    const ops: Bld = .{ .builder = bld };
     const field_ty = try bld.ident("Field");
     const input_id = try bld.ident("input");
-    const mul_fn = try ops.field(field_ty, "mul");
+    const mul_fn = try bld.field(field_ty, "mul");
     _ = try bld.reserveName("Field");
     _ = try bld.reserveName("input");
 
     var stmts: std.ArrayList(Block.Statement) = .empty;
     defer stmts.deinit(scratch);
-    const shared_base = try ops.index(input_id, try bld.uint(0));
+    const shared_base = try bld.index(input_id, 0);
     var running = shared_base;
     for (1..4) |step| {
         var name_buf: [16]u8 = undefined;
         const prefix = std.fmt.bufPrint(&name_buf, "step", .{}) catch unreachable;
         const temp_name = try bld.freshName(prefix);
-        const elem = try ops.index(input_id, try bld.uint(step));
+        const elem = try bld.index(input_id, step);
         var temp_args = [_]Expression{ running.*, elem.* };
-        const product = try ops.call(mul_fn, &temp_args);
+        const product = try bld.call(mul_fn, &temp_args);
         @memset(&name_buf, 'Z');
         temp_args = .{ (try bld.uint(99)).*, (try bld.uint(99)).* };
-        try stmts.append(scratch, try ops.declStmt(.constant, temp_name, null, product.*));
+        try stmts.append(scratch, try bld.stmtDeclRaw(.constant, temp_name, null, product));
         running = try bld.identRaw(temp_name);
     }
-    const add_fn = try ops.field(field_ty, "add");
-    const final_expr = try ops.call(add_fn, &.{ running.*, shared_base.* });
-    try stmts.append(scratch, try ops.retStmt(final_expr));
+    const final_expr = try bld.callField(field_ty, "add", .{ running, shared_base });
+    try stmts.append(scratch, try bld.stmtReturn(final_expr));
 
-    const slice_in = try ops.ptrType(.{
-        .kind = .{ .slice = null },
-        .child_type = field_ty,
-        .is_const = true,
-    });
+    const slice_in = try bld.slice(field_ty, .{ .is_const = true });
     var temp_params = [_]FunctionDeclaration.Parameter{
-        Bld.param("Field", (try bld.identRaw("type")).*, .@"comptime"),
-        Bld.param("input", slice_in.*, .none),
+        try bld.param("Field", Expression.ident("type"), .{ .qualifier = .@"comptime" }),
+        try bld.param("input", slice_in, .{}),
     };
-    const result = try bld.create(FunctionDeclaration, .{
-        .parameters = &temp_params,
-        .return_type = field_ty.*,
-        .body = .{ .statements = stmts.items },
-    });
+    const result = try bld.func(&temp_params, field_ty, stmts.items, .{});
     temp_params[0].name = "CLOBBERED";
     return result;
 }
@@ -377,21 +366,17 @@ test "Builder deep-copies dynamic loop descriptors, reuses literal slices, and r
 test "Builder constructs types, operators, access, control flow, and declarations accurately" {
     var bld = Builder.init(testing.allocator);
     defer bld.deinit();
-    const ops: Bld = .{ .builder = &bld };
 
-    const u8_ty = try bld.identRaw("u8");
-    const usize_ty = try bld.identRaw("usize");
+    const u8_ty = Expression.ident("u8");
+    const usize_ty = Expression.ident("usize");
     const zero = try bld.uint(0);
     const one = try bld.uint(1);
     const four = try bld.uint(4);
 
-    const status_enum = try bld.create(Container, .{
-        .kind = .{ .@"enum" = .{ .backing_type = u8_ty.*, .non_exhaustive = true } },
-        .members = &.{
-            dsl.fieldMem(try bld.escape("const"), null, zero.*),
-            dsl.fieldMem("ready", null, one.*),
-        },
-    });
+    var status_bld = bld.enumBuilder(.{ .backing_type = u8_ty, .non_exhaustive = true });
+    try status_bld.enumTag("const", zero);
+    try status_bld.enumTag("ready", one);
+    const status_enum = try status_bld.finish();
     try helpers.expectRenderedNamed(status_enum, "Status", .public,
         \\pub const Status = enum(u8) {
         \\    @"const" = 0,
@@ -400,10 +385,10 @@ test "Builder constructs types, operators, access, control flow, and declaration
         \\};
     );
 
-    const payload_union = try bld.create(Container, dsl.unionOf(.inferred, &.{
-        dsl.tagMem("empty"),
-        dsl.fieldMem("code", u8_ty.*, null),
-    }));
+    var payload_bld = bld.unionBuilder(.inferred);
+    try payload_bld.field("empty", null, null, .{});
+    try payload_bld.field("code", u8_ty, null, .{});
+    const payload_union = try payload_bld.finish();
     try helpers.expectRenderedNamed(payload_union, "Payload", .public,
         \\pub const Payload = union(enum) {
         \\    empty,
@@ -414,18 +399,14 @@ test "Builder constructs types, operators, access, control flow, and declaration
     const err_set = try bld.expr(.error_set_type, &.{ "Invalid", try bld.escape("const") });
     const ret_ty = try bld.expr(.error_union_type, .{
         .error_set = err_set,
-        .payload_type = usize_ty,
+        .payload_type = Expression.identPtr("usize"),
     });
-    const items_ty = try ops.ptrType(.{
-        .kind = .{ .slice = zero },
-        .child_type = u8_ty,
-        .is_const = true,
-    });
-    const opt_ptr_ty = try ops.optType(try ops.ptrType(.{ .kind = .single, .child_type = u8_ty }));
-    const items = try bld.ident("items");
-    const total = try bld.ident("total");
-    const idx = try bld.ident("index");
-    const slot = try bld.ident("slot");
+    const items_ty = try bld.slice(u8_ty, .{ .is_const = true, .sentinel = zero });
+    const opt_ptr_ty = try bld.opt(try bld.ptr(u8_ty, .{}));
+    const items = Expression.ident("items");
+    const total = Expression.ident("total");
+    const idx = Expression.ident("index");
+    const slot = Expression.ident("slot");
 
     const init_struct = try bld.expr(.initializer, &.{
         .entries = .{ .fields = &.{
@@ -438,87 +419,85 @@ test "Builder constructs types, operators, access, control flow, and declaration
         } },
         .trailing_comma = true,
     });
-    const init_arr = try bld.expr(.initializer, &.{
-        .type_expression = try ops.arrType(four, u8_ty),
-        .entries = .{ .elements = &.{ zero.*, one.* } },
-    });
+    const init_arr = try bld.arrayInit(try bld.array(four, u8_ty), .{ zero, one });
     const hex_ff = try bld.uintHex(@as(u64, 0xff));
-    const negated = try bld.expr(.unary, .{
-        .operator = .bit_not,
-        .operand = try bld.expr(.grouped, try ops.bin(.add, total, one)),
-    });
-    const reader_get = try ops.field(try bld.ident("reader"), "get");
+    const negated = try bld.unary(
+        .bit_not,
+        try bld.expr(.grouped, try bld.binary(.add, total, one)),
+    );
     const cond_val = try bld.expr(.@"if", &.{
-        .condition = try ops.bin(.equal_equal, idx, zero),
+        .condition = try bld.binary(.equal_equal, idx, zero),
         .then_expression = zero,
-        .else_expression = try bld.expr(.unary, .{
-            .operator = .@"try",
-            .operand = try ops.call(reader_get, &.{idx.*}),
-        }),
+        .else_expression = try bld.unary(
+            .@"try",
+            try bld.callField(Expression.ident("reader"), "get", .{idx}),
+        ),
     });
     const cont_stmt = try bld.stmt(.expression, .{ .@"continue" = &.{} });
     const brk_stmt = try bld.stmt(.expression, .{ .@"break" = &.{} });
     const undef_blk: Block = .{ .statements = &.{.{ .expression = Builder.undefExpr().* }} };
     const cont_assign: zast.ControlFlow.ContinueExpression = .{ .assignment = .{
-        .target = total.*,
-        .value = (try ops.bin(.add, total, one)).*,
+        .target = total,
+        .value = (try bld.binary(.add, total, one)).*,
     } };
-    const head_slice = try ops.slice(items, zero, one, zero);
-    const casted_expr = try ops.builtinCall("@intCast", &.{hex_ff.*});
-    const deref_out = try ops.deref(try ops.unwrap(try bld.ident("maybe_out")));
-
-    const kitchen_fn = try bld.create(FunctionDeclaration, .{
-        .parameters = &.{
-            Bld.param("items", items_ty.*, .none),
-            Bld.param("maybe_out", opt_ptr_ty.*, .none),
-            Bld.param("reader", null, .none),
-            Bld.param("_", usize_ty.*, .none),
-        },
-        .return_type = ret_ty.*,
-        .body = .{ .statements = &.{
-            try ops.declStmt(.variable, "total", usize_ty.*, zero.*),
-            try ops.declStmt(.constant, "head", null, head_slice.*),
-            try ops.setStmt(deref_out.*, (try ops.index(items, zero)).*),
-            try ops.declStmt(.constant, "cfg", null, init_struct.*),
-            try ops.declStmt(.constant, "buf", null, init_arr.*),
-            try ops.declStmt(.constant, "casted", null, casted_expr.*),
-            try ops.declStmt(.constant, "inv", null, negated.*),
-            try bld.stmt(.expression, .{ .block = &undef_blk }),
-            try bld.stmt(.@"for", .{
-                .inputs = &.{ .{ .expression = items.* }, dsl.rangeInput(zero.*, null) },
-                .captures = &.{ dsl.cap("slot", false), dsl.cap("index", false) },
-                .body = .{ .block = .{ .statements = &.{
-                    try bld.stmt(.@"if", .{
-                        .condition = try ops.bin(.equal_equal, slot, zero),
-                        .then_body = .{ .statement = &cont_stmt },
-                    }),
-                    try ops.setStmt(total.*, cond_val.*),
-                } } },
-            }),
-            try bld.stmt(.@"for", .{
-                .is_inline = true,
-                .inputs = &.{dsl.rangeInput(zero.*, four.*)},
-                .captures = &.{dsl.cap("_", false)},
-                .body = .{ .block = .{ .statements = &.{try ops.setStmt(
-                    (try bld.identRaw("_")).*,
-                    (try bld.expr(.unary, .{ .operator = .address_of, .operand = total })).*,
-                )} } },
-            }),
-            try bld.stmt(.@"while", .{
-                .condition = try ops.bin(.less_than, total, four),
-                .continue_expression = &cont_assign,
-                .body = .{ .block = .{ .statements = &.{brk_stmt} } },
-            }),
-            try ops.retStmt(total),
-        } },
+    const head_slice = try bld.expr(.postfix, .{
+        .base = Expression.identPtr("items"),
+        .operation = .{ .slice = &.{ .start = zero, .end = one, .sentinel = zero } },
     });
-
-    const record = try bld.create(Container, dsl.structOf(&.{
-        dsl.fieldMem("count", usize_ty.*, zero.*),
-        dsl.declMem("Prime", .public, .{ .value = (try bld.bigUintHex("ffffffff00000001")).* }),
-        dsl.declMem("Kind", .public, .{ .value = Expression.fromType(status_enum) }),
-        dsl.fnMem("run", kitchen_fn, .public),
+    const casted_expr = try bld.builtinCall("@intCast", .{hex_ff});
+    const deref_out = try bld.deref(try bld.expr(.postfix, .{
+        .base = Expression.identPtr("maybe_out"),
+        .operation = .unwrap_optional,
     }));
+
+    var fn_body = bld.blockBuilder(null);
+    _ = try fn_body.varDecl("total", usize_ty, zero);
+    _ = try fn_body.let("head", head_slice);
+    try fn_body.assign(deref_out, try bld.index(items, zero));
+    _ = try fn_body.let("cfg", init_struct);
+    _ = try fn_body.let("buf", init_arr);
+    _ = try fn_body.let("casted", casted_expr);
+    _ = try fn_body.let("inv", negated);
+    try fn_body.append(.{ .expression = .{ .block = &undef_blk } });
+    try fn_body.append(.{ .@"for" = .{
+        .inputs = &.{ .{ .expression = items }, dsl.rangeInput(zero.*, null) },
+        .captures = &.{ dsl.cap("slot", false), dsl.cap("index", false) },
+        .body = try bld.body(.{
+            try bld.stmt(.@"if", .{
+                .condition = try bld.binary(.equal_equal, slot, zero),
+                .then_body = .{ .statement = &cont_stmt },
+            }),
+            try bld.stmtAssign(total, cond_val),
+        }),
+    } });
+    try fn_body.append(.{ .@"for" = .{
+        .is_inline = true,
+        .inputs = &.{dsl.rangeInput(zero.*, four.*)},
+        .captures = &.{dsl.cap("_", false)},
+        .body = try bld.body(.{
+            try bld.stmtAssign(Expression.ident("_"), try bld.unary(.address_of, total)),
+        }),
+    } });
+    try fn_body.append(.{ .@"while" = .{
+        .condition = try bld.binary(.less_than, total, four),
+        .continue_expression = &cont_assign,
+        .body = try bld.body(.{brk_stmt}),
+    } });
+    try fn_body.ret(total);
+
+    const kitchen_fn = try bld.func(&.{
+        try bld.param("items", items_ty, .{}),
+        try bld.param("maybe_out", opt_ptr_ty, .{}),
+        try bld.param("reader", null, .{}),
+        try bld.param("_", usize_ty, .{}),
+    }, ret_ty, &fn_body, .{});
+
+    var record_bld = bld.structBuilder(.{});
+    try record_bld.field("count", usize_ty, zero, .{});
+    try record_bld.pubConst("Prime", null, try bld.bigUintHex("ffffffff00000001"));
+    try record_bld.pubConst("Kind", null, Expression.fromType(status_enum));
+    try record_bld.addMember(dsl.fnMem("run", kitchen_fn, .public));
+    const record = try record_bld.finish();
     try helpers.expectRenderedNamed(record, "Record", .public,
         \\pub const Record = struct {
         \\    count: usize = 0,
@@ -587,7 +566,7 @@ test "Builder constructs types, operators, access, control flow, and declaration
     const bad_enum = dsl.enumOf(dsl.ident("a; b"), &.{});
     inline for (.{
         .{ error.InvalidIdentifier, bld.identRaw("a; b") },
-        .{ error.InvalidIdentifier, ops.builtinCall("bad", &.{}) },
+        .{ error.InvalidIdentifier, bld.builtinCall("bad", .{}) },
         .{ error.InvalidIdentifier, bld.create(Container, bad_enum) },
         .{ error.InvalidLiteral, bld.bigUintDecimal("01") },
         .{ error.InvalidLiteral, bld.char(0x110000) },
@@ -597,9 +576,8 @@ test "Builder constructs types, operators, access, control flow, and declaration
 test "Builder freshName and escape slices reuse arena storage in O(1) without double-escaping" {
     var bld = Builder.init(testing.allocator);
     defer bld.deinit();
-    const ops: Bld = .{ .builder = &bld };
 
-    const u32_ty = try bld.identRaw("u32");
+    const u32_ty = Expression.ident("u32");
     const first = try bld.freshName("a-b");
     const second = try bld.freshName("a-b");
     const kw_tmp = try bld.freshName("const");
@@ -607,17 +585,17 @@ test "Builder freshName and escape slices reuse arena storage in O(1) without do
     try testing.expectEqualStrings("@\"a-b_1\"", second);
     try testing.expectEqualStrings("const_0", kw_tmp);
 
-    const sum_ab = try ops.bin(.add, try bld.identRaw(first), try bld.identRaw(second));
-    const total = try ops.bin(.add, sum_ab, try bld.identRaw(kw_tmp));
-    const calc_fn = try bld.create(FunctionDeclaration, .{
-        .return_type = u32_ty.*,
-        .body = .{ .statements = &.{
-            try ops.declStmt(.constant, first, null, (try bld.uint(1)).*),
-            try ops.declStmt(.variable, second, u32_ty.*, (try bld.uint(2)).*),
-            try ops.declStmt(.constant, kw_tmp, null, (try bld.uint(3)).*),
-            try ops.retStmt(total),
-        } },
+    const total = try bld.foldBinary(.add, .{
+        try bld.identRaw(first),
+        try bld.identRaw(second),
+        try bld.identRaw(kw_tmp),
     });
+    const calc_fn = try bld.func(&.{}, u32_ty, .{
+        try bld.stmtDeclRaw(.constant, first, null, 1),
+        try bld.stmtDeclRaw(.variable, second, u32_ty, 2),
+        try bld.stmtDeclRaw(.constant, kw_tmp, null, 3),
+        try bld.stmtReturn(total),
+    }, .{});
     try helpers.expectRenderedNamed(calc_fn, "compute", .public,
         \\pub fn compute() u32 {
         \\    const @"a-b_0" = 1;
@@ -629,9 +607,9 @@ test "Builder freshName and escape slices reuse arena storage in O(1) without do
 
     const zero = try bld.uint(0);
     for ([_]@FieldType(Declaration, "kind"){ .constant, .variable }) |kind| {
-        try testing.expectError(error.EmptyIdentifier, ops.declStmt(kind, "", null, zero.*));
+        try testing.expectError(error.EmptyIdentifier, bld.stmtDeclRaw(kind, "", null, zero));
         for ([_][]const u8{ "_", "u32", "const", "a-b", "a; b" }) |bad_name| {
-            const res = ops.declStmt(kind, bad_name, null, zero.*);
+            const res = bld.stmtDeclRaw(kind, bad_name, null, zero);
             try testing.expectError(error.InvalidIdentifier, res);
         }
     }
@@ -644,7 +622,7 @@ test "Builder freshName and escape slices reuse arena storage in O(1) without do
     try testing.expectEqualStrings("_", esc_disc);
 
     const val = try bld.ident("val");
-    const decl_stmt = try ops.declStmt(.constant, esc_kw, null, zero.*);
+    const decl_stmt = try bld.stmtDeclRaw(.constant, esc_kw, null, zero);
     const catch_expr = try bld.expr(.@"catch", .{ .left = val, .capture = esc_cap, .right = zero });
     const for_stmt = try bld.stmt(.@"for", .{
         .inputs = &.{.{ .expression = val.* }},
@@ -655,11 +633,11 @@ test "Builder freshName and escape slices reuse arena storage in O(1) without do
     try testing.expectEqual(esc_cap.ptr, catch_expr.@"catch".capture.?.ptr);
     try testing.expectEqual(esc_disc.ptr, for_stmt.@"for".captures[0].name.ptr);
 
-    const demo_fn = try bld.create(FunctionDeclaration, .{
-        .parameters = &.{Bld.param("val", null, .none)},
-        .return_type = u32_ty.*,
-        .body = .{ .statements = &.{ decl_stmt, for_stmt, try ops.retStmt(catch_expr) } },
-    });
+    const demo_fn = try bld.func(&.{try bld.param("val", null, .{})}, u32_ty, .{
+        decl_stmt,
+        for_stmt,
+        try bld.stmtReturn(catch_expr),
+    }, .{});
     try helpers.expectRenderedNamed(demo_fn, "escapeReuse", .public,
         \\pub fn escapeReuse(val: anytype) u32 {
         \\    const @"const" = 0;
@@ -701,7 +679,9 @@ fn buildFromMutableStackBuffers(bld: *Builder) !struct {
         ),
         .{ .expression = .{ .block = &stack_nested_blk } },
     };
-    var stack_params = [_]FunctionDeclaration.Parameter{Bld.param(&param_buf, stack_type, .none)};
+    var stack_params = [_]FunctionDeclaration.Parameter{
+        FunctionDeclaration.Parameter.typed(&param_buf, stack_type),
+    };
     const copied_fn = try bld.create(FunctionDeclaration, .{
         .parameters = &stack_params,
         .return_type = stack_type,
@@ -735,7 +715,7 @@ fn buildFromMutableStackBuffers(bld: *Builder) !struct {
     stack_inner_stmts[0] = stack_inner;
     stack_nested_blk = .{};
     stack_body[0] = stack_inner;
-    stack_params[0] = Bld.param("CLOBBER", null, .none);
+    stack_params[0] = FunctionDeclaration.Parameter.anytypeParam("CLOBBER");
     stack_decl = .{ .kind = .variable, .value = dsl.zero };
     inline for (.{ &stack_mems[0], &union_mems[0], &enum_mems[0] }) |mem|
         mem.* = dsl.tagMem("CLOBBER");
@@ -772,9 +752,8 @@ test "Builder deep-copies external buffers across expressions, statements, and a
         \\};
     );
 
-    const ops: Bld = .{ .builder = &bld };
     var shared = try bld.ident("seed");
-    for (0..30) |_| shared = try ops.bin(.add, shared, shared);
+    for (0..30) |_| shared = try bld.binary(.add, shared, shared);
     try testing.expectEqual(Expression.BinaryOperator.add, shared.binary.operator);
     try testing.expectEqual(shared.binary.left, shared.binary.right);
 }
@@ -806,7 +785,9 @@ test "Builder validates aggregate and nested external expression spellings recur
         .{ "", error.EmptyIdentifier }, .{ "a-b", bad_id_err },  .{ "const", bad_id_err },
         .{ "u32", bad_id_err },         .{ "a; b", bad_id_err },
     }) |case| {
-        const params = [_]FunctionDeclaration.Parameter{Bld.param(case[0], u32_ty.*, .none)};
+        const params = [_]FunctionDeclaration.Parameter{
+            FunctionDeclaration.Parameter.typed(case[0], u32_ty.*),
+        };
         const fn_res = bld.create(FunctionDeclaration, .{ .parameters = &params });
         try testing.expectError(case[1], fn_res);
     }
@@ -844,12 +825,11 @@ test "Builder validates aggregate and nested external expression spellings recur
         }
     }
 
-    const ops: Bld = .{ .builder = &bld };
     const bad_id: Expression = .{ .identifier = "left + 1" };
     inline for (.{
-        ops.retStmt(&bad_id),
-        ops.bin(.add, &bad_id, zero),
-        ops.call(callee, &.{bad_id}),
+        bld.stmtReturn(&bad_id),
+        bld.binary(.add, &bad_id, zero),
+        bld.call(callee, .{bad_id}),
         bld.create(FunctionDeclaration, .{
             .return_type = u32_ty.*,
             .body = .{ .statements = &.{.{ .expression = .{ .@"return" = &bad_id } }} },
@@ -891,7 +871,7 @@ test "Builder validates aggregate and nested external expression spellings recur
         .{ .{ .string_literal = "\"unterminated" }, bad_lit },
         .{ .{ .char_literal = "'\xc3'" }, bad_lit },
         .{ .{ .char_literal = "'ab'" }, bad_lit },
-    }) |case| try testing.expectError(case[1], ops.retStmt(&case[0]));
+    }) |case| try testing.expectError(case[1], bld.stmtReturn(&case[0]));
 }
 
 fn countDistinctCallSlices(
@@ -929,17 +909,13 @@ test "Builder preserves shared call and argument slices without exponential clon
     const add_fn = try bld.ident("add");
     const depth = 16;
 
-    const ops: Bld = .{ .builder = &bld };
     var owned_slices: [depth]usize = undefined;
     var owned_acc = try bld.ident("seed");
     for (0..depth) |level| {
-        owned_acc = try ops.call(add_fn, &.{ owned_acc.*, owned_acc.* });
+        owned_acc = try bld.call(add_fn, .{ owned_acc, owned_acc });
         owned_slices[level] = @intFromPtr(owned_acc.call.arguments.ptr);
     }
-    const owned_fn = try bld.create(FunctionDeclaration, .{
-        .return_type = u32_ty.*,
-        .body = .{ .statements = &.{try ops.retStmt(owned_acc)} },
-    });
+    const owned_fn = try bld.func(&.{}, u32_ty, .{try bld.stmtReturn(owned_acc)}, .{});
     try expectDistinctCallSlices(alloc, owned_fn, depth, &owned_slices, true);
 
     var ext_seed_buf = "seed".*;
@@ -1027,8 +1003,7 @@ fn buildW6Bundle(bld: *Builder, spec: W6Spec) !W6Bundle {
     const ml_expr = try bld.expr(.multiline_string_literal, spec.ml_lines);
     const err_expr = try bld.expr(.error_value, spec.err_name);
     const unreach_expr = try bld.expr(.unreachable_literal, {});
-    const ptr_expr = try (Bld{ .builder = bld }).ptrType(.{
-        .child_type = u8_ty,
+    const ptr_expr = try bld.ptr(u8_ty, .{
         .alignment = if (spec.export_full) align_eight else null,
         .@"addrspace" = generic_space,
         .is_const = spec.export_full,
@@ -1052,7 +1027,7 @@ fn buildW6Bundle(bld: *Builder, spec: W6Spec) !W6Bundle {
     const varargs_fn = try bld.create(FunctionDeclaration, .{
         .doc_comment = spec.doc,
         .modifier = .{ .@"extern" = spec.lib },
-        .parameters = &.{Bld.param("code", u32_ty.*, .none)},
+        .parameters = &.{FunctionDeclaration.Parameter.typed("code", u32_ty.*)},
         .is_var_args = true,
         .@"addrspace" = generic_space.*,
         .@"linksection" = section_expr.*,
@@ -1104,7 +1079,7 @@ test "Builder deep-clones and validates container, function_type, and all W6 syn
     try testing.expect(via_from_type.* == .container);
 
     var ret_name = "bool".*;
-    var params = [_]FunctionDeclaration.Parameter{Bld.param(null, f_type, .none)};
+    var params = [_]FunctionDeclaration.Parameter{.{ .type_spec = .{ .explicit = f_type } }};
     var local_fn: FunctionDeclaration = .{
         .parameters = &params,
         .return_type = .{ .identifier = &ret_name },
@@ -1114,7 +1089,7 @@ test "Builder deep-clones and validates container, function_type, and all W6 syn
     inline for (.{ &field_name, &field_type_name, &ret_name }) |buf| @memset(buf, 'Z');
     fields[0] = dsl.fieldMem("mutated", dsl.ident("i8"), null);
     local_box.members = &.{};
-    params[0] = Bld.param(null, dsl.ident("i8"), .none);
+    params[0] = .{ .type_spec = .{ .explicit = dsl.ident("i8") } };
     local_fn.parameters = &.{};
 
     for ([_]struct { *const Expression, []const u8, [:0]const u8 }{
@@ -1181,7 +1156,7 @@ test "Builder pre-checks reject invalid flat, W6, Modifier, and Postfix items wi
     defer bld.deinit();
 
     const leaf = dsl.ident("valid_leaf");
-    const param = Bld.param("arg", dsl.u32_ty, .none);
+    const param = FunctionDeclaration.Parameter.typed("arg", dsl.u32_ty);
     const bad_id = error.InvalidIdentifier;
     const bad_lit = error.InvalidLiteral;
     const bad_doc_box: Container = .{ .doc_comment = "bad\tdoc", .kind = .{ .@"struct" = .{} } };
@@ -1253,7 +1228,7 @@ fn allocationSweep(alloc: Allocator) !void {
     _ = try bld.string("hello\nworld");
     _ = try bld.char('⚡');
     const esc_tmp = try bld.freshName("a-b");
-    _ = try (Bld{ .builder = &bld }).declStmt(.variable, esc_tmp, null, (try bld.uint(1)).*);
+    _ = try bld.stmtDeclRaw(.variable, esc_tmp, null, 1);
     _ = try buildFromMutableStackBuffers(&bld);
     const leaf_call = dsl.callExpr(dsl.ident("mix"), &.{ dsl.ident("val"), dsl.ident("val") });
     const shared_call = dsl.callExpr(dsl.ident("mix"), &.{ leaf_call, leaf_call });
