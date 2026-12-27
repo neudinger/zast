@@ -7,12 +7,12 @@
 //! Run `zig build test` from `zast`.
 
 const std = @import("std");
-const testing = std.testing;
-const Allocator = std.mem.Allocator;
-const Ast = std.zig.Ast;
 const zast = @import("zast");
 const dsl = @import("dsl.zig");
 const helpers = @import("helpers.zig");
+const testing = std.testing;
+const Allocator = std.mem.Allocator;
+const Ast = std.zig.Ast;
 
 fn findNodeTag(tree: *const Ast, tag: Ast.Node.Tag) usize {
     return std.mem.findScalar(Ast.Node.Tag, tree.nodes.items(.tag), tag).?;

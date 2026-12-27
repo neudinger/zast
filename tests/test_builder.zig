@@ -3,11 +3,11 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
-const testing = std.testing;
-const Allocator = std.mem.Allocator;
 const zast = @import("zast");
 const dsl = @import("dsl.zig");
 const helpers = @import("helpers.zig");
+const testing = std.testing;
+const Allocator = std.mem.Allocator;
 const AstContext = zast.AstContext;
 const Block = zast.Block;
 const Builder = zast.Builder;
@@ -707,10 +707,10 @@ fn buildFromMutableStackBuffers(bld: *Builder) !struct {
         .members = &enum_mems,
     });
 
-    inline for (.{
+    for ([_][]u8{
         &ident_buf, &field_buf, &type_buf, &tag_buf, &param_buf, &local_buf, &cap_buf,
     }) |buf| @memset(buf, 'Z');
-    inline for (.{ &stack_ident, &stack_type, &stack_tag, &stack_field }) |slot|
+    for ([_]*Expression{ &stack_ident, &stack_type, &stack_tag, &stack_field }) |slot|
         slot.* = dsl.intLit("999");
     stack_inner = .{ .expression = .{ .@"continue" = &.{} } };
     stack_inner_stmts[0] = stack_inner;
@@ -718,7 +718,7 @@ fn buildFromMutableStackBuffers(bld: *Builder) !struct {
     stack_body[0] = stack_inner;
     stack_params[0] = FunctionDeclaration.Parameter.anytypeParam("CLOBBER");
     stack_decl = .{ .kind = .variable, .value = dsl.zero };
-    inline for (.{ &stack_mems[0], &union_mems[0], &enum_mems[0] }) |mem|
+    for ([_]*Container.Member{ &stack_mems[0], &union_mems[0], &enum_mems[0] }) |mem|
         mem.* = dsl.tagMem("CLOBBER");
     return .{ .record = record, .tagged = tagged, .status = status };
 }
@@ -1087,7 +1087,7 @@ test "Builder deep-clones and validates container, function_type, and all W6 syn
     };
     const fn_type_expr = try bld.expr(.function_type, &local_fn);
 
-    inline for (.{ &field_name, &field_type_name, &ret_name }) |buf| @memset(buf, 'Z');
+    for ([_][]u8{ &field_name, &field_type_name, &ret_name }) |buf| @memset(buf, 'Z');
     fields[0] = dsl.fieldMem("mutated", dsl.ident("i8"), null);
     local_box.members = &.{};
     params[0] = .{ .type_spec = .{ .explicit = dsl.ident("i8") } };
@@ -1121,7 +1121,7 @@ test "Builder deep-clones and validates container, function_type, and all W6 syn
         .ml_lines = &ml_lines,
         .err_name = &err_name_buf,
     });
-    inline for (.{
+    for ([_][]u8{
         &doc_buf,      &test_name_buf, &lib_buf,      &section_buf,
         &line_one_buf, &line_two_buf,  &err_name_buf,
     }) |buf| @memset(buf, 'Z');
@@ -1352,6 +1352,32 @@ test "Builder.typeOf reflects concrete Zig types with parser and AstGen parity" 
     defer bld.deinit();
 
     const ErrSet = error{ Invalid, Missing };
+    const LargeErrSet = error{
+        Err00,
+        Err01,
+        Err02,
+        Err03,
+        Err04,
+        Err05,
+        Err06,
+        Err07,
+        Err08,
+        Err09,
+        Err10,
+        Err11,
+        Err12,
+        Err13,
+        Err14,
+        Err15,
+        Err16,
+        Err17,
+        Err18,
+        Err19,
+        Err20,
+        Err21,
+        Err22,
+        Err23,
+    };
     const cases = .{
         .{ void, "pub const T = void;" },
         .{ bool, "pub const T = bool;" },
@@ -1375,6 +1401,16 @@ test "Builder.typeOf reflects concrete Zig types with parser and AstGen parity" 
         .{ anyerror!u32, "pub const T = anyerror!u32;" },
         .{ ErrSet![:0]const u8, "pub const T = error{ Invalid, Missing }![:0]const u8;" },
         .{
+            LargeErrSet,
+            "pub const T = error{ Err00, Err01, Err02, Err03, Err04, Err05, Err06, Err07, " ++
+                "Err08, Err09, Err10, Err11, Err12, Err13, Err14, Err15, Err16, Err17, Err18, " ++
+                "Err19, Err20, Err21, Err22, Err23 };",
+        },
+        .{ error{type}, "pub const T = error{ @\"type\" };" },
+        .{ error{@"while"}, "pub const T = error{ @\"while\" };" },
+        .{ error{_}, "pub const T = error{ @\"_\" };" },
+        .{ error{@"a-b"}, "pub const T = error{ @\"a-b\" };" },
+        .{
             *const fn (noalias *u32, ...) callconv(.c) void,
             "pub const T = *const fn (noalias *u32, ...) callconv(.c) void;",
         },
@@ -1384,8 +1420,8 @@ test "Builder.typeOf reflects concrete Zig types with parser and AstGen parity" 
         },
     };
     inline for (cases) |case| {
-        const ty = try bld.typeOf(case[0]);
-        const decl: Declaration = .{ .value = ty.* };
+        const reflected_type = try bld.typeOf(case[0]);
+        const decl: Declaration = .{ .value = reflected_type.* };
         var owned = try helpers.emitOwnedDeclaration(alloc, decl, "T", .public);
         defer owned.deinit(alloc);
         try helpers.expectConstructedAst(alloc, &owned.tree, case[1]);

@@ -143,9 +143,11 @@ pub const Diagnostics = struct {
         invalid_descriptor,
         /// Empty or malformed identifier or builtin spelling.
         invalid_identifier,
-        /// Malformed integer, string, or character literal spelling.
+        /// Malformed integer, float, string, multiline string, character, doc-comment,
+        /// `extern` library, or `test`-name literal spelling.
         invalid_literal,
-        /// Empty, primitive, or malformed capture spelling in `if`, `for`, or `while`.
+        /// Empty, primitive, or malformed capture spelling in `if`, `for`, `while`,
+        /// `catch`, or `switch`.
         invalid_capture,
         /// Descriptor pointer or slice graph contains a cycle.
         cycle_detected,

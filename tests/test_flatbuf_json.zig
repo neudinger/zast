@@ -2,12 +2,12 @@
 //! `generated_reading` is the example's actual stdout supplied by the build graph.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
-const testing = std.testing;
 const example = @import("flatbuf_json");
 const generated = @import("generated_reading");
 const reflection = @import("reflection");
 const helpers = @import("helpers.zig");
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
 
 fn parseDemoSchema(allocator: Allocator) !std.json.Parsed(example.Schema) {
     return std.json.parseFromSlice(example.Schema, allocator, example.json, .{});

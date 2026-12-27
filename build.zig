@@ -23,13 +23,13 @@ const doc_files = [_][]const u8{
 };
 
 const simple_example_slugs = [_][]const u8{
-    "declarations",             "comments",               "struct",             "enum",
-    "union",                    "function",               "function-types",     "blocks",
-    "rich-functions",           "initializers",           "type-composition",   "calls",
-    "compound-types",           "checked-lifecycle",      "operators",          "access",
-    "control-flow",             "generics",               "function-modifiers", "builder",
-    "identifiers-and-literals", "extended-control-flow",  "switch-and-labels",  "validation",
-    "computational-evaluator",  "doc-comments-and-tests", "qualifiers-and-abi",
+    "declarations",             "comments",              "struct",             "enum",
+    "union",                    "function",              "function-types",     "blocks",
+    "rich-functions",           "initializers",          "type-composition",   "calls",
+    "compound-types",           "checked-lifecycle",     "operators",          "access",
+    "control-flow",             "generics",              "function-modifiers", "builder",
+    "identifiers-and-literals", "extended-control-flow", "switch-and-labels",  "validation",
+    "doc-comments-and-tests",   "qualifiers-and-abi",
 };
 
 const ExampleOpts = struct {
@@ -133,18 +133,17 @@ pub fn build(builder: *Build) void {
     const examples = examples_blk: {
         const install_desc = "Install all runnable example executables";
         const install_all = builder.step("install-examples", install_desc);
-        var eval_mod: *Module = undefined;
         for (simple_example_slugs) |slug| {
-            const mod = addExample(builder, slug, zast_opts, install_all, .{});
-            if (std.mem.eql(u8, slug, "computational-evaluator")) eval_mod = mod;
+            _ = addExample(builder, slug, zast_opts, install_all, .{});
         }
         _ = addExample(builder, "json-schema", json_opts, install_all, .{
             .path = "examples/json_schema/main.zig",
             .exec_name = "zast",
             .run_alias = "run",
         });
+        const eval = addExample(builder, "computational-evaluator", zast_opts, install_all, .{});
         break :examples_blk .{
-            .evaluator = eval_mod,
+            .evaluator = eval,
             .flatbuf = addExample(builder, "flatbuf-json", json_opts, install_all, .{
                 .path = "examples/flatbuf_json/main.zig",
                 .description = "Run the small FlatBuffers schema JSON example",
@@ -202,9 +201,15 @@ pub fn build(builder: *Build) void {
         const fail_step = builder.step("test-compile-fail", fail_desc);
         for (compile_fail.cases) |case| {
             const source = fail_files.add(builder.fmt("{s}.zig", .{case.name}), case.source);
+            const case_opts = if (case.target_query) |query| target_blk: {
+                var custom = options;
+                custom.target = builder.resolveTargetQuery(query);
+                custom.imports = &.{.{ .name = "zast", .module = builder.createModule(custom) }};
+                break :target_blk custom;
+            } else zast_opts;
             const rejected = builder.addObject(.{
                 .name = builder.fmt("compile-fail-{s}", .{case.name}),
-                .root_module = module(builder, source, zast_opts),
+                .root_module = module(builder, source, case_opts),
             });
             rejected.expect_errors = .{ .contains = case.expected };
             fail_step.dependOn(&rejected.step);

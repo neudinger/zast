@@ -318,14 +318,14 @@ const std = @import("std");
 const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const AstContext = @import("AstContext.zig");
-const ChildNodes = @import("ChildNodes.zig");
-const expr_mod = @import("Expression.zig");
-const Expression = expr_mod.Expression;
 const Block = @import("Block.zig");
+const ChildNodes = @import("ChildNodes.zig");
 const Declaration = @import("Declaration.zig");
+const expr_mod = @import("Expression.zig");
 const Ast = std.zig.Ast;
 const EmitError = errors.EmitError;
 const Emitter = AstContext.Emitter;
+const Expression = expr_mod.Expression;
 const NodeIndex = Ast.Node.Index;
 const OptNode = Ast.Node.OptionalIndex;
 const Self = @This();
@@ -533,7 +533,8 @@ pub fn emitType(self: *const Self, out: Emitter) EmitError!NodeIndex {
 /// ### Errors
 ///
 /// Header and parameter specifications are checked before AST writes
-/// (`InvalidFunctionModifier`, `UnexpectedFunctionBody`, `MissingParameterName`);
+/// (`InvalidFunctionModifier`, `InvalidDeclaration` for a labeled `body`,
+/// `UnexpectedFunctionBody`, `MissingParameterName`);
 /// `ParameterCountMismatch` is reported during emission if the number of emitted
 /// typed parameters differs from the reserved count. Mid-emission, allocation, or
 /// child type errors may leave partial output, with no rollback.

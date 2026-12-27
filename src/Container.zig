@@ -89,10 +89,10 @@ const AstContext = @import("AstContext.zig");
 const ChildNodes = @import("ChildNodes.zig");
 const Declaration = @import("Declaration.zig");
 const expr_mod = @import("Expression.zig");
-const Expression = expr_mod.Expression;
 const Field = @import("Field.zig");
 const FunctionDeclaration = @import("FunctionDeclaration.zig");
 const Ast = std.zig.Ast;
+const Expression = expr_mod.Expression;
 const Emitter = AstContext.Emitter;
 const TokenTag = std.zig.Token.Tag;
 

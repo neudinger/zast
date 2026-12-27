@@ -25,13 +25,13 @@
 //! Run `zig build test` from `zast`.
 
 const std = @import("std");
+const zast = @import("zast");
+const dsl = @import("dsl.zig");
+const helpers = @import("helpers.zig");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const Token = std.zig.Token;
-const zast = @import("zast");
-const dsl = @import("dsl.zig");
-const helpers = @import("helpers.zig");
 const AstContext = zast.AstContext;
 const Vis = zast.Declaration.Visibility;
 

@@ -25,14 +25,14 @@
 //! verifies compiled runtime semantics separately.
 
 const std = @import("std");
-const testing = std.testing;
-const Allocator = std.mem.Allocator;
-const Ast = std.zig.Ast;
-const Token = std.zig.Token;
 const zast = @import("zast");
 const generated_smoke = @import("generated_smoke");
 const dsl = @import("dsl.zig");
 const helpers = @import("helpers.zig");
+const testing = std.testing;
+const Allocator = std.mem.Allocator;
+const Ast = std.zig.Ast;
+const Token = std.zig.Token;
 const AstContext = zast.AstContext;
 const OwnedAst = AstContext.OwnedAst;
 const Block = zast.Block;

@@ -6,10 +6,10 @@
 //! generated Zig execution semantics; it is not a proof system or cryptographic library.
 
 const std = @import("std");
-const testing = std.testing;
 const evaluator = @import("computational_evaluator");
 const generated = @import("generated_evaluator");
 const helpers = @import("helpers.zig");
+const testing = std.testing;
 
 const modulus: u32 = 17;
 

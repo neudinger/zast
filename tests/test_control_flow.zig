@@ -29,14 +29,14 @@
 //!   and deterministic allocation-failure sweeps (`resize_fail_index = 0`).
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
-const testing = std.testing;
-const Ast = std.zig.Ast;
-const Token = std.zig.Token;
 const zast = @import("zast");
 const generated_smoke = @import("generated_smoke");
 const dsl = @import("dsl.zig");
 const helpers = @import("helpers.zig");
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+const Ast = std.zig.Ast;
+const Token = std.zig.Token;
 const AstContext = zast.AstContext;
 const Block = zast.Block;
 const Builder = zast.Builder;

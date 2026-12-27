@@ -11,15 +11,17 @@ pub const Case = struct {
     name: []const u8,
     source: []const u8,
     expected: []const u8,
+    target_query: ?std.Target.Query = null,
 };
 
-const Sig = enum { none, alloc, ctx, builder, mut_ptr, sent_slice };
+const Sig = enum { none, alloc, ctx, builder, mut_ptr, mut_slice, sent_slice };
 const sigs = [_][]const u8{
     "",
     "alloc: std.mem.Allocator",
     "alloc: std.mem.Allocator, ctx: *zast.AstContext",
     "builder: *zast.Builder",
     "builder: *zast.Builder, ptr: *u32",
+    "builder: *zast.Builder, slice: []zast.Expression",
     "builder: *zast.Builder, slice: [:0]const u8",
 };
 
@@ -101,6 +103,11 @@ const specs = [_]struct { struct { Sig, []const u8 }, []const u8, []const u8 }{
         "Builder expects const pointer, found *u32",
     },
     .{
+        .{ .mut_slice, "builder_mutable_slice" },
+        "_ = try builder.create([]zast.Expression, slice);",
+        "Builder expects const pointer, found []Expression.Expression",
+    },
+    .{
         .{ .sent_slice, "builder_sentinel_slice" },
         "_ = try builder.create([:0]const u8, slice);",
         "Builder unsupported sentinel slice: [:0]const u8",
@@ -169,6 +176,12 @@ const specs = [_]struct { struct { Sig, []const u8 }, []const u8, []const u8 }{
             "    );\n    _ = try builder.typeOf(fn () callconv(custom_cc) void);",
         "): non-default options",
     },
+    .{
+        .{ .builder, "builder_type_of_required_field_callconv" },
+        "_ = try builder.typeOf(fn () callconv(.{ .riscv64_interrupt = .{ .mode = .machine } }) " ++
+            "void);",
+        "Builder.typeOf unsupported calling convention (riscv64_interrupt): non-default options",
+    },
 };
 
 pub const cases: []const Case = &cases_blk: {
@@ -179,12 +192,21 @@ pub const cases: []const Case = &cases_blk: {
             bad_member_decl
         else
             "";
+        const target_query: ?std.Target.Query = if (std.mem.eql(
+            u8,
+            name,
+            "builder_type_of_required_field_callconv",
+        ))
+            .{ .cpu_arch = .riscv64, .os_tag = .freestanding }
+        else
+            null;
         result[idx] = .{
             .name = name,
             .source = "const std = @import(\"std\");\nconst zast = @import(\"zast\");\n" ++
                 preamble ++ "fn check(" ++ sigs[@backingInt(sig)] ++ ") !void {\n    " ++
                 spec[1] ++ "\n}\ncomptime {\n    _ = &check;\n}\n",
             .expected = spec[2],
+            .target_query = target_query,
         };
     }
     const final = result;

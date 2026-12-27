@@ -61,7 +61,7 @@ pub fn checkQuoted(quoted: []const u8, for_identifier: bool, mode: QuotedMode) b
 
 /// Report whether `byte` is permitted inside a single-line Zig doc comment or `\\` string line.
 ///
-/// Matches Zig `0.17.0` `Tokenizer.zig`: rejects NUL, `\r`, `\t`, ASCII control characters
+/// Matches Zig `0.17.0` `tokenizer.zig`: rejects NUL, `\r`, `\t`, ASCII control characters
 /// (`0x00..0x1f`), and DEL (`0x7f`).
 pub fn isLineTextByte(byte: u8) bool {
     return byte >= 0x20 and byte != 0x7f;
