@@ -1364,6 +1364,49 @@ fn scopedBuildersScenario(alloc: Allocator) !void {
     , rendered);
 }
 
+test "Builder.typeOf reflects concrete Zig types with parser and AstGen parity" {
+    const alloc = testing.allocator;
+    var bld = Builder.init(alloc);
+    defer bld.deinit();
+
+    const ErrSet = error{ Invalid, Missing };
+    const cases = .{
+        .{ void, "pub const T = void;" },
+        .{ bool, "pub const T = bool;" },
+        .{ u8, "pub const T = u8;" },
+        .{ usize, "pub const T = usize;" },
+        .{ f64, "pub const T = f64;" },
+        .{ noreturn, "pub const T = noreturn;" },
+        .{ type, "pub const T = type;" },
+        .{ *anyopaque, "pub const T = *anyopaque;" },
+        .{ *const anyopaque, "pub const T = *const anyopaque;" },
+        .{ ?u64, "pub const T = ?u64;" },
+        .{ []const u8, "pub const T = []const u8;" },
+        .{ [:0]const u8, "pub const T = [:0]const u8;" },
+        .{ [*:0]const u8, "pub const T = [*:0]const u8;" },
+        .{ [*c]const u8, "pub const T = [*c]const u8;" },
+        .{ *const [3]u64, "pub const T = *const [3]u64;" },
+        .{ [4:0]u8, "pub const T = [4:0]u8;" },
+        .{ [2:null]?*u8, "pub const T = [2:null]?*u8;" },
+        .{ []const []const ?u32, "pub const T = []const []const ?u32;" },
+        .{ *allowzero align(8) volatile u32, "pub const T = *allowzero align(8) volatile u32;" },
+        .{ anyerror!u32, "pub const T = anyerror!u32;" },
+        .{ ErrSet![:0]const u8, "pub const T = error{ Invalid, Missing }![:0]const u8;" },
+        .{
+            *const fn (noalias *u32, ...) callconv(.c) void,
+            "pub const T = *const fn (noalias *u32, ...) callconv(.c) void;",
+        },
+    };
+    inline for (cases) |case| {
+        const ty = try bld.typeOf(case[0]);
+        const decl: Declaration = .{ .value = ty.* };
+        var owned = try helpers.emitOwnedDeclaration(alloc, decl, "T", .public);
+        defer owned.deinit(alloc);
+        try helpers.expectConstructedAst(alloc, &owned.tree, case[1]);
+        try helpers.expectAstGenCleanTree(alloc, owned.tree);
+    }
+}
+
 test "BlockBuilder and ContainerBuilder accumulate SSA statements and members across OOM" {
     try scopedBuildersScenario(testing.allocator);
     try helpers.checkAllocationFailures(scopedBuildersScenario, .{});

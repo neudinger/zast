@@ -610,6 +610,137 @@ pub fn make(self: *Self, comptime Target: type, desc: Target) BuildError!Target 
     return self.cloneAs(Target, desc);
 }
 
+/// Reflect a concrete, portable Zig type `T` into a `zast` type `Expression`.
+///
+/// Supports primitives (`void`, `bool`, `noreturn`, `type`, `anyopaque`, integers, floats),
+/// optionals, arrays (with sentinels), pointers and slices (`const`, `volatile`, `allowzero`,
+/// non-natural `align`, non-generic `addrspace`, sentinels, and `[*c]`), `anyerror` and
+/// explicit `error{ ... }` sets, error unions, and function types (`callconv`, `noalias`,
+/// `varargs`).
+///
+/// Rejects named structs, enums, unions, custom opaques, `comptime_int`, and `comptime_float`
+/// at compile time via `@compileError` because their `@typeName` paths are not portable across
+/// generated files.
+pub fn typeOf(self: *Self, comptime TargetType: type) AllocError!*const Expression {
+    if (comptime TargetType == anyopaque) return self.box(Expression.ident("anyopaque"));
+    return switch (comptime @typeInfo(TargetType)) {
+        .void, .bool, .noreturn, .type, .int, .float => self.box(
+            Expression.ident(@typeName(TargetType)),
+        ),
+        .optional => |info| self.box(Expression{ .optional_type = try self.typeOf(info.child) }),
+        .array => |info| self.box(Expression{ .array_type = .{
+            .length = try self.uint(@as(usize, info.len)),
+            .sentinel = if (comptime info.sentinel()) |sent|
+                try self.sentinelExpr(info.child, sent)
+            else
+                null,
+            .child_type = try self.typeOf(info.child),
+        } }),
+        .pointer => |info| pointer_blk: {
+            const sent = if (comptime info.sentinel_ptr != null)
+                try self.sentinelExpr(info.child, info.sentinel().?)
+            else
+                null;
+            const kind: Expression.PointerType.Kind = switch (info.size) {
+                .one => .single,
+                .c => .c,
+                .many => .{ .many = sent },
+                .slice => .{ .slice = sent },
+            };
+            const natural = if (comptime info.child == anyopaque) 1 else @alignOf(info.child);
+            const align_expr = if (comptime info.attrs.@"align") |val|
+                if (val != natural) try self.uint(val) else null
+            else
+                null;
+            const space_expr = if (comptime info.attrs.@"addrspace") |space|
+                if (space != .generic) try self.box(Expression.tag(@tagName(space))) else null
+            else
+                null;
+            const spec: Expression.PointerType = .{
+                .child_type = try self.typeOf(info.child),
+                .kind = kind,
+                .is_const = info.attrs.@"const",
+                .is_volatile = info.attrs.@"volatile",
+                .is_allowzero = info.size != .c and info.attrs.@"allowzero",
+                .alignment = align_expr,
+                .@"addrspace" = space_expr,
+            };
+            break :pointer_blk self.box(Expression{ .pointer_type = try self.box(spec) });
+        },
+        .error_set => |info| if (info.error_names) |names| err_blk: {
+            const escaped: []const []const u8 = comptime esc_blk: {
+                var items: [names.len][]const u8 = undefined;
+                for (names, 0..) |name, idx|
+                    items[idx] = std.fmt.comptimePrint("{f}", .{std.zig.fmtId(name)});
+                const frozen = items;
+                break :esc_blk &frozen;
+            };
+            break :err_blk self.box(Expression{ .error_set_type = escaped });
+        } else self.box(Expression.ident("anyerror")),
+        .error_union => |info| self.box(Expression{ .error_union_type = .{
+            .error_set = try self.typeOf(info.error_set),
+            .payload_type = try self.typeOf(info.payload),
+        } }),
+        .@"fn" => |info| fn_blk: {
+            const ret_type = info.return_type orelse
+                @compileError("Builder.typeOf does not support generic function return types");
+            const params = try self.allocator().alloc(
+                FunctionDeclaration.Parameter,
+                info.param_types.len,
+            );
+            inline for (info.param_types, info.param_attrs, 0..) |param_ty, attrs, idx| {
+                params[idx] = .{
+                    .name = null,
+                    .qualifier = if (attrs.@"noalias") .@"noalias" else .none,
+                    .type_spec = if (param_ty) |concrete|
+                        .{ .explicit = (try self.typeOf(concrete)).* }
+                    else
+                        .@"anytype",
+                };
+            }
+            _ = try self.track(@as([]const FunctionDeclaration.Parameter, params));
+            const cc_expr: ?Expression = comptime cc_blk: {
+                const conv = info.attrs.@"callconv";
+                if (conv == .auto) break :cc_blk null;
+                if (std.meta.eql(conv, std.builtin.CallingConvention.c))
+                    break :cc_blk Expression.tag("c");
+                const Payload = @TypeOf(@field(conv, @tagName(conv)));
+                const is_default = Payload == void or
+                    (@typeInfo(Payload) == .@"struct" and
+                        std.meta.eql(@field(conv, @tagName(conv)), Payload{}));
+                if (!is_default) @compileError(
+                    "Builder.typeOf unsupported calling convention: " ++ @tagName(conv),
+                );
+                break :cc_blk Expression.tag(@tagName(conv));
+            };
+            const fn_ptr = try self.box(FunctionDeclaration{
+                .parameters = params,
+                .is_var_args = info.attrs.varargs,
+                .calling_convention = cc_expr,
+                .return_type = (try self.typeOf(ret_type)).*,
+            });
+            break :fn_blk self.box(Expression{ .function_type = fn_ptr });
+        },
+        else => @compileError("Builder.typeOf does not support type: " ++ @typeName(TargetType)),
+    };
+}
+
+fn sentinelExpr(
+    self: *Self,
+    comptime Child: type,
+    comptime value: Child,
+) AllocError!*const Expression {
+    return switch (@typeInfo(Child)) {
+        .int => self.int(value),
+        .bool => boolean(value),
+        .optional => if (value == null)
+            nullExpr()
+        else
+            @compileError("Builder.typeOf supports only null optional sentinels"),
+        else => @compileError("Builder.typeOf unsupported sentinel type: " ++ @typeName(Child)),
+    };
+}
+
 /// Allocate a single-item pointer type (`*child` with optional qualifiers in `options`).
 pub fn ptr(self: *Self, child: anytype, options: PtrOptions) BuildError!*const Expression {
     return self.ptrExpr(try self.toExprPtr(child), .single, options);

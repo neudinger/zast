@@ -131,6 +131,16 @@ const specs = [_]struct { struct { Sig, []const u8 }, []const u8, []const u8 }{
         "_ = try builder.foldBinary(.add, .{});",
         "foldBinary requires at least one operand",
     },
+    .{
+        .{ .builder, "builder_type_of_named_struct" },
+        "const Local = struct { value: u32 };\n    _ = try builder.typeOf(Local);",
+        "Builder.typeOf does not support type: builder_type_of_named_struct.check.Local",
+    },
+    .{
+        .{ .builder, "builder_type_of_comptime_int" },
+        "_ = try builder.typeOf(comptime_int);",
+        "Builder.typeOf does not support type: comptime_int",
+    },
 };
 
 pub const cases: []const Case = &cases_blk: {
