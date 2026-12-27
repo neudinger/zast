@@ -39,23 +39,28 @@ pub const ContextError = IndexError || error{
     MissingRootNode,
     /// Node zero is not `.root`, `.root` was added twice, or `.root` was added as a decl.
     InvalidRootNode,
-    /// Operation was called when `state != .building` or after appending a `.eof` token.
+    /// Operation was called when `state != .building`, after appending a `.eof` token,
+    /// or when checked `emitRoot(.doc, ...)` runs after declarations or non-doc tokens.
     InvalidLifecycle,
     /// `null` spelling was passed to `Emitter.token` for a tag whose `lexeme()` is `null`.
     MissingTokenSpelling,
     /// Built AST buffers violate a structural invariant (invalid node, token,
-    /// `extra_data`, or declaration index, non-monotonic token offsets, stray `.eof`,
-    /// empty `multiline_string_literal`, or an unfilled `ChildNodes` sentinel slot).
+    /// `extra_data`, or declaration index, non-monotonic or out-of-range token offsets,
+    /// stray `.eof`/`.invalid` tokens, reachable node cycle or duplicate parent edge,
+    /// mismatched main-token tag or neighbor bounds, child `firstToken` underflow,
+    /// invalid root declaration tag, empty `multiline_string_literal`, or an unfilled
+    /// `ChildNodes` sentinel slot).
     InvalidAstInvariant,
 };
 
 /// Flat descriptor validation error set across declarations, functions,
-/// containers, and control flow (all 15 structural error tags).
+/// containers, control flow, and builder combinators (all 16 structural error tags).
 pub const DescriptorError = error{
     /// `is_comptime = true` was used on a `const` binding or outside a private local `var`.
     InvalidComptimeDeclaration,
     /// A declaration uses an invalid modifier, clause, initializer, local/global qualifier,
-    /// doc comment on a local binding, or labeled `test` or function block.
+    /// doc comment on a local binding, labeled `test` or function block, or misplaced or
+    /// duplicate non-exhaustive enum `_` wildcard.
     InvalidDeclaration,
     /// A named function or method definition contains a parameter with `name == null`.
     MissingParameterName,
@@ -79,7 +84,8 @@ pub const DescriptorError = error{
     /// A struct specifies a non-null `backing_type` when `layout != .@"packed"`.
     UnexpectedBackingType,
     /// A container field uses `comptime` outside an automatic `struct` or without a default
-    /// value, or uses `align` on an `enum`, `packed struct`, or untyped field.
+    /// value, uses `align` on an `enum`, `packed struct`, or untyped field, assigns a value
+    /// to an enum `_` wildcard, or assigns a value on a union other than `union(enum(T))`.
     InvalidFieldQualifier,
     /// A `for` loop has zero inputs (`inputs.len == 0`).
     EmptyForInputs,
@@ -92,6 +98,9 @@ pub const DescriptorError = error{
     InvalidBranchStatement,
     /// A `switch` prong has a non-null empty `items` slice (`items = &.{}`).
     InvalidSwitchProng,
+    /// A runtime operand slice passed to a non-empty combinator (such as `Builder.foldBinary`)
+    /// contained zero elements.
+    EmptyOperandList,
 };
 
 /// Identifier escaping, validation, and deterministic fresh-name scope failures.
@@ -125,6 +134,8 @@ pub const GraphError = error{
 pub const ValidationError = GraphError || error{
     /// Estimated emitted AST node count exceeds `Validation.Options.max_emitted_nodes`.
     NodeBudgetExceeded,
+    /// Estimated emitted source byte count exceeds `Validation.Options.max_emitted_bytes`.
+    ByteBudgetExceeded,
     /// An opaque custom descriptor (`Expression.fromType` or custom root emitter) was
     /// rejected under `Validation.OpaquePolicy.reject`.
     OpaqueDescriptorUnchecked,

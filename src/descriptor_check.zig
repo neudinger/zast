@@ -97,13 +97,29 @@ pub const NodeKey = struct {
 /// Semantic role of a Zig name checked during descriptor validation.
 pub const NameRole = enum { identifier, builtin, binding, capture, parameter };
 
+/// Return whether `spelling` is bare `"_"` or an escaped identifier (such as `@"\x5f"` or
+/// `@"\u{5f}"`) that Zig `0.17.0`'s `Ast.Render` unquotes into bare `"_"`.
+///
+/// Literal `@"_"` returns `false` because `Ast.Render` preserves it quoted.
+pub fn isRenderedUnderscore(spelling: []const u8) bool {
+    return std.zig.isUnderscore(spelling) or (spelling.len > 4 and
+        spelling[0] == '@' and spelling[1] == '"' and
+        token_check.checkQuoted(spelling[1..], true, .{ .equals = "_" }));
+}
+
 /// Validate a Zig identifier or builtin spelling according to its semantic `role`.
 pub fn validateNameRole(role: NameRole, spelling: []const u8) errors.IdentifierError!void {
     if (role == .builtin) return Identifier.validate(.builtin, spelling);
     try Identifier.validate(.identifier, spelling);
-    if ((role == .binding and std.zig.isUnderscore(spelling)) or
+    if ((role == .binding and isRenderedUnderscore(spelling)) or
         (role != .identifier and std.zig.isPrimitive(spelling)))
         return error.InvalidIdentifier;
+}
+
+/// Validate a `ControlFlow.Capture` spelling and reject pointer captures on discard (`|*_ |`).
+pub fn capture(cap: ControlFlow.Capture) errors.IdentifierError!void {
+    try validateNameRole(.capture, cap.name);
+    if (cap.by_pointer and isRenderedUnderscore(cap.name)) return error.InvalidIdentifier;
 }
 
 /// Map a descriptor struct's string field name to its `NameRole` at compile time.
@@ -218,11 +234,13 @@ pub fn container(
             return failSlot(out, "non_exhaustive", error.MissingBackingType),
         .@"union" => {},
     }
+    const enum_info = if (desc.kind == .@"enum") desc.kind.@"enum" else null;
     const need_type = desc.kind == .@"struct" or
         (desc.kind == .@"union" and desc.kind.@"union" == .untagged);
     const layout = if (desc.kind == .@"struct") desc.kind.@"struct".layout else null;
     var fields_seen = false;
     var fields_ended = false;
+    var wildcard_seen = false;
     for (desc.members, 0..) |member, index| {
         if (member != .field and fields_seen) fields_ended = true;
         switch (member) {
@@ -232,15 +250,25 @@ pub fn container(
                     return failSeg(out, field_seg, error.MissingFieldType);
                 const bad_comptime = field.is_comptime and
                     (layout != .automatic or field.value == null);
-                const bad_align = field.alignment != null and (desc.kind == .@"enum" or
+                const bad_align = field.alignment != null and (enum_info != null or
                     layout == .@"packed" or field.type_expression == null);
-                if (bad_comptime or bad_align)
+                const bad_union_val = desc.kind == .@"union" and
+                    desc.kind.@"union" != .backing_type and field.value != null;
+                if (bad_comptime or bad_align or bad_union_val)
                     return failSeg(out, field_seg, error.InvalidFieldQualifier);
                 if (fields_ended) return failIdx(out, "members", index, error.NonContiguousFields);
-                if (desc.kind == .@"enum") {
-                    if (desc.kind.@"enum".backing_type == null and
-                        (field.value != null or std.mem.eql(u8, field.name, "_")))
+                if (enum_info) |info| {
+                    const is_wildcard = isRenderedUnderscore(field.name);
+                    if (info.backing_type == null and (field.value != null or is_wildcard))
                         return failIdx(out, "fields", index, error.MissingBackingType);
+                    if (wildcard_seen) return failSeg(out, field_seg, error.InvalidDeclaration);
+                    if (is_wildcard) {
+                        if (field.value != null)
+                            return failSeg(out, field_seg, error.InvalidFieldQualifier);
+                        if (info.non_exhaustive)
+                            return failSeg(out, field_seg, error.InvalidDeclaration);
+                        wildcard_seen = true;
+                    }
                     if (comptime check_enum_types) if (field.type_expression != null)
                         return failIdx(out, "fields", index, error.UnexpectedEnumFieldType);
                 }
@@ -264,6 +292,8 @@ pub fn container(
             },
         }
     }
+    if (enum_info) |info| if (info.non_exhaustive and fields_ended)
+        return failSlot(out, "non_exhaustive", error.NonContiguousFields);
 }
 
 /// Validate a function's `modifier`, prototype clauses, and `extern` body compatibility.

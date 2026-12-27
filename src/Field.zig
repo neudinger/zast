@@ -13,9 +13,10 @@
 //! `enum` kinds; this struct does not validate container-specific rules itself.
 //!
 //! Use `Declaration` for a `const`/`var` binding: a field has no binding keyword
-//! or visibility and ends in a comma. A union field describes a payload's type;
-//! leave `value` null and use `Expression.initializer` (with `.fields`) to
-//! construct a payload value.
+//! or visibility and ends in a comma. On a `union`, `value` is valid only for
+//! `union(enum(T))` explicit integer tag values; for all other unions, leave
+//! `value` null and use `Expression.initializer` (with `.fields`) to construct
+//! a payload value.
 //!
 //! ## Ownership and errors
 //!
@@ -109,7 +110,8 @@ type_expression: ?Expression = null,
 /// Optional borrowed `align(expr)` qualifier emitted after `: T` (valid on typed non-packed
 /// struct and union fields).
 alignment: ?*const Expression = null,
-/// Optional `= expression`; enum tag value or a struct field's default value.
+/// Optional `= expression`; enum tag value, `union(enum(T))` tag value, or a struct
+/// field's default value.
 value: ?Expression = null,
 
 comptime {

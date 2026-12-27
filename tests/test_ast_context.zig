@@ -342,13 +342,15 @@ test "centralized error sets expose exact domain members and aliases" {
         "UnexpectedBackingType",      "MissingParameterName",   "InvalidFunctionModifier",
         "UnexpectedFunctionBody",     "ParameterCountMismatch", "EmptyForInputs",
         "CaptureCountMismatch",       "InvalidBranchStatement", "InvalidSwitchProng",
+        "EmptyOperandList",
     };
     const id_names = .{ "EmptyIdentifier", "InvalidIdentifier" };
     const lit_names = .{"InvalidLiteral"};
     const val_names = .{
-        "CycleDetected",               "DepthLimitExceeded",
-        "NodeBudgetExceeded",          "OpaqueDescriptorUnchecked",
-        "UnsupportedPointerQualifier", "UnexpectedEnumFieldType",
+        "CycleDetected",             "DepthLimitExceeded",
+        "NodeBudgetExceeded",        "ByteBudgetExceeded",
+        "OpaqueDescriptorUnchecked", "UnsupportedPointerQualifier",
+        "UnexpectedEnumFieldType",
     };
     const all_names = ctx_names ++ desc_names ++ id_names ++ lit_names ++ val_names;
     inline for (.{
@@ -557,4 +559,69 @@ fn ownedAstRenderScenario(alloc: Allocator) !void {
 test "OwnedAst.render streams identical source to writers and survives OOM" {
     try ownedAstRenderScenario(testing.allocator);
     try helpers.checkAllocationFailures(ownedAstRenderScenario, .{});
+}
+
+test "checked emitRoot(.doc) rejects late container docs while allowing multiple leading docs" {
+    const alloc = testing.allocator;
+
+    // Leading comments + multiple leading .doc headers succeed.
+    {
+        var ctx = try AstContext.init(alloc);
+        defer ctx.deinit(alloc);
+        try ctx.emitComment(alloc, "Generated.");
+        try ctx.emitRoot(alloc, .doc, "First doc line.", .{});
+        try ctx.emitRoot(alloc, .doc, "Second doc line.", .{});
+        try ctx.emitChecked(alloc, answer_decl, "answer", .public);
+        const rendered = try ctx.finishRenderAlloc(alloc);
+        defer alloc.free(rendered);
+        try testing.expectEqualStrings(
+            \\// Generated.
+            \\//! First doc line.
+            \\//! Second doc line.
+            \\pub const answer = 42;
+            \\
+        , rendered);
+    }
+
+    // Late checked .doc after a declaration or non-doc token fails without poisoning state.
+    for ([_]bool{ true, false }) |emit_decl| {
+        var ctx = try AstContext.init(alloc);
+        defer ctx.deinit(alloc);
+        if (emit_decl) {
+            try ctx.emitChecked(alloc, answer_decl, "answer", .public);
+        } else {
+            _ = try ctx.emitChild(alloc, .node, dsl.one);
+        }
+        const tok_before = ctx.tokens.len;
+        const src_before = ctx.source.items.len;
+        var diag: ?zast.Validation.Diagnostic = null;
+        defer if (diag) |*item| item.deinit(alloc);
+        try testing.expectError(
+            error.InvalidLifecycle,
+            ctx.emitRoot(alloc, .doc, "Late doc.", .{ .diagnostic = &diag }),
+        );
+        try testing.expectEqual(AstContext.LifecycleState.building, ctx.state);
+        try testing.expectEqual(tok_before, ctx.tokens.len);
+        try testing.expectEqual(src_before, ctx.source.items.len);
+        try testing.expectEqual(zast.Diagnostics.Code.invalid_lifecycle, diag.?.code);
+        try testing.expectEqualStrings("doc_comment", diag.?.path);
+    }
+
+    // Checked `.doc` also honors `Validation.Options.max_emitted_bytes`.
+    {
+        var ctx = try AstContext.init(alloc);
+        defer ctx.deinit(alloc);
+        var diag: ?zast.Validation.Diagnostic = null;
+        defer if (diag) |*item| item.deinit(alloc);
+        try testing.expectError(
+            error.ByteBudgetExceeded,
+            ctx.emitRoot(alloc, .doc, "01234567890123456789", .{
+                .validation = .{ .max_emitted_bytes = 8 },
+                .diagnostic = &diag,
+            }),
+        );
+        try testing.expectEqual(AstContext.LifecycleState.building, ctx.state);
+        try testing.expectEqual(zast.Diagnostics.Code.byte_budget_exceeded, diag.?.code);
+        try testing.expectEqualStrings("doc_comment", diag.?.path);
+    }
 }

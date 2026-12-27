@@ -775,3 +775,129 @@ test "container, method, and packed-struct emission clean up allocation failures
         packedHeaderScenario,
     }) |scenario| try helpers.checkAllocationFailures(scenario, .{});
 }
+
+test "non-exhaustive enums, enum wildcards, and union field values match Zig 0.17.0 AstGen rules" {
+    const extra_decl = dsl.declMem("extra", .private, &.{ .value = Expr.int(42) });
+
+    // Non-exhaustive enum with non-field after field fails NonContiguousFields (raw + Validation).
+    const split_non_ex: Container = .{
+        .kind = .{ .@"enum" = .{ .backing_type = u8_ty, .non_exhaustive = true } },
+        .members = &.{ tagMem("first"), extra_decl },
+    };
+    try expectRawContainerRejected(split_non_ex, error.NonContiguousFields);
+    try helpers.expectRejectedBoth(
+        .{ .container = &split_non_ex },
+        &split_non_ex,
+        "SplitNonEx",
+        error.NonContiguousFields,
+        .invalid_descriptor,
+        "non_exhaustive",
+    );
+
+    // Valid non-exhaustive forms (decl before fields, decl-only non-exhaustive, trailing decl
+    // after explicit `_`, and escaped `@"_"` tag) render cleanly and pass AstGen.
+    const decl_first: Container = .{
+        .kind = .{ .@"enum" = .{ .backing_type = u8_ty, .non_exhaustive = true } },
+        .members = &.{ extra_decl, tagMem("first") },
+    };
+    const decl_only: Container = .{
+        .kind = .{ .@"enum" = .{ .backing_type = u8_ty, .non_exhaustive = true } },
+        .members = &.{extra_decl},
+    };
+    const decl_after_wc: Container = .{
+        .kind = .{ .@"enum" = .{ .backing_type = u8_ty } },
+        .members = &.{ tagMem("first"), tagMem("_"), extra_decl },
+    };
+    const quoted_wc: Container = .{
+        .kind = .{ .@"enum" = .{ .backing_type = u8_ty } },
+        .members = &.{ tagMem("@\"_\""), tagMem("first") },
+    };
+    const valued_union = dsl.unionOf(.{ .backing_type = u8_ty }, &.{
+        fieldMem("first", u32_ty, Expr.int(1)),
+        fieldMem("second", null, Expr.int(2)),
+    });
+    for ([_]struct { []const u8, Container, [:0]const u8 }{
+        .{
+            "DeclFirst",
+            decl_first,
+            "pub const DeclFirst = enum(u8) { const extra = 42; first, _, };",
+        },
+        .{ "DeclOnly", decl_only, "pub const DeclOnly = enum(u8) { const extra = 42; _, };" },
+        .{
+            "AfterWc",
+            decl_after_wc,
+            "pub const AfterWc = enum(u8) { first, _, const extra = 42; };",
+        },
+        .{ "QuotedWc", quoted_wc, "pub const QuotedWc = enum(u8) { @\"_\", first, };" },
+        .{
+            "ValuedUnion",
+            valued_union,
+            "pub const ValuedUnion = union(enum(u8)) { first: u32 = 1, second = 2, };",
+        },
+    }) |case| try helpers.expectRenderedNamed(&case[1], case[0], .public, case[2]);
+
+    // Enum `_` misuse and union field values on non-`union(enum(T))` fail in raw + Validation.
+    const bad_cases = [_]struct { Container, anyerror, []const u8 }{
+        .{
+            dsl.enumOf(u8_ty, &.{fieldMem("_", null, Expr.int(1))}),
+            error.InvalidFieldQualifier,
+            "field(\"_\")",
+        },
+        .{
+            dsl.enumOf(u8_ty, &.{ tagMem("_"), tagMem("after") }),
+            error.InvalidDeclaration,
+            "field(\"after\")",
+        },
+        .{
+            dsl.enumOf(u8_ty, &.{ tagMem("@\"\\x5f\""), tagMem("after") }),
+            error.InvalidDeclaration,
+            "field(\"after\")",
+        },
+        .{
+            dsl.enumOf(u8_ty, &.{fieldMem("@\"\\u{5f}\"", null, Expr.int(0))}),
+            error.InvalidFieldQualifier,
+            "field(\"@\\\"\\\\u{5f}\\\"\")",
+        },
+        .{
+            dsl.enumOf(u8_ty, &.{ tagMem("_"), tagMem("_") }),
+            error.InvalidDeclaration,
+            "field(\"_\")",
+        },
+        .{
+            .{
+                .kind = .{ .@"enum" = .{ .backing_type = u8_ty, .non_exhaustive = true } },
+                .members = &.{tagMem("_")},
+            },
+            error.InvalidDeclaration,
+            "field(\"_\")",
+        },
+        .{
+            dsl.unionOf(.untagged, &.{fieldMem("first", u32_ty, Expr.int(0))}),
+            error.InvalidFieldQualifier,
+            "field(\"first\")",
+        },
+        .{
+            dsl.unionOf(.inferred, &.{fieldMem("first", u32_ty, Expr.int(0))}),
+            error.InvalidFieldQualifier,
+            "field(\"first\")",
+        },
+        .{
+            dsl.unionOf(.{ .enum_type = Expr.ident("Tag") }, &.{
+                fieldMem("first", u32_ty, Expr.int(0)),
+            }),
+            error.InvalidFieldQualifier,
+            "field(\"first\")",
+        },
+    };
+    for (bad_cases) |case| {
+        try expectRawContainerRejected(case[0], case[1]);
+        try helpers.expectRejectedBoth(
+            .{ .container = &case[0] },
+            &case[0],
+            "Invalid",
+            case[1],
+            .invalid_descriptor,
+            case[2],
+        );
+    }
+}

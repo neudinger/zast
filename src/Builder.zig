@@ -465,11 +465,10 @@ pub fn init(backing_allocator: Allocator) Builder {
 /// Release every allocation owned by this builder, including its embedded `NameScope`.
 ///
 /// Invalidates all arena-backed pointers, slices, and names previously returned by this builder.
+/// Reinitializes the arena with its original backing allocator so repeated `deinit()` calls are
+/// safe no-ops and the builder remains reusable.
 pub fn deinit(self: *Builder) void {
-    self.scope = .empty;
-    self.owned_ptrs = .empty;
-    self.clone_memo = .empty;
-    self.arena.deinit();
+    _ = self.reset(.free_all);
 }
 
 /// Reset the arena according to `mode` and clear the embedded `NameScope` and ownership set.
@@ -763,9 +762,10 @@ fn foldStep(self: *Builder, operator: BinOp, acc: ?ExprPtr, item: anytype) Build
 
 /// Left-fold one or more `operands` with `operator` (`((a op b) op c)`).
 ///
-/// Rejects an empty tuple or zero-length array at compile time and asserts a non-empty slice at
-/// runtime. A single operand returns its normalized pointer directly without re-boxing.
-pub fn foldBinary(self: *Builder, operator: BinOp, operands: anytype) BuildError!ExprPtr {
+/// Rejects an empty tuple or zero-length array at compile time and returns
+/// `error.EmptyOperandList` for an empty runtime slice. A single operand returns its
+/// normalized pointer directly without re-boxing.
+pub fn foldBinary(self: *Builder, operator: BinOp, operands: anytype) FuncError!ExprPtr {
     const raw = unwrapSeq(operands);
     const raw_info = @typeInfo(@TypeOf(raw));
     if (comptime (raw_info == .@"struct" or raw_info == .array) and raw.len == 0)
@@ -774,7 +774,7 @@ pub fn foldBinary(self: *Builder, operator: BinOp, operands: anytype) BuildError
     if (comptime raw_info == .@"struct") {
         inline for (raw) |item| acc = try self.foldStep(operator, acc, item);
     } else {
-        std.debug.assert(raw.len != 0);
+        if (raw.len == 0) return error.EmptyOperandList;
         for (raw) |item| acc = try self.foldStep(operator, acc, item);
     }
     return acc.?;
@@ -881,13 +881,20 @@ fn blockFromBuilder(self: *Builder, blk: anytype) BuildError!Block {
     return self.cloneAs(Block, .{ .label = blk.label, .statements = blk.statements() });
 }
 
+fn isExprOperand(comptime OperandType: type) bool {
+    return OperandType == Expression or OperandType == ExprPtr or OperandType == *Expression or
+        OperandType == bool or switch (@typeInfo(OperandType)) {
+        .comptime_int, .int, .comptime_float, .float => true,
+        else => false,
+    };
+}
+
 /// Normalize a `ControlFlow.Body`, `Block`, `BlockBuilder` (value or pointer),
-/// `Block.Statement`, `Expression` (value or pointer), or statement list/tuple into a
-/// `ControlFlow.Body`.
+/// `Block.Statement`, expression operand (`Expression`, `*const Expression`, `*Expression`,
+/// `bool`, integer, or finite float), or statement list/tuple into a `ControlFlow.Body`.
 ///
-/// Passing an `Expression`, `*const Expression`, or `*Expression` wraps it in a single
-/// expression statement (`.{ .statement = &.{ .expression = value } }`), validating and
-/// deep-cloning it into the builder arena.
+/// Expression operands wrap into a single expression statement
+/// (`.{ .statement = &.{ .expression = value } }`), validating and deep-cloning into the arena.
 pub fn body(self: *Builder, value: anytype) BuildError!ControlFlow.Body {
     const ValType = @TypeOf(value);
     if (ValType == ControlFlow.Body) return self.cloneAs(ControlFlow.Body, value);
@@ -895,7 +902,7 @@ pub fn body(self: *Builder, value: anytype) BuildError!ControlFlow.Body {
     if (comptime isBlockBuilder(ValType))
         return .{ .block = try self.blockFromBuilder(value) };
     if (ValType == Stmt) return .{ .statement = try self.create(Stmt, value) };
-    if (ValType == Expression or ValType == ExprPtr or ValType == *Expression)
+    if (comptime isExprOperand(ValType))
         return .{ .statement = try self.box(Stmt{ .expression = try self.toExpr(value) }) };
     return .{ .block = .{ .statements = try self.toOwnedSlice(Stmt, value) } };
 }
@@ -1148,6 +1155,7 @@ fn validateUnionLeaf(comptime Target: type, value: Target) BuildError!void {
 }
 
 fn validateStructLeaves(comptime Target: type, value: Target) BuildError!void {
+    if (Target == ControlFlow.Capture) return descriptor_check.capture(value);
     const info = @typeInfo(Target).@"struct";
     inline for (info.field_names, info.field_types) |name, FieldType| {
         const field_val = @field(value, name);

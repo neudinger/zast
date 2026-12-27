@@ -820,6 +820,50 @@ test "validateAstInvariants and finishOwned reject corrupt AST buffers before re
         oob_orelse_rhs,
         zero_destructure,
         oob_switch_subrange,
+        ast_self_cycle,
+        ast_two_cycle_reachable,
+        ast_token_tag_mismatch,
+        ast_error_value_oob,
+        ast_root_decl_bad_tag,
+        ast_invalid_token_tag,
+        ast_struct_init_underflow,
+        ast_tok_at_eof_offset,
+        fn_decl_bad_proto,
+        test_decl_bad_name_tag,
+        while_cont_tok1,
+        switch_case_tok0,
+        switch_case_inline_tok1,
+        ptr_align_underflow,
+        ptr_stray_tok,
+        fn_proto_no_lparen,
+        fn_proto_align_underflow,
+        fn_proto_bang_underflow,
+        catch_rhs_tok0,
+        field_access_tok0,
+        break_label_tok0,
+        error_set_rbrace_tok0,
+        empty_subrange_block,
+        empty_block_two_semi,
+        nested_container_bad_member,
+        expr_slot_has_test_decl,
+    };
+    const decl_helper = struct {
+        fn prefix(out: AstContext.Emitter) !Ast.TokenIndex {
+            const kw_const = try out.token(.keyword_const, null);
+            _ = try out.token(.identifier, "val");
+            _ = try out.token(.equal, null);
+            return kw_const;
+        }
+        fn wrap(
+            out: AstContext.Emitter,
+            kw_const: Ast.TokenIndex,
+            init_node: Ast.Node.Index,
+        ) !void {
+            const decl_node = try out.addNode(.simple_var_decl, kw_const, .{
+                .opt_node_and_opt_node = .{ .none, init_node.toOptional() },
+            });
+            try out.addDeclaration(decl_node);
+        }
     };
     for (std.meta.tags(Corruption)) |kind| {
         var ctx = try AstContext.init(alloc);
@@ -884,6 +928,256 @@ test "validateAstInvariants and finishOwned reject corrupt AST buffers before re
                 _ = try out.addNode(.@"switch", try out.token(.keyword_switch, null), .{
                     .node_and_extra = .{ cond, try out.addExtra(&.{ 10, 20 }) },
                 });
+            },
+            .ast_self_cycle => {
+                const kw_const = try decl_helper.prefix(out);
+                const lparen = try out.token(.l_paren, null);
+                const rparen = try out.token(.r_paren, null);
+                _ = try out.token(.semicolon, null);
+                const loop_node = try out.addNode(.grouped_expression, lparen, .{
+                    .node_and_token = .{ @fromBackingInt(1), rparen },
+                });
+                try decl_helper.wrap(out, kw_const, loop_node);
+            },
+            .ast_two_cycle_reachable => {
+                const kw_const = try decl_helper.prefix(out);
+                const lp_one = try out.token(.l_paren, null);
+                const lp_two = try out.token(.l_paren, null);
+                const rp_two = try out.token(.r_paren, null);
+                const rp_one = try out.token(.r_paren, null);
+                _ = try out.token(.semicolon, null);
+                const node_one = try out.addNode(.grouped_expression, lp_one, .{
+                    .node_and_token = .{ @fromBackingInt(2), rp_one },
+                });
+                _ = try out.addNode(.grouped_expression, lp_two, .{
+                    .node_and_token = .{ node_one, rp_two },
+                });
+                try decl_helper.wrap(out, kw_const, node_one);
+            },
+            .ast_token_tag_mismatch => {
+                const tok = try out.token(.identifier, "val");
+                _ = try out.token(.identifier, "next");
+                const decl_node = try out.addNode(.simple_var_decl, tok, .{
+                    .opt_node_and_opt_node = .{ .none, .none },
+                });
+                try out.addDeclaration(decl_node);
+            },
+            .ast_error_value_oob => {
+                const kw_const = try decl_helper.prefix(out);
+                const err_tok = try out.token(.keyword_error, null);
+                const err_node = try out.addNode(.error_value, err_tok, undefined);
+                try decl_helper.wrap(out, kw_const, err_node);
+            },
+            .ast_root_decl_bad_tag => {
+                const num_tok = try out.token(.number_literal, "42");
+                try out.addDeclaration(try out.addNode(.number_literal, num_tok, undefined));
+            },
+            .ast_invalid_token_tag => {
+                const kw_const = try decl_helper.prefix(out);
+                const bad_tok = try out.token(.invalid, "@@@");
+                _ = try out.token(.semicolon, null);
+                try decl_helper.wrap(
+                    out,
+                    kw_const,
+                    try out.addNode(.number_literal, bad_tok, undefined),
+                );
+            },
+            .ast_struct_init_underflow => {
+                const num_tok = try out.token(.number_literal, "1");
+                const kw_const = try decl_helper.prefix(out);
+                _ = try out.token(.period, null);
+                const lbrace = try out.token(.l_brace, null);
+                _ = try out.token(.r_brace, null);
+                _ = try out.token(.semicolon, null);
+                const val_node = try out.addNode(.number_literal, num_tok, undefined);
+                const init_node = try out.addNode(.struct_init_dot_two, lbrace, .{
+                    .opt_node_and_opt_node = .{ val_node.toOptional(), .none },
+                });
+                try decl_helper.wrap(out, kw_const, init_node);
+            },
+            .ast_tok_at_eof_offset => {
+                const kw_const = try decl_helper.prefix(out);
+                const end_off: Ast.ByteOffset = @intCast(ctx.source.items.len);
+                const bad_tok: Ast.TokenIndex = @intCast(ctx.tokens.len);
+                try ctx.tokens.append(alloc, .{ .tag = .identifier, .start = end_off });
+                try decl_helper.wrap(
+                    out,
+                    kw_const,
+                    try out.addNode(.identifier, bad_tok, undefined),
+                );
+            },
+            .fn_decl_bad_proto => {
+                const fn_tok = try out.token(.keyword_fn, null);
+                const lbrace = try out.token(.l_brace, null);
+                _ = try out.token(.r_brace, null);
+                const id_tok = try out.token(.identifier, "bad_fn");
+                const bad_proto = try out.addNode(.identifier, id_tok, undefined);
+                const body_node = try out.addNode(.block_two, lbrace, .{
+                    .opt_node_and_opt_node = .{ .none, .none },
+                });
+                try out.addDeclaration(try out.addNode(.fn_decl, fn_tok, .{
+                    .node_and_node = .{ bad_proto, body_node },
+                }));
+            },
+            .test_decl_bad_name_tag => {
+                const test_tok = try out.token(.keyword_test, null);
+                const bad_name = try out.token(.number_literal, "1");
+                const lbrace = try out.token(.l_brace, null);
+                _ = try out.token(.r_brace, null);
+                const body_node = try out.addNode(.block_two, lbrace, .{
+                    .opt_node_and_opt_node = .{ .none, .none },
+                });
+                try out.addDeclaration(try out.addNode(.test_decl, test_tok, .{
+                    .opt_token_and_node = .{ .fromToken(bad_name), body_node },
+                }));
+            },
+            .while_cont_tok1 => {
+                _ = try out.token(.l_paren, null);
+                const cont_tok = try out.token(.identifier, "step");
+                const kw_while = try out.token(.keyword_while, null);
+                const cond_tok = try out.token(.identifier, "cond");
+                const lbrace = try out.token(.l_brace, null);
+                _ = try out.token(.r_brace, null);
+                const cond_node = try out.addNode(.identifier, cond_tok, undefined);
+                const cont_node = try out.addNode(.identifier, cont_tok, undefined);
+                const blk_node = try out.addNode(.block_two, lbrace, .{
+                    .opt_node_and_opt_node = .{ .none, .none },
+                });
+                const extra = try out.addExtraStruct(Ast.Node.WhileCont{
+                    .cont_expr = cont_node,
+                    .then_expr = blk_node,
+                });
+                _ = try out.addNode(.while_cont, kw_while, .{
+                    .node_and_extra = .{ cond_node, extra },
+                });
+            },
+            .switch_case_tok0, .switch_case_inline_tok1 => {
+                if (kind == .switch_case_inline_tok1) _ = try out.token(.keyword_else, null);
+                const arrow = try out.token(.equal_angle_bracket_right, null);
+                const num = try out.token(.number_literal, "1");
+                const val_node = try out.addNode(.number_literal, num, undefined);
+                const case_tag: Ast.Node.Tag = if (kind == .switch_case_tok0)
+                    .switch_case_one
+                else
+                    .switch_case_inline_one;
+                _ = try out.addNode(case_tag, arrow, .{
+                    .opt_node_and_node = .{ .none, val_node },
+                });
+            },
+            .ptr_align_underflow, .ptr_stray_tok => {
+                const align_tok = try out.token(.number_literal, "4");
+                const star = try out.token(.asterisk, null);
+                if (kind == .ptr_stray_tok) _ = try out.token(.plus, null);
+                const child_tok = try out.token(.identifier, "u8");
+                const align_opt: Ast.Node.OptionalIndex = if (kind == .ptr_align_underflow)
+                    (try out.addNode(.number_literal, align_tok, undefined)).toOptional()
+                else
+                    .none;
+                const child_node = try out.addNode(.identifier, child_tok, undefined);
+                _ = try out.addNode(.ptr_type_aligned, star, .{
+                    .opt_node_and_node = .{ align_opt, child_node },
+                });
+            },
+            .fn_proto_no_lparen, .fn_proto_align_underflow, .fn_proto_bang_underflow => {
+                const first_tok = if (kind == .fn_proto_bang_underflow)
+                    try out.token(.bang, null)
+                else
+                    try out.token(.number_literal, "4");
+                const ret_early = if (kind == .fn_proto_bang_underflow)
+                    try out.token(.identifier, "void")
+                else
+                    0;
+                const kw_fn = try out.token(.keyword_fn, null);
+                if (kind != .fn_proto_no_lparen) {
+                    _ = try out.token(.l_paren, null);
+                    _ = try out.token(.r_paren, null);
+                }
+                const ret_tok = if (kind == .fn_proto_bang_underflow)
+                    ret_early
+                else
+                    try out.token(.identifier, "void");
+                const ret_node = try out.addNode(.identifier, ret_tok, undefined);
+                if (kind == .fn_proto_align_underflow) {
+                    const align_node = try out.addNode(.number_literal, first_tok, undefined);
+                    const extra = try out.addExtraStruct(Ast.Node.FnProtoOne{
+                        .param = .none,
+                        .align_expr = align_node.toOptional(),
+                        .addrspace_expr = .none,
+                        .section_expr = .none,
+                        .callconv_expr = .none,
+                    });
+                    try out.addDeclaration(try out.addNode(.fn_proto_one, kw_fn, .{
+                        .extra_and_opt_node = .{ extra, ret_node.toOptional() },
+                    }));
+                } else {
+                    try out.addDeclaration(try out.addNode(.fn_proto_simple, kw_fn, .{
+                        .opt_node_and_opt_node = .{ .none, ret_node.toOptional() },
+                    }));
+                }
+            },
+            .catch_rhs_tok0 => {
+                const rhs_tok = try out.token(.number_literal, "0");
+                const lhs_tok = try out.token(.identifier, "res");
+                const kw_catch = try out.token(.keyword_catch, null);
+                const lhs = try out.addNode(.identifier, lhs_tok, undefined);
+                const rhs = try out.addNode(.number_literal, rhs_tok, undefined);
+                _ = try out.addNode(.@"catch", kw_catch, .{ .node_and_node = .{ lhs, rhs } });
+            },
+            .field_access_tok0 => {
+                const name_tok = try out.token(.identifier, "fld");
+                const base_tok = try out.token(.identifier, "obj");
+                const dot_tok = try out.token(.period, null);
+                const base = try out.addNode(.identifier, base_tok, undefined);
+                _ = try out.addNode(.field_access, dot_tok, .{
+                    .node_and_token = .{ base, name_tok },
+                });
+            },
+            .break_label_tok0 => {
+                const lbl_tok = try out.token(.identifier, "lbl");
+                const kw_break = try out.token(.keyword_break, null);
+                _ = try out.addNode(.@"break", kw_break, .{
+                    .opt_token_and_opt_node = .{ .fromToken(lbl_tok), .none },
+                });
+            },
+            .error_set_rbrace_tok0 => {
+                const lbrace = try out.token(.l_brace, null);
+                const kw_err = try out.token(.keyword_error, null);
+                _ = try out.addNode(.error_set_decl, kw_err, .{
+                    .token_and_token = .{ lbrace, lbrace },
+                });
+            },
+            .empty_subrange_block => {
+                const lbrace = try out.token(.l_brace, null);
+                _ = try out.addNode(.block, lbrace, .{
+                    .extra_range = .{ .start = @fromBackingInt(0), .end = @fromBackingInt(0) },
+                });
+            },
+            .empty_block_two_semi => {
+                const lbrace = try out.token(.l_brace, null);
+                _ = try out.addNode(.block_two_semicolon, lbrace, .{
+                    .opt_node_and_opt_node = .{ .none, .none },
+                });
+            },
+            .nested_container_bad_member => {
+                const kw_struct = try out.token(.keyword_struct, null);
+                const num_tok = try out.token(.number_literal, "1");
+                const num_node = try out.addNode(.number_literal, num_tok, undefined);
+                _ = try out.addNode(.container_decl_two, kw_struct, .{
+                    .opt_node_and_opt_node = .{ num_node.toOptional(), .none },
+                });
+            },
+            .expr_slot_has_test_decl => {
+                const kw_const = try decl_helper.prefix(out);
+                const kw_test = try out.token(.keyword_test, null);
+                const lbrace = try out.token(.l_brace, null);
+                _ = try out.token(.r_brace, null);
+                const blk_node = try out.addNode(.block_two, lbrace, .{
+                    .opt_node_and_opt_node = .{ .none, .none },
+                });
+                const test_node = try out.addNode(.test_decl, kw_test, .{
+                    .opt_token_and_node = .{ .none, blk_node },
+                });
+                try decl_helper.wrap(out, kw_const, test_node);
             },
         }
         try testing.expectError(error.InvalidAstInvariant, Val.validateAstInvariants(&ctx));
@@ -1117,4 +1411,141 @@ fn allocationScenario(alloc: Allocator) !void {
 
 test "validation, diagnostic construction, and checked emitRoot survive OOM sweeps" {
     try helpers.checkAllocationFailures(allocationScenario, .{});
+}
+
+test "Validation enforces byte budgets on diamond DAGs and rejects pointer-discard captures" {
+    const alloc = testing.allocator;
+
+    // 1. 19-node depth-18 diamond DAG with a 4 KiB string leaf exceeds default 64 MiB byte budget.
+    var big_lit: [4098]u8 = undefined;
+    big_lit[0] = '"';
+    @memset(big_lit[1 .. big_lit.len - 1], 'a');
+    big_lit[big_lit.len - 1] = '"';
+    var levels: [19]Expr = undefined;
+    levels[0] = .{ .string_literal = &big_lit };
+    for (1..levels.len) |idx| levels[idx] = .{ .binary = .{
+        .operator = .array_cat,
+        .left = &levels[idx - 1],
+        .right = &levels[idx - 1],
+    } };
+    const diamond_path = "binary.left -> binary.left -> binary.left -> binary.left -> binary.right";
+    try rejValOpts(
+        .{ .expression = &levels[18] },
+        .{},
+        error.ByteBudgetExceeded,
+        .byte_budget_exceeded,
+        diamond_path,
+    );
+    // Byte budget still applies even when spelling checks are disabled.
+    try rejValOpts(
+        .{ .expression = &levels[18] },
+        .{ .validate_token_spellings = false },
+        error.ByteBudgetExceeded,
+        .byte_budget_exceeded,
+        diamond_path,
+    );
+    // Smaller sub-DAG fits and reports accurate estimated_emitted_bytes.
+    const small_rep = try Val.validate(alloc, .{ .expression = &levels[2] }, .{}, null);
+    try testing.expect(small_rep.estimated_emitted_bytes >= 4 * big_lit.len);
+
+    // Custom tight byte cap catches multiline strings, error sets, and doc comments.
+    const tight: Val.Options = .{ .max_emitted_bytes = 24 };
+    const big_multi: Expr = .{ .multiline_string_literal = &.{ "0123456789abcdef", "0123456789" } };
+    try rejValOpts(
+        .{ .expression = &big_multi },
+        tight,
+        error.ByteBudgetExceeded,
+        .byte_budget_exceeded,
+        "<root>",
+    );
+    const big_doc: Decl = .{
+        .doc_comment = "012345678901234567890123456789",
+        .value = Expr.int(0),
+    };
+    try rejValOpts(
+        .{ .declaration = &big_doc },
+        tight,
+        error.ByteBudgetExceeded,
+        .byte_budget_exceeded,
+        "<root>",
+    );
+
+    // Unnamed anytype parameters also count toward max_emitted_bytes (flat and diamond DAG).
+    const anytype_params: [32]FnDecl.Parameter = @splat(.{
+        .name = null,
+        .type_spec = .@"anytype",
+    });
+    const anytype_fn: FnDecl = .{ .parameters = &anytype_params, .return_type = dsl.void_ty };
+    const anytype_expr: Expr = .{ .function_type = &anytype_fn };
+    try rejValOpts(
+        .{ .expression = &anytype_expr },
+        tight,
+        error.ByteBudgetExceeded,
+        .byte_budget_exceeded,
+        "parameters[2]",
+    );
+
+    // 2. Pointer capture on discard `|*_|` (and `@"\x5f"`/`@"\u{5f}"`) rejected across all forms.
+    const ptr_discard: Ctrl.Capture = .{ .name = "_", .by_pointer = true };
+    const esc_discard: Ctrl.Capture = .{ .name = "@\"\\x5f\"", .by_pointer = true };
+    const flag_ptr = Expr.identPtr("flag");
+    const if_esc: Ctrl.If = .{
+        .condition = flag_ptr,
+        .payload_capture = esc_discard,
+        .then_body = .{ .block = .{} },
+    };
+    const if_esc_blk: Block = .{ .statements = &.{.{ .@"if" = &if_esc }} };
+    try rejValOpts(
+        .{ .block = &if_esc_blk },
+        .{},
+        error.InvalidIdentifier,
+        .invalid_capture,
+        "statements[0] -> if.payload_capture",
+    );
+    const if_stmt: Ctrl.If = .{
+        .condition = flag_ptr,
+        .payload_capture = ptr_discard,
+        .then_body = .{ .block = .{} },
+    };
+    const if_blk: Block = .{ .statements = &.{.{ .@"if" = &if_stmt }} };
+    const if_expr: Ctrl.IfExpression = .{
+        .condition = flag_ptr,
+        .payload_capture = ptr_discard,
+        .then_expression = Expr.intPtr(1),
+        .else_expression = Expr.intPtr(0),
+    };
+    const while_stmt: Ctrl.While = .{
+        .condition = flag_ptr,
+        .payload_capture = ptr_discard,
+        .body = .{ .block = .{} },
+    };
+    const while_blk: Block = .{ .statements = &.{.{ .@"while" = &while_stmt }} };
+    const for_stmt: Ctrl.For = .{
+        .inputs = &.{.{ .expression = Expr.ident("items") }},
+        .captures = &.{ptr_discard},
+        .body = .{ .block = .{} },
+    };
+    const for_blk: Block = .{ .statements = &.{.{ .@"for" = &for_stmt }} };
+    const sw_expr: Ctrl.Switch = .{
+        .condition = flag_ptr,
+        .prongs = &.{.{ .items = null, .capture = ptr_discard, .body = .{ .block = .{} } }},
+    };
+    const sw_val: Expr = .{ .@"switch" = &sw_expr };
+    const if_val: Expr = .{ .@"if" = &if_expr };
+
+    for ([_]struct { Val.Target, []const u8 }{
+        .{ .{ .block = &if_blk }, "statements[0] -> if.payload_capture" },
+        .{ .{ .expression = &if_val }, "if.payload_capture" },
+        .{ .{ .block = &while_blk }, "statements[0] -> while.payload_capture" },
+        .{ .{ .block = &for_blk }, "statements[0] -> captures[0]" },
+        .{ .{ .expression = &sw_val }, "switch -> prongs[0] -> capture" },
+    }) |case| {
+        for ([_]bool{ true, false }) |check_spellings| try rejValOpts(
+            case[0],
+            .{ .validate_token_spellings = check_spellings },
+            error.InvalidIdentifier,
+            .invalid_capture,
+            case[1],
+        );
+    }
 }

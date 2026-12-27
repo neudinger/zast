@@ -34,12 +34,15 @@
 //!   field values, or a `_` field.
 //! - `MissingFieldType`: struct or untagged union field with `type_expression == null`.
 //! - `InvalidFieldQualifier`: `is_comptime` outside an automatic `struct` or without
-//!   a default `value`, or `alignment` on an `enum`, `packed struct`, or untyped field.
+//!   a default `value`, `alignment` on an `enum`, `packed struct`, or untyped field,
+//!   a value on an enum `_` wildcard, or a field value on a union other than
+//!   `union(enum(T))`.
 //! - `NonContiguousFields`: field appearing after a non-field member in any
-//!   `struct`, `union`, or `enum` container.
+//!   `struct`, `union`, or `enum` container (including `non_exhaustive = true` enums
+//!   with non-field members after fields).
 //! - `InvalidDeclaration`, `InvalidFunctionModifier`, `UnexpectedFunctionBody`,
-//!   `MissingParameterName`: invalid member declarations, nested `test` blocks,
-//!   or method headers/parameters.
+//!   `MissingParameterName`: invalid member declarations, misplaced or duplicate enum
+//!   `_` wildcards, nested `test` blocks, or method headers/parameters.
 //!
 //! ## Example
 //!

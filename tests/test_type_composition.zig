@@ -299,6 +299,6 @@ test "first-class container and function_type variants match fromType and suppor
         error.InvalidFunctionModifier, error.UnexpectedFunctionBody => return err,
         error.ParameterCountMismatch, error.EmptyForInputs => return err,
         error.CaptureCountMismatch, error.InvalidBranchStatement => return err,
-        error.InvalidSwitchProng => return err,
+        error.InvalidSwitchProng, error.EmptyOperandList => return err,
     };
 }

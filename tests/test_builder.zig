@@ -1921,3 +1921,45 @@ test "Builder.cloneVal rejects cyclic and over-deep external descriptors" {
     const rec_decl: Decl = .{ .value = recovered.* };
     try helpers.expectRenderedNamed(rec_decl, "v", .public, "pub const v = ok;");
 }
+
+test "Builder deinit is idempotent, foldBinary checks empty slices, and body accepts primitives" {
+    const alloc = testing.allocator;
+    var bld = Builder.init(alloc);
+    defer bld.deinit();
+
+    // Idempotent double-deinit and safe post-deinit reuse.
+    _ = try bld.ident("before_deinit");
+    bld.deinit();
+    bld.deinit();
+    const reused = try bld.ident("after_deinit");
+    try testing.expectEqualStrings("after_deinit", reused.identifier);
+
+    // foldBinary rejects an empty runtime slice with error.EmptyOperandList instead of panicking.
+    const empty_slice: []const Expr = &.{};
+    try testing.expectError(error.EmptyOperandList, bld.foldBinary(.add, empty_slice));
+
+    // Builder.body normalizes primitive bool, int, and float operands into expression statements.
+    const if_int = try bld.stmt(.@"if", &.{
+        .condition = try bld.ident("cond"),
+        .then_body = try bld.body(1),
+        .else_branch = .{ .body = try bld.body(@as(i64, -7)) },
+    });
+    const if_bool = try bld.stmt(.@"if", &.{
+        .condition = try bld.ident("cond"),
+        .then_body = try bld.body(true),
+        .else_branch = .{ .body = try bld.body(1.5) },
+    });
+    const fn_desc = try bld.func(&.{}, null, .{ if_int, if_bool }, .{});
+    try helpers.expectRenderedNamed(fn_desc, "primBodies", .public,
+        \\pub fn primBodies() void {
+        \\    if (cond) 1 else -7;
+        \\    if (cond) true else 1.5;
+        \\}
+    );
+
+    // Builder rejects pointer-discard captures (`|*_|`) before allocating.
+    try testing.expectError(
+        error.InvalidIdentifier,
+        bld.make(Ctrl.Capture, .{ .name = "_", .by_pointer = true }),
+    );
+}

@@ -362,7 +362,9 @@ fn toConstPtr(ptr: anytype) *const Unwrap(@TypeOf(ptr.*)) {
 ///   or a custom root emitter implementing `emit(allocator, *AstContext, name, visibility)`.
 /// - `.@"test"`: `Declaration.Test` or `*const Declaration.Test`.
 /// - `.doc`: `[]const u8` (or string literal) containing `//!` container doc-comment text
-///   without leading `//!` prefixes.
+///   without leading `//!` prefixes. Under checked emission, `.doc` must precede all
+///   declarations and non-`.container_doc_comment` tokens (`error.InvalidLifecycle`
+///   otherwise, since `Ast.Render` drops late container doc comments).
 ///
 /// ### Ownership, preconditions, and errors
 ///
@@ -406,7 +408,24 @@ pub fn emitRoot(
             try recordDiagnostic(allocator, options.diagnostic, "<root>", decl_name, err);
             return err;
         };
-        if (kind != .doc) {
+        if (kind == .doc) {
+            const doc_bytes: []const u8 = item;
+            const has_non_doc = std.mem.indexOfNone(
+                Token.Tag,
+                context.tokens.items(.tag),
+                &.{.container_doc_comment},
+            ) != null;
+            const doc_err: ?anyerror = if (context.declarations.items.len != 0 or has_non_doc)
+                error.InvalidLifecycle
+            else if (doc_bytes.len > base_opts.max_emitted_bytes)
+                error.ByteBudgetExceeded
+            else
+                null;
+            if (doc_err) |err| {
+                try recordDiagnostic(allocator, options.diagnostic, "doc_comment", null, err);
+                return err;
+            }
+        } else {
             var opts = base_opts;
             opts.declaration_name = decl_name;
             const raw = if (kind == .decl) item.descriptor else item;
@@ -657,9 +676,10 @@ pub fn emitComment(
 /// `Validation.validateAstInvariants` before mutating buffers; failures there
 /// (`MissingRootNode`, `InvalidRootNode`, `InvalidLifecycle`,
 /// `InvalidAstInvariant`) leave `state` and buffers untouched. The invariant
-/// check verifies root, token, node-index, `extra_data`, and sentinel-slot
-/// bounds across all Zig `0.17.0` node layouts; it does not check node-graph
-/// acyclicity or Zig syntax/semantics. Errors during finalization after checks
+/// check verifies root, token, node-index, `extra_data`, sentinel-slot,
+/// reachable acyclicity, main-token/neighbor, member-category, and child
+/// `firstToken` bounds across all Zig `0.17.0` node layouts; it does not re-lex
+/// `source` text or check full Zig syntax/semantics. Errors during finalization after checks
 /// pass (`error.OutOfMemory`, `error.IndexOverflow`, `error.InvalidLifecycle`)
 /// transition `state` to `.failed` and may leave partial writes — call `deinit`
 /// instead of retrying. Does not parse or compile the generated syntax.

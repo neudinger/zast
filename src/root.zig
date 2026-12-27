@@ -89,7 +89,7 @@
 //! | --- | --- |
 //! | `AstContext` (lifecycle) | `MissingRootNode`, `InvalidRootNode`, `InvalidLifecycle` |
 //! | `AstContext` (storage) | `IndexOverflow`, `MissingTokenSpelling`, `InvalidAstInvariant` |
-//! | `Validation` | Cycles, depth/node budgets, spellings, pointer/enum rules, opaque policy |
+//! | `Validation` | Cycles, depth/node/byte budgets, spellings, pointer/enum rules, opaque policy |
 //! | `Declaration` | `InvalidComptimeDeclaration`, `InvalidDeclaration` (clauses/tests) |
 //! | `Container` | Struct/union/enum backing types, field types/qualifiers/contiguity, members |
 //! | `FunctionDeclaration` | Modifiers, clauses, `extern` bodies, `noalias`/`comptime`, params |
@@ -162,16 +162,16 @@ pub const LiteralError = errors.LiteralError;
 /// Descriptor pointer-graph traversal error set (`CycleDetected`, `DepthLimitExceeded`).
 pub const GraphError = errors.GraphError;
 /// Preflight descriptor graph validation error set (`CycleDetected`,
-/// `DepthLimitExceeded`, `NodeBudgetExceeded`, `OpaqueDescriptorUnchecked`,
-/// `UnsupportedPointerQualifier`, `UnexpectedEnumFieldType`).
+/// `DepthLimitExceeded`, `NodeBudgetExceeded`, `ByteBudgetExceeded`,
+/// `OpaqueDescriptorUnchecked`, `UnsupportedPointerQualifier`, `UnexpectedEnumFieldType`).
 pub const ValidationError = errors.ValidationError;
 /// Flat descriptor validation and emission error set across declarations, functions,
-/// containers, and control flow (`InvalidComptimeDeclaration`, `InvalidDeclaration`,
-/// `MissingParameterName`, `InvalidFunctionModifier`, `UnexpectedFunctionBody`,
-/// `ParameterCountMismatch`, `MissingBackingType`, `MissingFieldType`,
-/// `NonContiguousFields`, `UnexpectedBackingType`, `InvalidFieldQualifier`,
-/// `EmptyForInputs`, `CaptureCountMismatch`, `InvalidBranchStatement`,
-/// `InvalidSwitchProng`).
+/// containers, control flow, and builder combinators (`InvalidComptimeDeclaration`,
+/// `InvalidDeclaration`, `MissingParameterName`, `InvalidFunctionModifier`,
+/// `UnexpectedFunctionBody`, `ParameterCountMismatch`, `MissingBackingType`,
+/// `MissingFieldType`, `NonContiguousFields`, `UnexpectedBackingType`,
+/// `InvalidFieldQualifier`, `EmptyForInputs`, `CaptureCountMismatch`,
+/// `InvalidBranchStatement`, `InvalidSwitchProng`, `EmptyOperandList`).
 pub const DescriptorError = errors.DescriptorError;
 /// Combined error set returned by standard `zast` descriptor emitters
 /// (`std.mem.Allocator.Error || ContextError || DescriptorError`).
