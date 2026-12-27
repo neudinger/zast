@@ -25,25 +25,25 @@ pub fn main(init: std.process.Init) !void {
         },
         .return_type = value_type,
     };
-    const callback_type: zast.Expression = .{ .function_type = &signature };
-    const value: zast.Expression = .{ .identifier = "value" };
-    const amount: zast.Expression = .{ .identifier = "amount" };
     const shift: zast.FunctionDeclaration = .{
         .parameters = &.{
             .{ .name = "value", .type_spec = .{ .explicit = value_type } },
             .{ .name = "amount", .type_spec = .{ .explicit = amount_type } },
         },
         .return_type = value_type,
-        .body = .{ .statements = &.{.{ .return_value = .{ .binary = .{
+        .body = .{ .statements = &.{.{ .expression = .{ .@"return" = &.{ .binary = .{
             .operator = .shl,
-            .left = &value,
-            .right = &amount,
-        } } }} },
+            .left = &.{ .identifier = "value" },
+            .right = &.{ .identifier = "amount" },
+        } } } }} },
     };
     const handler: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
         .{ .field = .{
             .name = "callback",
-            .type_expression = .{ .pointer_type = .{ .child_type = &callback_type, .is_const = true } },
+            .type_expression = .{ .pointer_type = &.{
+                .child_type = &.{ .function_type = &signature },
+                .is_const = true,
+            } },
             .value = .{ .identifier = "shift" },
         } },
         .{ .function = .{ .name = "shift", .declaration = &shift } },

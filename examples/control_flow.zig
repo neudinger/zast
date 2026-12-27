@@ -53,214 +53,129 @@
 
 const std = @import("std");
 const zast = @import("zast");
-const printDeclaration = @import("support.zig").printDeclaration;
+const support = @import("support.zig");
+const ast = support.ast;
 
-fn addToTotal(
-    total: *const zast.Expression,
-    rhs: *const zast.Expression,
-) zast.Block.Statement {
-    return .{ .assignment = .{
-        .target = total.*,
-        .value = .{ .binary = .{ .operator = .add, .left = total, .right = rhs } },
-    } };
+fn addToTotal(comptime rhs: zast.Expression) zast.Block.Statement {
+    return ast.assign(null, ast.ident("total"), ast.bin(.add, ast.ident("total"), rhs));
 }
 
 pub fn main(init: std.process.Init) !void {
-    const uint_type: zast.Expression = .{ .identifier = "usize" };
-    const anyerr_type: zast.Expression = .{ .identifier = "anyerror" };
-    const err_uint: zast.Expression = .{ .error_union_type = .{
-        .error_set = &anyerr_type,
-        .payload_type = &uint_type,
-    } };
-    const zero: zast.Expression = .{ .integer_literal = "0" };
-    const one: zast.Expression = .{ .integer_literal = "1" };
-    const two: zast.Expression = .{ .integer_literal = "2" };
-    const four: zast.Expression = .{ .integer_literal = "4" };
-    const total: zast.Expression = .{ .identifier = "total" };
-    const bonus: zast.Expression = .{ .identifier = "bonus" };
-    const extra: zast.Expression = .{ .identifier = "extra" };
-    const seed: zast.Expression = .{ .identifier = "seed" };
-    const step: zast.Expression = .{ .identifier = "step" };
-    const index: zast.Expression = .{ .identifier = "index" };
-    const offset: zast.Expression = .{ .identifier = "offset" };
-    const stage: zast.Expression = .{ .identifier = "stage" };
-    const count: zast.Expression = .{ .identifier = "count" };
-    const limit: zast.Expression = .{ .identifier = "limit" };
-    const slot: zast.Expression = .{ .identifier = "slot" };
-    const slot_deref: zast.Expression = .{ .deref = &slot };
-    const index_deref: zast.Expression = .{ .deref = &index };
-    const advance_callee: zast.Expression = .{ .identifier = "advance" };
-    const count_ptr: zast.Expression = .{ .unary = .{
-        .operator = .address_of,
-        .operand = &count,
-    } };
-
-    const err_ident: zast.Expression = .{ .identifier = "err" };
-    const return_err: zast.Expression = .{ .@"return" = &err_ident };
-    const limit_is_zero: zast.Expression = .{ .binary = .{
-        .operator = .equal_equal,
-        .left = &limit,
-        .right = &zero,
-    } };
-    const index_is_zero: zast.Expression = .{ .binary = .{
-        .operator = .equal_equal,
-        .left = &index,
-        .right = &zero,
-    } };
-    const slot_is_zero: zast.Expression = .{ .binary = .{
-        .operator = .equal_equal,
-        .left = &slot_deref,
-        .right = &zero,
-    } };
-    const stage_lt_two: zast.Expression = .{ .binary = .{
-        .operator = .less_than,
-        .left = &stage,
-        .right = &two,
-    } };
-    const count_lt_limit: zast.Expression = .{ .binary = .{
-        .operator = .less_than,
-        .left = &count,
-        .right = &limit,
-    } };
-    const count_is_four: zast.Expression = .{ .binary = .{
-        .operator = .equal_equal,
-        .left = &count,
-        .right = &four,
-    } };
-    const add_one_body: zast.ControlFlow.Body = .{ .block = .{
-        .statements = &.{addToTotal(&total, &one)},
-    } };
-    const else_if_limit: zast.Block.Statement = .{ .@"if" = .{
-        .condition = &limit_is_zero,
-        .then_body = .{ .block = .{ .statements = &.{.{ .return_value = zero }} } },
-        .else_branch = .{ .body = add_one_body },
-    } };
-    const skip_first: zast.Block.Statement = .{ .@"continue" = .{} };
-    const advance_stage: zast.ControlFlow.ContinueExpression = .{ .assignment = .{
-        .operator = .add,
-        .target = stage,
-        .value = one,
-    } };
-    const advance_count: zast.ControlFlow.ContinueExpression = .{ .expression = .{ .call = .{
-        .callee = &advance_callee,
-        .arguments = &.{count_ptr},
-    } } };
-
+    const uint_type = ast.ident("usize");
+    const zero = ast.int("0");
+    const one = ast.int("1");
+    const two = ast.int("2");
+    const slot_deref = ast.deref(ast.ident("slot"));
+    const return_err: zast.Expression = .{ .@"return" = ast.ref(ast.ident("err")) };
+    const add_one_body = ast.block(&.{addToTotal(one)});
+    const else_if_limit = ast.ifStmt(
+        ast.ref(ast.bin(.equal_equal, ast.ident("limit"), zero)),
+        ast.block(&.{ast.ret(zero)}),
+        add_one_body,
+    );
     const advance_fn: zast.FunctionDeclaration = .{
-        .parameters = &.{.{
-            .name = "index",
-            .type_spec = .{ .explicit = .{ .pointer_type = .{ .child_type = &uint_type } } },
-        }},
-        .body = .{ .statements = &.{.{ .assignment = .{
-            .operator = .add,
-            .target = index_deref,
-            .value = one,
-        } }} },
+        .parameters = &.{ast.param("index", ast.ptr(uint_type, false))},
+        .body = .{ .statements = &.{ast.assign(.add, ast.deref(ast.ident("index")), one)} },
     };
     const accumulate: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = "items", .type_spec = .{ .explicit = .{ .pointer_type = .{
-                .kind = .{ .slice = null },
-                .child_type = &uint_type,
-            } } } },
-            .{ .name = "limit", .type_spec = .{ .explicit = uint_type } },
-            .{ .name = "seed", .type_spec = .{ .explicit = .{ .optional_type = &uint_type } } },
-            .{ .name = "step", .type_spec = .{ .explicit = err_uint } },
+            ast.param("items", ast.sliceOf(uint_type, false, null)),
+            ast.param("limit", uint_type),
+            ast.param("seed", .{ .optional_type = ast.ref(uint_type) }),
+            ast.param("step", .{ .error_union_type = .{
+                .error_set = ast.ref(ast.ident("anyerror")),
+                .payload_type = ast.ref(uint_type),
+            } }),
         },
         .inferred_error_set = true,
         .return_type = uint_type,
         .body = .{ .statements = &.{
-            .{ .declaration = .{ .name = "total", .declaration = .{
-                .kind = .variable,
-                .type_expression = uint_type,
-                .value = .{ .@"if" = &.{
-                    .condition = &step,
-                    .payload_capture = .{ .name = "extra" },
-                    .then_expression = &extra,
-                    .else_capture = "err",
-                    .else_expression = &return_err,
-                } },
-            } } },
+            ast.localVar("total", uint_type, .{ .@"if" = &.{
+                .condition = ast.ref(ast.ident("step")),
+                .payload_capture = .{ .name = "extra" },
+                .then_expression = ast.ref(ast.ident("extra")),
+                .else_capture = "err",
+                .else_expression = &return_err,
+            } }),
             .{ .@"if" = .{
-                .condition = &seed,
+                .condition = ast.ref(ast.ident("seed")),
                 .payload_capture = .{ .name = "bonus" },
-                .then_body = .{ .block = .{ .statements = &.{addToTotal(&total, &bonus)} } },
+                .then_body = ast.block(&.{addToTotal(ast.ident("bonus"))}),
                 .else_branch = .{ .body = .{ .statement = &else_if_limit } },
             } },
             .{ .@"while" = .{
-                .condition = &step,
+                .condition = ast.ref(ast.ident("step")),
                 .payload_capture = .{ .name = "extra" },
-                .body = .{ .block = .{ .statements = &.{
-                    addToTotal(&total, &extra),
-                    .{ .@"break" = .{} },
-                } } },
+                .body = ast.block(&.{
+                    addToTotal(ast.ident("extra")),
+                    .{ .expression = .{ .@"break" = &.{} } },
+                }),
                 .else_branch = .{
                     .capture = "err",
-                    .body = .{ .block = .{ .statements = &.{
-                        .{ .return_value = .{ .identifier = "err" } },
-                    } } },
+                    .body = ast.block(&.{.{ .expression = return_err }}),
                 },
             } },
             .{ .@"for" = .{
                 .inputs = &.{
-                    .{ .expression = .{ .identifier = "items" } },
+                    .{ .expression = ast.ident("items") },
                     .{ .range = .{ .start = zero, .end = null } },
                 },
                 .captures = &.{ .{ .name = "slot", .by_pointer = true }, .{ .name = "index" } },
-                .body = .{ .block = .{ .statements = &.{
-                    .{ .@"if" = .{
-                        .condition = &index_is_zero,
-                        .then_body = .{ .statement = &skip_first },
-                    } },
-                    .{ .assignment = .{
-                        .target = slot_deref,
-                        .value = .{ .@"if" = &.{
-                            .condition = &slot_is_zero,
-                            .then_expression = &one,
-                            .else_expression = &slot_deref,
-                        } },
-                    } },
-                } } },
+                .body = ast.block(&.{
+                    ast.ifStmt(
+                        ast.ref(ast.bin(.equal_equal, ast.ident("index"), zero)),
+                        .{ .statement = &.{ .expression = .{ .@"continue" = &.{} } } },
+                        null,
+                    ),
+                    ast.assign(null, slot_deref, .{ .@"if" = &.{
+                        .condition = ast.ref(ast.bin(.equal_equal, slot_deref, zero)),
+                        .then_expression = ast.ref(one),
+                        .else_expression = ast.ref(slot_deref),
+                    } }),
+                }),
                 .else_body = add_one_body,
             } },
             .{ .@"for" = .{
                 .is_inline = true,
                 .inputs = &.{.{ .range = .{ .start = zero, .end = two } }},
                 .captures = &.{.{ .name = "offset" }},
-                .body = .{ .block = .{ .statements = &.{addToTotal(&total, &offset)} } },
+                .body = ast.block(&.{addToTotal(ast.ident("offset"))}),
             } },
-            .{ .declaration = .{ .name = "stage", .declaration = .{
+            ast.local("stage", .{
                 .kind = .variable,
                 .is_comptime = true,
                 .type_expression = uint_type,
                 .value = zero,
-            } } },
+            }),
             .{ .@"while" = .{
                 .is_inline = true,
-                .condition = &stage_lt_two,
-                .continue_expression = &advance_stage,
-                .body = .{ .block = .{ .statements = &.{addToTotal(&total, &stage)} } },
+                .condition = ast.ref(ast.bin(.less_than, ast.ident("stage"), two)),
+                .continue_expression = &.{ .assignment = .{
+                    .operator = .add,
+                    .target = ast.ident("stage"),
+                    .value = one,
+                } },
+                .body = ast.block(&.{addToTotal(ast.ident("stage"))}),
             } },
-            .{ .declaration = .{ .name = "count", .declaration = .{
-                .kind = .variable,
-                .type_expression = uint_type,
-                .value = zero,
-            } } },
+            ast.localVar("count", uint_type, zero),
             .{ .@"while" = .{
-                .condition = &count_lt_limit,
-                .continue_expression = &advance_count,
-                .body = .{ .block = .{ .statements = &.{.{ .@"if" = .{
-                    .condition = &count_is_four,
-                    .then_body = .{ .block = .{ .statements = &.{.{ .@"break" = .{} }} } },
-                    .else_branch = .{ .body = .{ .block = .{
-                        .statements = &.{addToTotal(&total, &count)},
-                    } } },
-                } }} } },
+                .condition = ast.ref(ast.bin(.less_than, ast.ident("count"), ast.ident("limit"))),
+                .continue_expression = &.{ .expression = .{ .call = .{
+                    .callee = ast.ref(ast.ident("advance")),
+                    .arguments = &.{ast.unary(.address_of, ast.ident("count"))},
+                } } },
+                .body = ast.block(&.{ast.ifStmt(
+                    ast.ref(ast.bin(.equal_equal, ast.ident("count"), ast.int("4"))),
+                    ast.block(&.{.{ .expression = .{ .@"break" = &.{} } }}),
+                    ast.block(&.{addToTotal(ast.ident("count"))}),
+                )}),
                 .else_branch = .{ .body = add_one_body },
             } },
-            .{ .return_value = total },
+            ast.ret(ast.ident("total")),
         } },
     };
-    try printDeclaration(init, &advance_fn, "advance", .private);
-    try printDeclaration(init, &accumulate, "accumulate", .public);
+    try support.printDeclarations(init, .{
+        .{ &advance_fn, "advance", .private },
+        .{ &accumulate, "accumulate", .public },
+    });
 }

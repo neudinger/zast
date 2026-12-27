@@ -4,9 +4,9 @@ Measured baselines for `zast`'s opt-in stress and benchmark suite ([tests/test_s
 
 ## Environment and reproduction
 
-- **Date:** 2026-12-18
+- **Date:** 2026-12-26
 - **Compiler:** Zig `0.17.0` (exact pin in `build.zig.zon`)
-- **Host:** Apple M3 Max (16 cores, 128 GiB RAM), macOS `27.2.1` (`Darwin 27.2.0 arm64`)
+- **Host:** Apple M3 Max (16 cores, 128 GiB RAM), macOS `27.3.1` (`Darwin 27.3.0 arm64`)
 - **Target:** `aarch64-macos` (native)
 
 Run from the `zast` directory:
@@ -29,46 +29,46 @@ zig build bench -Doptimize=ReleaseFast
 
 | Workload | Nodes | Tokens | Extra | Rendered B | Peak KiB | Allocs | Build+Emit | Render | Parse+AstGen |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| straight-line 100 | 1,316 | 2,236 | 706 | 6,683 | 302.3 | 256 | 23.23 ms | 1.28 ms | 5.65 ms |
-| straight-line 1,000 | 13,016 | 22,036 | 7,006 | 68,084 | 2,974.3 | 2,084 | 174.06 ms | 9.08 ms | 36.14 ms |
-| straight-line 10,000 | 130,016 | 220,036 | 70,006 | 704,585 | 33,695.7 | 20,114 | 1,511.53 ms | 79.03 ms | 869.41 ms |
-| wide call+init 100 | 211 | 724 | 204 | 1,953 | 129.0 | 48 | 5.84 ms | 596.7 us | 2.43 ms |
-| wide call+init 1,000 | 2,011 | 7,024 | 2,004 | 21,753 | 1,154.4 | 75 | 14.92 ms | 2.51 ms | 6.99 ms |
-| deep left-expr 64 | 136 | 143 | 1 | 372 | 42.9 | 29 | 2.82 ms | 288.4 us | 1.15 ms |
-| deep left-expr 256 | 520 | 527 | 1 | 1,332 | 91.6 | 38 | 5.34 ms | 465.1 us | 1.58 ms |
-| deep right-expr 256 | 775 | 1,037 | 1 | 1,842 | 126.0 | 46 | 5.84 ms | 1.05 ms | 1.61 ms |
-| shared diamond DAG (8) | 640 | 771 | 1 | 1,552 | 28.6 | 28 | 2.61 ms | 479.1 us | 1.36 ms |
-| Gate B mixed kernel | 159 | 325 | 63 | 1,403 | 56.3 | 73 | 6.25 ms | 478.7 us | 3.93 ms |
+| straight-line 100 | 1,316 | 2,236 | 706 | 6,683 | 291.3 | 51 | 6.96 ms | 1.65 ms | 6.79 ms |
+| straight-line 1,000 | 13,016 | 22,036 | 7,006 | 68,084 | 3,648.8 | 81 | 41.69 ms | 11.36 ms | 46.38 ms |
+| straight-line 10,000 | 130,016 | 220,036 | 70,006 | 704,585 | 29,484.9 | 110 | 214.59 ms | 105.34 ms | 1,168.55 ms |
+| wide call+init 100 | 211 | 724 | 204 | 1,953 | 116.7 | 45 | 5.66 ms | 742.3 us | 3.19 ms |
+| wide call+init 1,000 | 2,011 | 7,024 | 2,004 | 21,753 | 1,137.9 | 72 | 13.34 ms | 3.30 ms | 9.15 ms |
+| deep left-expr 64 | 136 | 143 | 1 | 372 | 23.7 | 26 | 3.35 ms | 386.3 us | 1.48 ms |
+| deep left-expr 256 | 520 | 527 | 1 | 1,332 | 85.7 | 36 | 6.03 ms | 602.2 us | 1.97 ms |
+| deep right-expr 256 | 775 | 1,037 | 1 | 1,842 | 115.1 | 44 | 5.79 ms | 1.31 ms | 2.04 ms |
+| shared diamond DAG (8) | 640 | 771 | 1 | 1,552 | 28.5 | 28 | 2.61 ms | 661.4 us | 1.74 ms |
+| Gate B mixed kernel | 159 | 325 | 63 | 1,403 | 55.4 | 37 | 3.66 ms | 596.9 us | 5.00 ms |
 
 ### `ReleaseSafe` (`zig build bench -Doptimize=ReleaseSafe`)
 
 | Workload | Nodes | Tokens | Extra | Rendered B | Peak KiB | Allocs | Build+Emit | Render | Parse+AstGen |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| straight-line 100 | 1,316 | 2,236 | 706 | 6,683 | 301.0 | 255 | 228.9 us | 82.7 us | 209.1 us |
-| straight-line 1,000 | 13,016 | 22,036 | 7,006 | 68,084 | 2,826.8 | 2,083 | 2.19 ms | 872.2 us | 6.69 ms |
-| straight-line 10,000 | 130,016 | 220,036 | 70,006 | 704,585 | 38,891.0 | 20,113 | 21.94 ms | 8.73 ms | 524.57 ms |
-| wide call+init 100 | 211 | 724 | 204 | 1,953 | 125.0 | 47 | 67.4 us | 21.7 us | 48.9 us |
-| wide call+init 1,000 | 2,011 | 7,024 | 2,004 | 21,753 | 1,154.4 | 74 | 617.8 us | 235.0 us | 394.1 us |
-| deep left-expr 64 | 136 | 143 | 1 | 372 | 32.9 | 28 | 23.2 us | 4.8 us | 13.2 us |
-| deep left-expr 256 | 520 | 527 | 1 | 1,332 | 115.8 | 39 | 80.9 us | 17.6 us | 44.4 us |
-| deep right-expr 256 | 775 | 1,037 | 1 | 1,842 | 126.0 | 47 | 94.1 us | 29.8 us | 66.9 us |
-| shared diamond DAG (8) | 640 | 771 | 1 | 1,552 | 28.6 | 30 | 26.5 us | 19.6 us | 38.2 us |
-| Gate B mixed kernel | 159 | 325 | 63 | 1,403 | 56.3 | 74 | 51.1 us | 14.7 us | 44.5 us |
+| straight-line 100 | 1,316 | 2,236 | 706 | 6,683 | 388.4 | 53 | 291.0 us | 119.0 us | 312.2 us |
+| straight-line 1,000 | 13,016 | 22,036 | 7,006 | 68,084 | 4,102.6 | 80 | 2.55 ms | 1.17 ms | 8.96 ms |
+| straight-line 10,000 | 130,016 | 220,036 | 70,006 | 704,585 | 29,491.2 | 111 | 23.64 ms | 11.58 ms | 707.94 ms |
+| wide call+init 100 | 211 | 724 | 204 | 1,953 | 128.5 | 45 | 101.3 us | 31.3 us | 62.1 us |
+| wide call+init 1,000 | 2,011 | 7,024 | 2,004 | 21,753 | 1,137.9 | 72 | 806.1 us | 300.2 us | 533.5 us |
+| deep left-expr 64 | 136 | 143 | 1 | 372 | 33.0 | 27 | 33.5 us | 7.0 us | 18.9 us |
+| deep left-expr 256 | 520 | 527 | 1 | 1,332 | 115.1 | 35 | 105.7 us | 25.5 us | 65.2 us |
+| deep right-expr 256 | 775 | 1,037 | 1 | 1,842 | 115.1 | 45 | 120.4 us | 43.6 us | 99.9 us |
+| shared diamond DAG (8) | 640 | 771 | 1 | 1,552 | 28.5 | 30 | 44.0 us | 28.7 us | 58.2 us |
+| Gate B mixed kernel | 159 | 325 | 63 | 1,403 | 64.3 | 37 | 67.7 us | 21.2 us | 62.5 us |
 
 ### `ReleaseFast` (`zig build bench -Doptimize=ReleaseFast`)
 
 | Workload | Nodes | Tokens | Extra | Rendered B | Peak KiB | Allocs | Build+Emit | Render | Parse+AstGen |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| straight-line 100 | 1,316 | 2,236 | 706 | 6,683 | 273.2 | 246 | 116.9 us | 55.9 us | 123.9 us |
-| straight-line 1,000 | 13,016 | 22,036 | 7,006 | 68,084 | 2,970.7 | 2,064 | 1.17 ms | 571.4 us | 2.61 ms |
-| straight-line 10,000 | 130,016 | 220,036 | 70,006 | 704,585 | 33,691.2 | 20,082 | 11.88 ms | 5.93 ms | 193.21 ms |
-| wide call+init 100 | 211 | 724 | 204 | 1,953 | 102.9 | 43 | 34.4 us | 16.9 us | 43.3 us |
-| wide call+init 1,000 | 2,011 | 7,024 | 2,004 | 21,753 | 964.4 | 64 | 301.0 us | 161.0 us | 243.6 us |
-| deep left-expr 64 | 136 | 143 | 1 | 372 | 29.3 | 27 | 9.7 us | 3.7 us | 11.4 us |
-| deep left-expr 256 | 520 | 527 | 1 | 1,332 | 131.7 | 37 | 38.0 us | 13.2 us | 30.7 us |
-| deep right-expr 256 | 775 | 1,037 | 1 | 1,842 | 131.7 | 39 | 44.8 us | 19.8 us | 56.1 us |
-| shared diamond DAG (8) | 640 | 771 | 1 | 1,552 | 23.2 | 24 | 19.5 us | 14.1 us | 27.4 us |
-| Gate B mixed kernel | 159 | 325 | 63 | 1,403 | 58.4 | 68 | 21.9 us | 11.2 us | 39.0 us |
+| straight-line 100 | 1,316 | 2,236 | 706 | 6,683 | 271.4 | 43 | 176.3 us | 81.6 us | 178.2 us |
+| straight-line 1,000 | 13,016 | 22,036 | 7,006 | 68,084 | 4,106.1 | 62 | 1.54 ms | 768.0 us | 3.32 ms |
+| straight-line 10,000 | 130,016 | 220,036 | 70,006 | 704,585 | 34,560.9 | 79 | 15.65 ms | 7.42 ms | 258.93 ms |
+| wide call+init 100 | 211 | 724 | 204 | 1,953 | 132.4 | 40 | 51.8 us | 21.9 us | 47.3 us |
+| wide call+init 1,000 | 2,011 | 7,024 | 2,004 | 21,753 | 1,128.7 | 60 | 448.7 us | 208.3 us | 323.1 us |
+| deep left-expr 64 | 136 | 143 | 1 | 372 | 20.5 | 23 | 13.3 us | 4.9 us | 12.1 us |
+| deep left-expr 256 | 520 | 527 | 1 | 1,332 | 98.3 | 34 | 60.9 us | 17.2 us | 44.1 us |
+| deep right-expr 256 | 775 | 1,037 | 1 | 1,842 | 98.3 | 36 | 68.7 us | 26.7 us | 73.0 us |
+| shared diamond DAG (8) | 640 | 771 | 1 | 1,552 | 23.2 | 24 | 21.3 us | 17.2 us | 34.6 us |
+| Gate B mixed kernel | 159 | 325 | 63 | 1,403 | 65.7 | 32 | 30.1 us | 14.5 us | 49.3 us |
 
 ## Standalone Zig compilation of the 1,000-statement kernel
 
@@ -141,7 +141,7 @@ rm -rf "$tmp_dir"
 
 ## Scaling, determinism, and resource limits
 
-- **Near-linear scaling:** Across `100 -> 1,000 -> 10,000` straight-line statements, emitted AST size grows linearly (`13` nodes, `22` tokens, and `7` `extra_data` words per statement), `Build+Emit` scales `10.0x` (`116.9 us -> 1.17 ms`) and `10.2x` (`1.17 ms -> 11.88 ms`) in `ReleaseFast`, and `renderAlloc` scales `10.2x` and `10.4x`. Peak memory stays at ~`3.3 KiB` per statement (`33.7 MiB` for 10,000 statements) with zero leaks (`live_bytes == 0`).
+- **Near-linear scaling:** Across `100 -> 1,000 -> 10,000` straight-line statements, emitted AST size grows linearly (`13` nodes, `22` tokens, and `7` `extra_data` words per statement), `Build+Emit` scales `8.7x` (`176.3 us -> 1.54 ms`) and `10.2x` (`1.54 ms -> 15.65 ms`) in `ReleaseFast`, and `renderAlloc` scales `9.4x` (`81.6 us -> 768.0 us`) and `9.7x` (`768.0 us -> 7.42 ms`). `Builder`'s arena and reusable clone memo keep allocations sub-linear (`43 -> 62 -> 79` in `ReleaseFast`, `53 -> 80 -> 111` in `ReleaseSafe`) and peak memory at ~`3.4 KiB` per statement (`33.8 MiB` in `ReleaseFast`, `28.8 MiB` in `ReleaseSafe` for 10,000 statements) with zero leaks (`live_bytes == 0`).
 - **Byte-for-byte determinism:** Re-running the combined Gate B mixed kernel + 1,000-statement evaluator across 3 fresh `Builder` / `AstContext` instances — including deliberate heap-address perturbation between runs — produces byte-identical output and identical SHA-256 digests (`295902c69e1308e4e59dca2f72978b1f9813ab742e284593aaf321b1dca2e2ca`).
 - **Configured limits and safe defaults:**
   - `Validation.Options.max_depth` defaults to `512` (verified up to depth `256` valid and fail-closed `error.DepthLimitExceeded` at `40 > 32` and `520 > 512` without stack overflow or context mutation).

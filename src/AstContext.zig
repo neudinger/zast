@@ -3,16 +3,34 @@
 //! ## Lifecycle
 //!
 //! Prefer `AstContext.init(allocator)` (reserving `.root` at index zero),
-//! `emitChecked` or `emitCheckedWithOptions` (running preflight descriptor
-//! validation before emitting and poisoning `state` to `.failed` on mid-emission
-//! error), and `finishOwned` (verifying AST buffer invariants and returning
-//! single-owner `OwnedAst`). The legacy `.{}` path with manual `.root`
-//! reservation and `finish` remains supported under the same checks.
+//! `emitChecked` or `emitRoot` (running preflight descriptor validation before
+//! emitting and poisoning `state` to `.failed` on mid-emission error), and
+//! `finishOwned` (verifying AST buffer invariants and returning single-owner
+//! `OwnedAst`). The legacy `.{}` path with manual `.root` reservation via
+//! `context.emitter(allocator).addNode(.root, 0, undefined)` and `finish`
+//! remains supported under the same checks.
 //!
 //! Tokens describe source spelling; nodes describe how the constructs connect.
 //! Both must agree for rendering to work. `source.items` contains unformatted
 //! token text, not the pretty-printed result. Call `finishOwned` (or `finish`)
 //! after emission, then render the returned tree with `renderAlloc`.
+//!
+//! ## Emission facade and low-level cursor
+//!
+//! - `emitRoot` emits file-scope declarations (`.decl`), `test` blocks
+//!   (`.@"test"`), and `//!` container doc comments (`.doc`), with optional
+//!   preflight validation and structured `Validation.Diagnostic` capture via
+//!   `EmitOptions`. Pass `.{ .validation = null }` to opt out of preflight.
+//! - `emitChecked` is a concise shorthand for checked `.decl` emission with
+//!   default `Validation.Options`.
+//! - `emitChild` emits child nodes without root registration: container/local
+//!   members (`.member`), anonymous type expressions (`.type_expr`), and
+//!   expressions, blocks, statements, fields, tests, or control flow (`.node`).
+//! - `emitter(allocator)` returns a stack-local `Emitter` cursor exposing all
+//!   low-level buffer operations (`addNode`, `token`, `syntax`, `syntaxList`,
+//!   `addExtra`, `addExtraStruct`, `addNodeWithExtra`, `addDeclaration`,
+//!   `optLabel`, `captures`, `optCapture`, `lineToken`, `docComment`, and
+//!   `lastTokenTag`).
 //!
 //! ## Ownership and errors
 //!
@@ -27,18 +45,18 @@
 //!
 //! Node, token, source-offset, and extra-data counts must fit their `u32` and
 //! sentinel limits. Checked paths validate root presence, lifecycle state,
-//! and `u32`/sentinel limits. `token` requires an explicit spelling for tags
-//! without a built-in lexeme. The caller is responsible for supplying a valid
-//! Zig spelling for the tag. Checked paths do not parse or compile the
+//! and `u32`/sentinel limits. `Emitter.token` requires an explicit spelling
+//! for tags without a built-in lexeme. The caller is responsible for supplying
+//! a valid Zig spelling for the tag. Checked paths do not parse or compile the
 //! generated syntax.
 //!
-//! Readiness, preflight validation (`emitChecked`/`emitCheckedWithOptions`),
+//! Readiness, preflight validation (checked `emitRoot`/`emitChecked`),
 //! and structural AST invariant checks (`finishOwned`/`finish`) run before any
 //! buffer mutation and leave `state` and buffers unchanged on failure. Once
-//! emission or finalization begins mutating buffers, errors set `state` to
-//! `.failed` without rolling back partial writes. Clean up a failed context via
-//! `deinit` rather than retrying or rendering. Direct writes to public buffer
-//! fields can bypass `emitChecked` guarantees until checked at finalization.
+//! checked emission or finalization begins mutating buffers, errors set `state`
+//! to `.failed` without rolling back partial writes. Clean up a failed context
+//! via `deinit` rather than retrying or rendering. Direct writes to public
+//! buffer fields can bypass checked guarantees until checked at finalization.
 //!
 //! ## Complete example
 //!
@@ -86,32 +104,26 @@ const Block = @import("Block.zig");
 const Container = @import("Container.zig");
 const ControlFlow = @import("ControlFlow.zig");
 const Declaration = @import("Declaration.zig");
-const Diagnostics = @import("Diagnostics.zig");
 const expr_mod = @import("Expression.zig");
 const Expression = expr_mod.Expression;
 const Field = @import("Field.zig");
 const FunctionDeclaration = @import("FunctionDeclaration.zig");
-const token_check = @import("token_check.zig");
 const Validation = @import("Validation.zig");
 const Ast = std.zig.Ast;
 const Token = std.zig.Token;
 const Allocator = std.mem.Allocator;
+const IndexError = errors.IndexError;
 const ResultError = Allocator.Error || Error;
-/// The file itself is the `AstContext` struct; no allocator is stored in it.
+// The file itself is the `AstContext` struct; no allocator is stored in it.
 const Self = @This();
 
-/// Lifecycle state enforcing fail-closed checked emission and single finalization.
-pub const LifecycleState = enum {
-    /// Default zero-initialized (`.{}`) or `init`-created context accepting emissions,
-    /// direct appends, and finalization.
-    building,
-    /// Poisoned after a failed `emitChecked` or `finishOwned`; all mutating or
-    /// finalizing operations return `error.InvalidLifecycle` and only `deinit` is valid.
-    failed,
-    /// Buffers transferred to an `Ast` or `OwnedAst`; all mutating or finalizing
-    /// operations return `error.InvalidLifecycle` and only `deinit` is valid.
-    finalized,
-};
+/// Lifecycle state enforcing fail-closed checked emission and single finalization:
+/// - `.building`: default `.{}` or `init`-created context accepting emissions and finalization.
+/// - `.failed`: poisoned after a mid-emission error in checked `emitRoot`, `emitChecked`,
+///   `finishOwned`, or `finish`; all mutating or finalizing calls return `error.InvalidLifecycle`
+///   and only `deinit` is valid.
+/// - `.finalized`: buffers transferred to an `Ast` or `OwnedAst`; only `deinit` is valid.
+pub const LifecycleState = enum { building, failed, finalized };
 
 /// Errors reported by `AstContext` lifecycle, root, spelling, invariant, and capacity checks.
 ///
@@ -148,13 +160,37 @@ pub const OwnedAst = struct {
     }
 };
 
-// Return the largest element count `<= sentinel_limit` whose `List.growCapacity`
+/// File-scope root item kind accepted by `emitRoot`:
+/// - `.decl`: named root declaration (`Declaration`, `Container`, `FunctionDeclaration`, or custom).
+/// - `.@"test"`: top-level `test` declaration (`Declaration.Test`).
+/// - `.doc`: top-level `//!` container doc comment (`[]const u8`).
+pub const RootKind = enum { decl, @"test", doc };
+
+/// Non-root child construct kind accepted by `emitChild`:
+/// - `.node`: `Expression`, `Block`, `Block.Statement`, `Block.Assignment`, `Field`,
+///   `Container.Member`, `Declaration.Test`, or `ControlFlow.*`.
+/// - `.type_expr`: anonymous type expression at Zig `TypeExpr` precedence (`Expression`,
+///   `Container`, or `FunctionDeclaration`).
+/// - `.member`: named `Declaration` or `FunctionDeclaration` member without root registration.
+pub const ChildKind = enum { node, type_expr, member };
+
+/// Preflight validation and diagnostic capture options for `emitRoot`.
+pub const EmitOptions = struct {
+    /// Preflight `Validation.Options`; defaults to `.{}` (checked fail-closed emission).
+    /// Set to `null` to skip readiness/preflight checks and fail-closed poisoning.
+    validation: ?Validation.Options = .{},
+    /// Optional output slot receiving an owned `Validation.Diagnostic` on non-OOM
+    /// failures during checked `emitRoot`; reset to `null` on entry when non-null.
+    diagnostic: ?*?Validation.Diagnostic = null,
+};
+
+// Return the largest element count `<= @backingInt(sentinel)` whose `List.growCapacity`
 // byte size cannot overflow `usize` inside `std.MultiArrayList.capacityInBytes`.
-fn maxMultiArrayCount(comptime List: type, comptime sentinel_limit: u32) u32 {
+fn maxMultiArrayCount(comptime List: type, comptime sentinel: anytype) u32 {
     return comptime limit_blk: {
         const max_capacity = std.math.maxInt(usize) / List.capacityInBytes(1);
         var low: usize = 0;
-        var high: usize = @min(@as(usize, sentinel_limit), max_capacity);
+        var high: usize = @min(@as(usize, @backingInt(sentinel)), max_capacity);
         while (low < high) {
             const mid = low + (high - low + 1) / 2;
             if (List.growCapacity(mid) <= max_capacity) low = mid else high = mid - 1;
@@ -165,22 +201,16 @@ fn maxMultiArrayCount(comptime List: type, comptime sentinel_limit: u32) u32 {
 
 /// Maximum `nodes.len` leaving `Ast.Node.OptionalIndex.none` unaliased and
 /// `Ast.NodeList` growth byte sizes within `usize` (equals `0xffffffff` on 64-bit).
-pub const max_node_count: u32 = maxMultiArrayCount(
-    Ast.NodeList,
-    @backingInt(Ast.Node.OptionalIndex.none),
-);
+pub const max_node_count: u32 = maxMultiArrayCount(Ast.NodeList, Ast.Node.OptionalIndex.none);
 /// Maximum `tokens.len` leaving `Ast.OptionalTokenIndex.none` unaliased and
 /// `Ast.TokenList` growth byte sizes within `usize` (equals `0xffffffff` on 64-bit).
-pub const max_token_count: u32 = maxMultiArrayCount(
-    Ast.TokenList,
-    @backingInt(Ast.OptionalTokenIndex.none),
-);
+pub const max_token_count: u32 = maxMultiArrayCount(Ast.TokenList, Ast.OptionalTokenIndex.none);
 /// Maximum `source` byte length, including any separating space and trailing NUL.
 pub const max_source_bytes: u32 = std.math.maxInt(Ast.ByteOffset);
 /// Maximum `extra_data` and `declarations` count fitting `u32` indexes and ranges.
 pub const max_extra_words: u32 = std.math.maxInt(u32);
 
-/// Owned, growable token text. `token` separates non-`.eof` spellings with spaces.
+/// Owned, growable token text. `Emitter.token` separates non-`.eof` spellings with spaces.
 /// Add the zero sentinel only when transferring this buffer into an `Ast`.
 source: std.ArrayList(u8) = .empty,
 /// Token tags and byte offsets into `source`; token indexes address this list.
@@ -246,7 +276,7 @@ pub fn deinit(self: *Self, allocator: Allocator) void {
 /// ### Expected result
 ///
 /// No text is printed. First call returns `15`; second returns `error.IndexOverflow`.
-pub fn checkedEnd(current_len: usize, added_len: usize, max_end: u32) errors.IndexError!u32 {
+pub fn checkedEnd(current_len: usize, added_len: usize, max_end: u32) IndexError!u32 {
     const end = std.math.add(usize, current_len, added_len) catch return error.IndexOverflow;
     if (end > max_end) return error.IndexOverflow;
     return @intCast(end);
@@ -278,48 +308,157 @@ pub fn checkedEnd(current_len: usize, added_len: usize, max_end: u32) errors.Ind
 /// ### Expected result
 ///
 /// No text is printed. Returns `15` for `.identifier` and `11` for `.eof`.
-pub fn checkedSourceEnd(
-    current_len: usize,
-    lexeme_len: usize,
-    tag: Token.Tag,
-) errors.IndexError!u32 {
+pub fn checkedSourceEnd(current_len: usize, lexeme_len: usize, tag: Token.Tag) IndexError!u32 {
     const after_lexeme = try checkedEnd(current_len, lexeme_len, max_source_bytes);
     return checkedEnd(after_lexeme, @as(usize, @intFromBool(tag != .eof)) + 1, max_source_bytes);
 }
 
 fn ensureTokenWritable(self: *const Self) Error!void {
-    const has_eof = self.tokens.len != 0 and self.tokens.items(.tag)[self.tokens.len - 1] == .eof;
-    if (self.state != .building or has_eof) return error.InvalidLifecycle;
+    const tags = self.tokens.items(.tag);
+    if (self.state != .building or (tags.len != 0 and tags[tags.len - 1] == .eof))
+        return error.InvalidLifecycle;
 }
 
-/// Validate `.building` state, `.root` at node zero, and absence of a trailing `.eof`.
 fn validateReady(self: *const Self) Error!void {
     try self.ensureTokenWritable();
     if (self.nodes.len == 0) return error.MissingRootNode;
     if (self.nodes.items(.tag)[0] != .root) return error.InvalidRootNode;
 }
 
+fn Unwrap(comptime ValueType: type) type {
+    const info = @typeInfo(ValueType);
+    return if (info == .pointer and info.pointer.size == .one) info.pointer.child else ValueType;
+}
+
+fn toConstPtr(ptr: anytype) *const Unwrap(@TypeOf(ptr.*)) {
+    return if (Unwrap(@TypeOf(ptr.*)) != @TypeOf(ptr.*)) ptr.* else ptr;
+}
+
+/// Emit one file-scope item (`RootKind`: `.decl`, `.@"test"`, or `.doc`), with optional
+/// preflight `Validation` and structured `Validation.Diagnostic` capture.
+///
+/// ### Accepted `item` shapes
+///
+/// - `.decl`: struct `{ .descriptor, .name, .visibility }` where `.descriptor` is a
+///   `Declaration`, `Container`, `FunctionDeclaration` (by value or single-item pointer),
+///   or a custom root emitter implementing `emit(allocator, *AstContext, name, visibility)`.
+/// - `.@"test"`: `Declaration.Test` or `*const Declaration.Test`.
+/// - `.doc`: `[]const u8` (or string literal) containing `//!` container doc-comment text
+///   without leading `//!` prefixes.
+///
+/// ### Ownership, preconditions, and errors
+///
+/// Resets `options.diagnostic.*` to `null` when provided. When `options.validation` is
+/// non-null (the default `.{}`), readiness checks and preflight validation run before any
+/// buffer mutation, leaving `state` (`.building`) and all buffers untouched on failure
+/// while populating `options.diagnostic` for non-OOM errors. Once checked emission begins
+/// mutating buffers, any error transitions `state` to `.failed` without rolling back
+/// partial writes; call `deinit(allocator)` rather than retrying or finalizing.
+///
+/// When `options.validation == null`, runs construct-local checks only (and line-text
+/// validation for `.doc`), skips full-graph preflight validation, and does not poison
+/// `state` on mid-emission failure.
+///
+/// `error.OutOfMemory` always propagates directly without populating a diagnostic. When
+/// `options.diagnostic.*` is non-null after an error, release it with `deinit(allocator)`.
+///
+/// ### Example
+///
+/// With `var context = try AstContext.init(allocator);`:
+///
+/// ```zig
+/// try context.emitRoot(allocator, .doc, "Generated module.", .{});
+/// try context.emitRoot(allocator, .@"test", Declaration.Test{}, .{});
+/// ```
+///
+/// ### Expected result
+///
+/// Emits a `//! Generated module.` header and `test {}` registered at file root.
+pub fn emitRoot(
+    context: *Self,
+    allocator: Allocator,
+    comptime kind: RootKind,
+    item: anytype,
+    options: EmitOptions,
+) !void {
+    if (options.diagnostic) |slot| slot.* = null;
+    const decl_name: ?[]const u8 = if (kind == .decl) item.name else null;
+    if (options.validation) |base_opts| {
+        context.validateReady() catch |err| {
+            try recordDiagnostic(allocator, options.diagnostic, "<root>", decl_name, err);
+            return err;
+        };
+        if (kind != .doc) {
+            var opts = base_opts;
+            opts.declaration_name = decl_name;
+            const raw = if (kind == .decl) item.descriptor else item;
+            const target: Validation.Target = switch (Unwrap(@TypeOf(raw))) {
+                Declaration => .{ .declaration = toConstPtr(&raw) },
+                Declaration.Test => .{ .@"test" = toConstPtr(&raw) },
+                Container => .{ .container = toConstPtr(&raw) },
+                FunctionDeclaration => .{ .function = toConstPtr(&raw) },
+                else => .opaque_custom,
+            };
+            _ = try Validation.validate(allocator, target, opts, options.diagnostic);
+        }
+    }
+    if (kind == .doc) descriptor_check.docComment(@as([]const u8, item)) catch |err| {
+        if (options.validation != null)
+            try recordDiagnostic(allocator, options.diagnostic, "doc_comment", null, err);
+        return err;
+    };
+    errdefer if (options.validation != null) {
+        context.state = .failed;
+    };
+    context.emitRootBody(allocator, kind, item) catch |err| {
+        if (options.validation != null)
+            try recordDiagnostic(allocator, options.diagnostic, "<root>", decl_name, err);
+        return err;
+    };
+}
+
+fn emitRootBody(context: *Self, alloc: Allocator, comptime kind: RootKind, item: anytype) !void {
+    const out = context.emitter(alloc);
+    switch (kind) {
+        .doc => try out.docComment(.container_doc_comment, item),
+        .@"test" => try out.addDeclaration(try toConstPtr(&item).emit(out)),
+        .decl => {
+            const desc = item.descriptor;
+            const node = switch (Unwrap(@TypeOf(desc))) {
+                Declaration, FunctionDeclaration => try context.emitChild(alloc, .member, item),
+                Container => container_blk: {
+                    const container = toConstPtr(&desc);
+                    try descriptor_check.container(container.*, descriptor_check.fast_sink);
+                    const decl: Declaration = .{ .value = .{ .container = container } };
+                    const target: Declaration.Target = .{
+                        .name = item.name,
+                        .visibility = item.visibility,
+                    };
+                    break :container_blk try decl.emit(out, target);
+                },
+                else => return desc.emit(alloc, context, item.name, item.visibility),
+            };
+            try out.addDeclaration(node);
+        },
+    }
+}
+
 /// Validate and emit one named root declaration with default `Validation.Options`.
+///
+/// Shorthand for `emitRoot(allocator, .decl, .{ .descriptor = description, .name = name,
+/// .visibility = visibility }, .{})`. Use `emitRoot` directly to supply custom
+/// `Validation.Options`, disable preflight (`validation = null`), or capture a
+/// structured `Validation.Diagnostic`.
 ///
 /// ### Preconditions and errors
 ///
 /// `description` must be a `Declaration`, `Container`, or `FunctionDeclaration`
 /// (by value or single-item pointer), or a custom root emitter implementing
 /// `emit(allocator, *AstContext, name, visibility)`.
-/// Readiness checks and `Validation.validate` run before any buffer
-/// writes; errors from readiness or preflight leave `state` (`.building`) and
-/// all context buffers untouched so the context remains usable. Default
-/// preflight enforces `max_depth = 512`, `max_emitted_nodes = 1_000_000`,
-/// token-spelling validation (including integer-only `.integer_literal`), and
-/// rejects `[*c]allowzero`; raise limits or disable spelling checks through
-/// `emitCheckedWithOptions`, or use unchecked `emitDecl` to opt out. Any error
-/// returned after preflight passes by `emitDecl` (allocation,
-/// `AstContext.Error`, `ParameterCountMismatch`, or custom emitter error)
-/// transitions `state` to `.failed` without rolling back partial writes; call
-/// `deinit(allocator)` rather than retrying or finalizing.
-///
-/// Use `emitCheckedWithOptions` to supply custom `Validation.Options` or capture
-/// a structured `Diagnostics.Diagnostic`.
+/// Readiness checks and `Validation.validate` run before any buffer writes; errors
+/// from readiness or preflight leave `state` (`.building`) and all context buffers
+/// untouched. Any error during emission transitions `state` to `.failed` without
+/// rolling back partial writes; call `deinit(allocator)` rather than retrying.
 ///
 /// ### Example
 ///
@@ -342,249 +481,98 @@ pub fn emitChecked(
     name: []const u8,
     visibility: Declaration.Visibility,
 ) !void {
-    try context.emitCheckedWithOptions(allocator, description, name, visibility, .{}, null);
+    const item = .{ .descriptor = description, .name = name, .visibility = visibility };
+    return context.emitRoot(allocator, .decl, item, .{});
 }
 
-/// Validate with custom `options` and emit one named root declaration,
-/// optionally populating an owned `Diagnostics.Diagnostic` on failure.
+/// Emit one non-root child AST construct (`ChildKind`: `.node`, `.type_expr`, or `.member`)
+/// without root registration, returning its node index.
 ///
-/// ### Ownership and errors
+/// ### Accepted `item` shapes
 ///
-/// Resets `diagnostic_out.*` to `null` when provided. Readiness checks and
-/// `Validation.validate` run before any buffer mutation; failures there leave
-/// `state` and buffers untouched and populate `diagnostic_out` on
-/// non-allocation errors. Once `emitDecl` begins, any error transitions
-/// `state` to `.failed` (and populates `diagnostic_out` for non-OOM failures).
-///
-/// `error.OutOfMemory` always propagates directly without populating a
-/// diagnostic. When `diagnostic_out.*` is non-null after an error, release it
-/// with `deinit(allocator)`.
-pub fn emitCheckedWithOptions(
-    context: *Self,
-    allocator: Allocator,
-    description: anytype,
-    name: []const u8,
-    visibility: Declaration.Visibility,
-    options: Validation.Options,
-    diagnostic_out: ?*?Diagnostics.Diagnostic,
-) !void {
-    if (diagnostic_out) |slot| slot.* = null;
-    context.validateReady() catch |err| {
-        try recordDeclDiagnostic(allocator, diagnostic_out, name, err);
-        return err;
-    };
-    var decl_options = options;
-    decl_options.declaration_name = name;
-    _ = try Validation.validate(allocator, description, decl_options, diagnostic_out);
-    errdefer context.state = .failed;
-    context.emitDecl(allocator, description, name, visibility) catch |err| {
-        if (@as(anyerror, err) != error.OutOfMemory) {
-            try recordDeclDiagnostic(allocator, diagnostic_out, name, err);
-        }
-        return err;
-    };
-}
-
-fn Unwrap(comptime ValueType: type) type {
-    return switch (@typeInfo(ValueType)) {
-        .pointer => |ptr| if (ptr.size == .one) ptr.child else ValueType,
-        else => ValueType,
-    };
-}
-
-fn deref(item: anytype) Unwrap(@TypeOf(item)) {
-    return if (Unwrap(@TypeOf(item)) != @TypeOf(item)) item.* else item;
-}
-
-/// Emit one named root declaration and register it at file scope without preflight validation.
-///
-/// ### Accepted descriptors
-///
-/// Accepts `Declaration`, `Container`, or `FunctionDeclaration` (by value or
-/// single-item pointer), or any custom root emitter implementing
-/// `emit(allocator, *AstContext, name, visibility)`.
+/// - `.member`: struct `{ .descriptor, .name, .visibility }` where `.descriptor` is a
+///   `Declaration` or `FunctionDeclaration` (by value or single-item pointer).
+/// - `.type_expr`: `Expression`, `Container`, or `FunctionDeclaration` (value or pointer),
+///   emitted at Zig `TypeExpr` (`.type_prefix`) precedence without declaration prefixes.
+/// - `.node`: `Expression`, `Block`, `Block.Statement`, `Block.Assignment`, `Field`,
+///   `Container.Member`, `Declaration.Test`, or `ControlFlow.{If, IfExpression, For, While,
+///   Switch}` (value or pointer). `Block.Statement` emits in `.block_statement` mode.
 ///
 /// ### Ownership, preconditions, and errors
 ///
-/// `name` must be a complete Zig identifier spelling; reserve `.root` before
-/// calling and pass the context's buffer allocator. Descriptions remain
-/// borrowed until this call returns. Runs construct-local checks before writing
-/// syntax, but skips full-graph `Validation.validate` and does not poison
-/// `state` on mid-emission failure; partial writes may remain. Prefer
-/// `emitChecked` for fail-closed preflight validation.
-pub fn emitDecl(
+/// Pass the context's buffer allocator; the caller must attach the returned node to an
+/// enclosing construct in the same context and emit surrounding syntax in source order.
+/// Descriptions remain borrowed until this call returns. Runs construct-local validation
+/// and propagates `errors.EmitError`; mid-emission failures may leave partial output.
+///
+/// ### Example
+///
+/// With `var context = try AstContext.init(allocator);`:
+///
+/// ```zig
+/// const expr_node = try context.emitChild(allocator, .node, Expression{ .identifier = "x" });
+/// const type_node = try context.emitChild(allocator, .type_expr, Expression{ .identifier = "u32" });
+/// ```
+///
+/// ### Expected result
+///
+/// Returns child `Ast.Node.Index` values without registering root declarations.
+pub fn emitChild(
     context: *Self,
     allocator: Allocator,
-    description: anytype,
-    name: []const u8,
-    visibility: Declaration.Visibility,
-) !void {
-    const out = context.emitter(allocator);
-    return switch (Unwrap(@TypeOf(description))) {
-        Declaration, FunctionDeclaration => deref(description).emitRoot(out, name, visibility),
-        Container => container_blk: {
-            const container = deref(description);
-            try descriptor_check.container(container, descriptor_check.fast_sink);
-            break :container_blk Declaration.emitRootType(out, &container, name, visibility);
-        },
-        else => description.emit(allocator, context, name, visibility),
-    };
-}
-
-/// Emit one named declaration or function without root registration, returning its node.
-///
-/// ### Accepted descriptors
-///
-/// Accepts `Declaration` or `FunctionDeclaration` (by value or single-item
-/// pointer). Use inside a container member list or statement block; the caller
-/// must attach the returned node in the same context.
-///
-/// ### Ownership, preconditions, and errors
-///
-/// `name` must be a complete Zig identifier spelling; pass the context's buffer
-/// allocator. Descriptions remain borrowed until this call returns. Runs
-/// construct-local validation (`DeclarationError` / `FunctionError`) before
-/// writing tokens; mid-emission, context, or allocation errors propagate and
-/// may leave partial output.
-pub fn emitMember(
-    context: *Self,
-    allocator: Allocator,
-    description: anytype,
-    name: []const u8,
-    visibility: Declaration.Visibility,
-) errors.EmitError!Ast.Node.Index {
-    const out = context.emitter(allocator);
-    return switch (Unwrap(@TypeOf(description))) {
-        Declaration, FunctionDeclaration => deref(description).emitNode(out, name, visibility),
-        else => @compileError(
-            "emitMember expects Declaration or FunctionDeclaration, got " ++
-                @typeName(@TypeOf(description)),
-        ),
-    };
-}
-
-/// Emit an anonymous type expression at Zig `TypeExpr` precedence, returning its node.
-///
-/// ### Accepted descriptors
-///
-/// Accepts `Expression`, `Container`, or `FunctionDeclaration` (by value or
-/// single-item pointer). Enforces `.type_prefix` precedence for `Expression`
-/// and omits declaration prefixes, semicolons, and root registration.
-///
-/// ### Ownership, preconditions, and errors
-///
-/// Pass the context's buffer allocator; attach the returned node in the same
-/// context. Descriptions remain borrowed until this call returns. Propagates
-/// `errors.EmitError` (construct-local validation, context, and allocation
-/// errors); mid-emission failures may leave partial output.
-pub fn emitType(
-    context: *Self,
-    allocator: Allocator,
-    description: anytype,
-) errors.EmitError!Ast.Node.Index {
-    const out = context.emitter(allocator);
-    return switch (Unwrap(@TypeOf(description))) {
-        Expression => expr_mod.emitTypeExpression(deref(description), out),
-        Container, FunctionDeclaration => deref(description).emitType(out),
-        else => @compileError(
-            "emitType expects Expression, Container, or FunctionDeclaration, got " ++
-                @typeName(@TypeOf(description)),
-        ),
-    };
-}
-
-/// Emit a child AST construct without root registration, returning its node index.
-///
-/// ### Accepted descriptors
-///
-/// Accepts `Expression`, `Block`, `Block.Statement`, `Block.Assignment`,
-/// `Field`, `Container.Member`, `ControlFlow.If`, `ControlFlow.IfExpression`,
-/// `ControlFlow.For`, `ControlFlow.While`, or `ControlFlow.Switch` (by value
-/// or single-item pointer).
-///
-/// ### Ownership, preconditions, and errors
-///
-/// Pass the context's buffer allocator; the caller must attach the returned
-/// node to an enclosing construct in the same context and emit surrounding
-/// syntax in source order. Descriptions remain borrowed until this call
-/// returns. Propagates `errors.EmitError`; mid-emission failures may leave
-/// partial output.
-pub fn emitNode(
-    context: *Self,
-    allocator: Allocator,
+    comptime kind: ChildKind,
     item: anytype,
 ) errors.EmitError!Ast.Node.Index {
     const out = context.emitter(allocator);
-    return switch (Unwrap(@TypeOf(item))) {
-        Expression => expr_mod.emit(deref(item), out),
-        Block, Block.Statement, Block.Assignment, Field, Container.Member => deref(item).emit(out),
-        Declaration.Test => deref(item).emitNode(out),
-        ControlFlow.If,
-        ControlFlow.IfExpression,
-        ControlFlow.For,
-        ControlFlow.While,
-        ControlFlow.Switch,
-        => ControlFlow.emit(deref(item), out),
-        else => @compileError("unsupported emitNode type: " ++ @typeName(@TypeOf(item))),
+    const ItemType = @TypeOf(item);
+    if (kind == .member) {
+        if (@typeInfo(ItemType) != .@"struct" or !@hasField(ItemType, "descriptor") or
+            !@hasField(ItemType, "name") or !@hasField(ItemType, "visibility"))
+            @compileError("emitChild(.member) expects .{ .descriptor, .name, .visibility }");
+        const target: Declaration.Target = .{ .name = item.name, .visibility = item.visibility };
+        const desc = item.descriptor;
+        return switch (Unwrap(@TypeOf(desc))) {
+            Declaration, FunctionDeclaration => toConstPtr(&desc).emit(out, target),
+            else => @compileError("unsupported emitChild(.member): " ++ @typeName(ItemType)),
+        };
+    }
+    const ptr = toConstPtr(&item);
+    return switch (kind) {
+        .member => unreachable,
+        .type_expr => switch (Unwrap(ItemType)) {
+            Expression => expr_mod.emitTypeExpression(ptr.*, out),
+            Container, FunctionDeclaration => ptr.emitType(out),
+            else => @compileError("unsupported emitChild(.type_expr): " ++ @typeName(ItemType)),
+        },
+        .node => switch (Unwrap(ItemType)) {
+            Expression => expr_mod.emit(ptr.*, out),
+            Block, Block.Assignment, Field, Container.Member, Declaration.Test => ptr.emit(out),
+            Block.Statement => ptr.emit(out, .block_statement),
+            ControlFlow.If, ControlFlow.For, ControlFlow.While => ControlFlow.emit(ptr.*, out),
+            ControlFlow.IfExpression, ControlFlow.Switch => ControlFlow.emit(ptr.*, out),
+            else => @compileError("unsupported emitChild(.node): " ++ @typeName(ItemType)),
+        },
     };
 }
 
-/// Emit one top-level `//!` container doc-comment block into the file source.
-///
-/// Validates `text` via `token_check.validateDocComment` before writing tokens,
-/// returning `error.InvalidLiteral` if any byte is not `'\n'` or a valid line-text byte.
-pub fn emitContainerDoc(
-    context: *Self,
+fn recordDiagnostic(
     allocator: Allocator,
-    text: []const u8,
-) (Allocator.Error || Error || errors.LiteralError)!void {
-    if (!token_check.validateDocComment(text)) return error.InvalidLiteral;
-    try context.emitter(allocator).docComment(.container_doc_comment, text);
-}
-
-/// Emit one top-level `test` declaration and register it at file root without preflight validation.
-pub fn emitTest(
-    context: *Self,
-    allocator: Allocator,
-    test_decl: Declaration.Test,
-) errors.EmitError!void {
-    return test_decl.emitRoot(context.emitter(allocator));
-}
-
-/// Validate with default `Validation.Options` and emit one top-level `test` declaration.
-///
-/// Readiness and preflight validation run before any buffer writes; failures there leave
-/// `state` and buffers untouched. Mid-emission failures poison `state` to `.failed`.
-pub fn emitCheckedTest(
-    context: *Self,
-    allocator: Allocator,
-    test_decl: Declaration.Test,
-) (Allocator.Error || errors.Error)!void {
-    try context.validateReady();
-    _ = try Validation.validate(allocator, test_decl, .{}, null);
-    errdefer context.state = .failed;
-    try context.emitTest(allocator, test_decl);
-}
-
-fn recordDeclDiagnostic(
-    allocator: Allocator,
-    diagnostic_out: ?*?Diagnostics.Diagnostic,
-    name: []const u8,
+    out_slot: ?*?Validation.Diagnostic,
+    path: []const u8,
+    decl_name: ?[]const u8,
     err: anyerror,
 ) Allocator.Error!void {
-    const slot = diagnostic_out orelse return;
-    const path = try std.fmt.allocPrint(
-        allocator,
-        "declaration(\"{f}\")",
-        .{std.zig.fmtString(name)},
-    );
-    errdefer allocator.free(path);
-    slot.* = try Diagnostics.Diagnostic.initOwned(
-        allocator,
-        Diagnostics.codeFromError(err),
-        path,
-        Diagnostics.errorDetail(err),
-    );
+    if (err == error.OutOfMemory) return;
+    const slot = out_slot orelse return;
+    const seg: descriptor_check.Segment = .{ .named = .{ "declaration", decl_name orelse "" } };
+    const owned_path = if (decl_name != null)
+        try std.fmt.allocPrint(allocator, "{f}", .{seg})
+    else
+        try allocator.dupe(u8, path);
+    errdefer allocator.free(owned_path);
+    const code = Validation.Diagnostics.codeFromError(err);
+    const detail = Validation.Diagnostics.errorDetail(err);
+    slot.* = try Validation.Diagnostic.initOwned(allocator, code, owned_path, detail);
 }
 
 /// Connect root declarations, append `.eof`, and transfer storage into `OwnedAst`.
@@ -617,14 +605,12 @@ pub fn finishOwned(context: *Self, allocator: Allocator) ResultError!OwnedAst {
     try Validation.validateAstInvariants(context);
     errdefer context.state = .failed;
 
+    const out = context.emitter(allocator);
     // Root members follow any extra data already written by child constructs.
-    const declarations_start = try context.addExtra(allocator, context.declarations.items);
-    const declarations_end: u32 = @intCast(context.extra_data.items.len);
-    context.nodes.items(.data)[0] = .{ .extra_range = .{
-        .start = declarations_start,
-        .end = @fromBackingInt(declarations_end),
-    } };
-    _ = try context.token(allocator, .eof, "");
+    const start = try out.addExtra(context.declarations.items);
+    const end: Ast.ExtraIndex = @fromBackingInt(@intCast(context.extra_data.items.len));
+    context.nodes.items(.data)[0] = .{ .extra_range = .{ .start = start, .end = end } };
+    _ = try out.token(.eof, "");
 
     const source = try context.source.toOwnedSliceSentinel(allocator, 0);
     errdefer allocator.free(source);
@@ -664,152 +650,146 @@ pub fn finish(context: *Self, allocator: Allocator) ResultError!Ast {
     return (try context.finishOwned(allocator)).tree;
 }
 
-/// Append a syntax node and return its index without registering it at root.
-///
-/// - `main_token` identifies its principal token, not necessarily its first one.
-/// - `data` must use the layout documented for `tag` in `std.zig.Ast.Node.Tag`.
-/// - Use `undefined` only where that tag ignores data, such as an identifier,
-///   or for the reserved `.root` that will be filled during finalization.
-///
-/// This does not append tokens or register a root declaration.
-///
-/// ### Errors
-///
-/// Returns `error.InvalidLifecycle` if `state != .building`, `error.InvalidRootNode`
-/// if appending `.root` when `nodes.len != 0`, `error.IndexOverflow` at
-/// `max_node_count`, or `error.OutOfMemory` (leaving `nodes` unchanged on error).
-///
-/// ### Example
-///
-/// With an allocator and a context from `AstContext.init(allocator)`:
-///
-/// ```zig
-/// const number_token = try context.token(allocator, .number_literal, "42");
-/// const number_node = try context.addNode(allocator, .number_literal, number_token, undefined);
-/// // The enclosing expression or declaration must attach number_node.
-/// ```
-///
-/// ### Expected output
-///
-/// Appended source bytes, quoted to show the trailing space:
-///
-/// ```text
-/// "42 "
-/// ```
-///
-/// `number_node` has tag `.number_literal` and main token `number_token`.
-/// This fragment is not yet a complete file that can be rendered.
-pub fn addNode(
-    context: *Self,
-    allocator: Allocator,
-    tag: Ast.Node.Tag,
-    main_token: Ast.TokenIndex,
-    data: Ast.Node.Data,
-) ResultError!Ast.Node.Index {
-    if (context.state != .building) return error.InvalidLifecycle;
-    if (tag == .root and context.nodes.len != 0) return error.InvalidRootNode;
-    const node_end = try checkedEnd(context.nodes.len, 1, max_node_count);
-    try context.nodes.append(allocator, .{ .tag = tag, .main_token = main_token, .data = data });
-    return @fromBackingInt(node_end - 1);
-}
-
-/// Append a token and its spelling, returning its index in `tokens`.
-///
-/// - For fixed syntax, pass `null`: `.keyword_const` supplies `const` and
-///   `.comma` supplies `,`.
-/// - Identifiers and literals need their complete Zig spelling, including
-///   quotes and escapes for string and character literals.
-/// - Pass `.eof, ""` when finalizing. Every other token adds one separating space.
-///
-/// Spelling bytes are copied; this does not validate them or create any nodes.
-///
-/// ### Errors
-///
-/// Returns `error.InvalidLifecycle` if `state != .building` or if a `.eof` token
-/// was already appended, `error.MissingTokenSpelling` when `spelling == null` for a
-/// tag whose `lexeme()` is `null`, `error.IndexOverflow` if token/source bounds would
-/// exceed `max_token_count` or `max_source_bytes`, or `error.OutOfMemory`. Reserves
-/// `source` capacity before appending to `tokens` so errors never partially mutate
-/// either buffer.
-///
-/// ### Example
-///
-/// With an allocator and a context from `AstContext.init(allocator)`:
-///
-/// ```zig
-/// const const_token = try context.token(allocator, .keyword_const, null);
-/// const name_token = try context.token(allocator, .identifier, "answer");
-/// // Tokens are syntax only; create the declaration's node separately.
-/// ```
-///
-/// ### Expected output
-///
-/// Appended source bytes, quoted to show the trailing space:
-///
-/// ```text
-/// "const answer "
-/// ```
-///
-/// No nodes are created; the declaration is still incomplete.
-pub fn token(
-    context: *Self,
-    allocator: Allocator,
-    tag: Token.Tag,
-    spelling: ?[]const u8,
-) ResultError!Ast.TokenIndex {
-    try context.ensureTokenWritable();
-    const lexeme = spelling orelse tag.lexeme() orelse return error.MissingTokenSpelling;
-    const token_end = try checkedEnd(context.tokens.len, 1, max_token_count);
-    _ = try checkedSourceEnd(context.source.items.len, lexeme.len, tag);
-
-    const separator: usize = @intFromBool(tag != .eof);
-    // Reserve source capacity before tokens.append so partial mutation never occurs on OOM.
-    try context.source.ensureUnusedCapacity(allocator, lexeme.len + separator);
-    const start: Ast.ByteOffset = @intCast(context.source.items.len);
-    try context.tokens.append(allocator, .{ .tag = tag, .start = start });
-    context.source.appendSliceAssumeCapacity(lexeme);
-    if (tag != .eof) context.source.appendAssumeCapacity(' ');
-    return token_end - 1;
-}
-
-/// Append an identifier token and expression node, returning the node index.
-///
-/// `spelling` must be a complete Zig identifier such as `u32`, `Status`, or
-/// `@"error"`; the method copies it without checking or escaping it.
-/// Use `Expression.field_access` for a qualified name such as `schema.Tag`.
-/// The returned node must be attached by the enclosing construct.
-///
-/// ### Errors
-///
-/// Delegates to `token` then `addNode`, propagating `error.InvalidLifecycle`,
-/// `error.IndexOverflow`, or `error.OutOfMemory`. An `addNode` error leaves the
-/// appended identifier token in `tokens` and `source`.
-pub fn identifierExpression(
-    context: *Self,
-    allocator: Allocator,
-    spelling: []const u8,
-) ResultError!Ast.Node.Index {
-    const identifier_token = try context.token(allocator, .identifier, spelling);
-    return context.addNode(allocator, .identifier, identifier_token, undefined);
+/// Create a stack-local `Emitter` cursor bound to this context and `allocator`.
+pub fn emitter(context: *Self, allocator: Allocator) Emitter {
+    return .{ .allocator = allocator, .context = context };
 }
 
 /// Transient stack-local cursor bundling an `Allocator` with a `*AstContext`.
 ///
 /// Never stored on `AstContext` or descriptors; construct via `AstContext.emitter`
-/// inside an emit function to keep explicit-allocator ownership without repeating
-/// `(allocator, context)` across every token, node, and `extra_data` write.
+/// to perform low-level token, node, `extra_data`, and root-declaration writes
+/// while keeping explicit-allocator ownership.
 pub const Emitter = struct {
-    /// Allocator forwarded to every mutating `AstContext` call.
+    /// Allocator forwarded to every mutating buffer operation.
     allocator: Allocator,
-    /// Target `AstContext` receiving tokens, nodes, and `extra_data`.
+    /// Target `AstContext` receiving tokens, nodes, `extra_data`, and declarations.
     context: *Self,
 
     /// Node-data slot order used by `addNodeWithExtra`.
     pub const ExtraOrder = enum { node_and_extra, extra_and_node };
 
-    /// Append a token via `AstContext.token`.
+    /// Append a syntax node and return its index without registering it at root.
+    ///
+    /// - `main` identifies its principal token, not necessarily its first one.
+    /// - `data` must use the layout documented for `tag` in `std.zig.Ast.Node.Tag`.
+    /// - Use `undefined` only where that tag ignores data, such as an identifier,
+    ///   or for the reserved `.root` that will be filled during finalization.
+    ///
+    /// This does not append tokens or register a root declaration.
+    ///
+    /// ### Errors
+    ///
+    /// Returns `error.InvalidLifecycle` if `state != .building`, `error.InvalidRootNode`
+    /// if appending `.root` when `nodes.len != 0`, `error.IndexOverflow` at
+    /// `max_node_count`, or `error.OutOfMemory` (leaving `nodes` unchanged on error).
+    ///
+    /// ### Example
+    ///
+    /// With an allocator, `var context = try AstContext.init(allocator);`, and
+    /// `const out = context.emitter(allocator);`:
+    ///
+    /// ```zig
+    /// const number_token = try out.token(.number_literal, "42");
+    /// const number_node = try out.addNode(.number_literal, number_token, undefined);
+    /// // The enclosing expression or declaration must attach number_node.
+    /// ```
+    ///
+    /// ### Expected output
+    ///
+    /// Appended source bytes, quoted to show the trailing space:
+    ///
+    /// ```text
+    /// "42 "
+    /// ```
+    ///
+    /// `number_node` has tag `.number_literal` and main token `number_token`.
+    /// This fragment is not yet a complete file that can be rendered.
+    pub fn addNode(
+        self: Emitter,
+        tag: Ast.Node.Tag,
+        main: Ast.TokenIndex,
+        data: Ast.Node.Data,
+    ) ResultError!Ast.Node.Index {
+        const ctx = self.context;
+        if (ctx.state != .building) return error.InvalidLifecycle;
+        if (tag == .root and ctx.nodes.len != 0) return error.InvalidRootNode;
+        const end = try checkedEnd(ctx.nodes.len, 1, max_node_count);
+        try ctx.nodes.append(self.allocator, .{ .tag = tag, .main_token = main, .data = data });
+        return @fromBackingInt(end - 1);
+    }
+
+    fn appendToken(
+        self: Emitter,
+        tag: Token.Tag,
+        lead_nl: bool,
+        prefix: []const u8,
+        spelling: ?[]const u8,
+        trail: ?u8,
+    ) ResultError!Ast.TokenIndex {
+        const ctx = self.context;
+        try ctx.ensureTokenWritable();
+        const body = spelling orelse tag.lexeme() orelse return error.MissingTokenSpelling;
+        const token_end = try checkedEnd(ctx.tokens.len, 1, max_token_count);
+        const src = &ctx.source;
+        const src_len = src.items.len;
+        const need_nl = lead_nl and src_len != 0 and src.items[src_len - 1] != '\n';
+        const lead: usize = @intFromBool(need_nl);
+        const lead_and_prefix = try checkedEnd(lead, prefix.len, max_source_bytes);
+        const after_prefix = try checkedEnd(src_len, lead_and_prefix, max_source_bytes);
+        const end_with_nul = try checkedSourceEnd(after_prefix, body.len, tag);
+        // Reserve source capacity before tokens.append so partial mutation never occurs on OOM.
+        try src.ensureUnusedCapacity(self.allocator, @as(usize, end_with_nul - 1) - src_len);
+        const start: Ast.ByteOffset = @intCast(src_len + lead);
+        try ctx.tokens.append(self.allocator, .{ .tag = tag, .start = start });
+        if (lead != 0) src.appendAssumeCapacity('\n');
+        src.appendSliceAssumeCapacity(prefix);
+        src.appendSliceAssumeCapacity(body);
+        if (trail) |byte| src.appendAssumeCapacity(byte);
+        return token_end - 1;
+    }
+
+    /// Append a token and its spelling, returning its index in `tokens`.
+    ///
+    /// - For fixed syntax, pass `null`: `.keyword_const` supplies `const` and
+    ///   `.comma` supplies `,`.
+    /// - Identifiers and literals need their complete Zig spelling, including
+    ///   quotes and escapes for string and character literals.
+    /// - Pass `.eof, ""` when finalizing. Every other token adds one separating space.
+    ///
+    /// Spelling bytes are copied; this does not validate them or create any nodes.
+    ///
+    /// ### Errors
+    ///
+    /// Returns `error.InvalidLifecycle` if `state != .building` or if a `.eof` token
+    /// was already appended, `error.MissingTokenSpelling` when `spelling == null` for a
+    /// tag whose `lexeme()` is `null`, `error.IndexOverflow` if token/source bounds would
+    /// exceed `max_token_count` or `max_source_bytes`, or `error.OutOfMemory`. Reserves
+    /// `source` capacity before appending to `tokens` so errors never partially mutate
+    /// either buffer.
+    ///
+    /// ### Example
+    ///
+    /// With an allocator, `var context = try AstContext.init(allocator);`, and
+    /// `const out = context.emitter(allocator);`:
+    ///
+    /// ```zig
+    /// const const_token = try out.token(.keyword_const, null);
+    /// const name_token = try out.token(.identifier, "answer");
+    /// // Tokens are syntax only; create the declaration's node separately.
+    /// ```
+    ///
+    /// ### Expected output
+    ///
+    /// Appended source bytes, quoted to show the trailing space:
+    ///
+    /// ```text
+    /// "const answer "
+    /// ```
+    ///
+    /// No nodes are created; the declaration is still incomplete.
     pub fn token(self: Emitter, tag: Token.Tag, spelling: ?[]const u8) ResultError!Ast.TokenIndex {
-        return self.context.token(self.allocator, tag, spelling);
+        return self.appendToken(tag, false, "", spelling, if (tag == .eof) null else ' ');
     }
 
     /// Append a fixed-lexeme syntax token and discard its index.
@@ -822,29 +802,52 @@ pub const Emitter = struct {
         for (tags) |tag| try self.syntax(tag);
     }
 
-    /// Append a syntax node via `AstContext.addNode`.
-    pub fn addNode(
-        self: Emitter,
-        tag: Ast.Node.Tag,
-        main: Ast.TokenIndex,
-        data: Ast.Node.Data,
-    ) ResultError!Ast.Node.Index {
-        return self.context.addNode(self.allocator, tag, main, data);
-    }
-
-    /// Append encoded `extra_data` words via `AstContext.addExtra`.
+    /// Append encoded `extra_data` words in order and return their starting index.
+    ///
+    /// Copies `words`; the node tag still determines the record layout. `words` must
+    /// not alias `extra_data`, which may reallocate during the copy. No padding or
+    /// type conversion is added.
+    ///
+    /// For an empty buffer, `out.addExtra(&.{ 10, 20 })` returns index zero and stores
+    /// the two words in that order. A node must attach the resulting range or record;
+    /// appending words alone creates no syntax nodes.
+    ///
+    /// ### Errors
+    ///
+    /// Returns `error.InvalidLifecycle` if `state != .building`, `error.IndexOverflow`
+    /// if `extra_data` would exceed `max_extra_words`, or `error.OutOfMemory`.
     pub fn addExtra(self: Emitter, words: []const u32) ResultError!Ast.ExtraIndex {
-        return self.context.addExtra(self.allocator, words);
+        if (self.context.state != .building) return error.InvalidLifecycle;
+        const extra = &self.context.extra_data;
+        _ = try checkedEnd(extra.items.len, words.len, max_extra_words);
+        const extra_start: u32 = @intCast(extra.items.len);
+        try extra.appendSlice(self.allocator, words);
+        return @fromBackingInt(extra_start);
     }
 
-    /// Register a root declaration node index via `AstContext.addDeclaration`.
-    pub fn addDeclaration(self: Emitter, node: Ast.Node.Index) ResultError!void {
-        return self.context.addDeclaration(self.allocator, node);
-    }
-
-    /// Append a typed `std.zig.Ast.Node.*` record via `AstContext.addExtraStruct`.
+    /// Append a typed `std.zig.Ast.Node.*` extra-data struct in declaration field order.
+    ///
+    /// Encodes each `Ast.Node.Index`, `Ast.Node.OptionalIndex`, `Ast.OptionalTokenIndex`,
+    /// `Ast.ExtraIndex`, or `Ast.TokenIndex` field into `extra_data` after checking
+    /// lifecycle state and `max_extra_words` capacity, mirroring `std.zig.Parse.addExtra`.
+    ///
+    /// ### Errors
+    ///
+    /// Returns `error.InvalidLifecycle` if `state != .building`, `error.IndexOverflow`
+    /// if `extra_data` would exceed `max_extra_words`, or `error.OutOfMemory`.
     pub fn addExtraStruct(self: Emitter, record: anytype) ResultError!Ast.ExtraIndex {
-        return self.context.addExtraStruct(self.allocator, record);
+        const info = @typeInfo(@TypeOf(record)).@"struct";
+        var words: [info.field_names.len]u32 = undefined;
+        inline for (info.field_names, info.field_types, &words) |field_name, FieldType, *slot| {
+            const val = @field(record, field_name);
+            slot.* = switch (FieldType) {
+                Ast.Node.Index, Ast.Node.OptionalIndex => @backingInt(val),
+                Ast.OptionalTokenIndex, Ast.ExtraIndex => @backingInt(val),
+                Ast.TokenIndex => val,
+                else => @compileError("unsupported AST extra_data field type"),
+            };
+        }
+        return self.addExtra(&words);
     }
 
     /// Append `record` to `extra_data`, then attach it alongside `node` in `order`.
@@ -861,6 +864,24 @@ pub const Emitter = struct {
             .node_and_extra => .{ .node_and_extra = .{ node, extra } },
             .extra_and_node => .{ .extra_and_node = .{ extra, node } },
         });
+    }
+
+    /// Register a top-level declaration node index in root declaration order.
+    ///
+    /// `finishOwned` and `finish` copy `declarations` into `extra_data` and assign
+    /// that range to root node zero. Does not verify that `declaration_node` exists
+    /// in `nodes` or names a valid root member.
+    ///
+    /// ### Errors
+    ///
+    /// Returns `error.InvalidLifecycle` if `state != .building`, `error.InvalidRootNode`
+    /// if `declaration_node == .root`, `error.IndexOverflow` if `declarations` would
+    /// exceed `max_extra_words`, or `error.OutOfMemory`.
+    pub fn addDeclaration(self: Emitter, declaration_node: Ast.Node.Index) ResultError!void {
+        if (self.context.state != .building) return error.InvalidLifecycle;
+        if (declaration_node == .root) return error.InvalidRootNode;
+        _ = try checkedEnd(self.context.declarations.items.len, 1, max_extra_words);
+        try self.context.declarations.append(self.allocator, @backingInt(declaration_node));
     }
 
     /// Emit `label:` when `label` is non-null, returning the label's token index.
@@ -892,130 +913,32 @@ pub const Emitter = struct {
 
     /// Append a line-terminated token (`prefix` + `body` + `'\n'`, no trailing space).
     ///
-    /// Used for `///`, `//!`, and `\\` multiline string literal line tokens.
+    /// Used for `///`, `//!`, and `\\` multiline string literal line tokens. Checks
+    /// `lead_nl + prefix.len` and `body.len` sequentially via `checkedEnd` and
+    /// `checkedSourceEnd` so `usize` addition cannot overflow on 32-bit targets.
+    /// Rejects `.eof` with `error.InvalidAstInvariant`.
     pub fn lineToken(
         self: Emitter,
         tag: Token.Tag,
         prefix: []const u8,
         body: []const u8,
     ) ResultError!Ast.TokenIndex {
-        try self.context.ensureTokenWritable();
-        const token_end = try checkedEnd(self.context.tokens.len, 1, max_token_count);
-        const src_len = self.context.source.items.len;
-        const lead_nl: usize = @intFromBool(
-            src_len != 0 and self.context.source.items[src_len - 1] != '\n',
-        );
-        const total_len = lead_nl + prefix.len + body.len;
-        _ = try checkedSourceEnd(src_len, total_len, tag);
-        try self.context.source.ensureUnusedCapacity(self.allocator, total_len + 1);
-        const start: Ast.ByteOffset = @intCast(src_len + lead_nl);
-        try self.context.tokens.append(self.allocator, .{ .tag = tag, .start = start });
-        if (lead_nl != 0) self.context.source.appendAssumeCapacity('\n');
-        self.context.source.appendSliceAssumeCapacity(prefix);
-        self.context.source.appendSliceAssumeCapacity(body);
-        self.context.source.appendAssumeCapacity('\n');
-        return token_end - 1;
+        if (tag == .eof) return error.InvalidAstInvariant;
+        return self.appendToken(tag, true, prefix, body, '\n');
     }
 
     /// Emit `///` (`.doc_comment`) or `//!` (`.container_doc_comment`) when `text` is non-null.
-    pub fn docComment(
-        self: Emitter,
-        comptime tag: Token.Tag,
-        text: ?[]const u8,
-    ) ResultError!void {
+    pub fn docComment(self: Emitter, comptime tag: Token.Tag, text: ?[]const u8) ResultError!void {
         const content = text orelse return;
         const base = if (tag == .container_doc_comment) "//!" else "///";
         var lines = std.mem.splitScalar(u8, content, '\n');
-        while (lines.next()) |line| {
+        while (lines.next()) |line|
             _ = try self.lineToken(tag, if (line.len == 0) base else base ++ " ", line);
-        }
+    }
+
+    /// Return the tag of the most recently appended token, or `null` if `tokens` is empty.
+    pub fn lastTokenTag(self: Emitter) ?Token.Tag {
+        const tags = self.context.tokens.items(.tag);
+        return if (tags.len == 0) null else tags[tags.len - 1];
     }
 };
-
-/// Create a stack-local `Emitter` cursor bound to this context and `allocator`.
-pub fn emitter(context: *Self, allocator: Allocator) Emitter {
-    return .{ .allocator = allocator, .context = context };
-}
-
-/// Append a typed `std.zig.Ast.Node.*` extra-data struct in declaration field order.
-///
-/// Encodes each `Ast.Node.Index`, `Ast.Node.OptionalIndex`, `Ast.OptionalTokenIndex`,
-/// `Ast.ExtraIndex`, or `Ast.TokenIndex` field into `extra_data` after checking
-/// lifecycle state and `max_extra_words` capacity, mirroring `std.zig.Parse.addExtra`.
-///
-/// ### Errors
-///
-/// Returns `error.InvalidLifecycle` if `state != .building`, `error.IndexOverflow`
-/// if `extra_data` would exceed `max_extra_words`, or `error.OutOfMemory`.
-pub fn addExtraStruct(
-    context: *Self,
-    allocator: Allocator,
-    record: anytype,
-) ResultError!Ast.ExtraIndex {
-    if (context.state != .building) return error.InvalidLifecycle;
-    const info = @typeInfo(@TypeOf(record)).@"struct";
-    _ = try checkedEnd(context.extra_data.items.len, info.field_names.len, max_extra_words);
-    try context.extra_data.ensureUnusedCapacity(allocator, info.field_names.len);
-    const start: Ast.ExtraIndex = @fromBackingInt(@intCast(context.extra_data.items.len));
-    inline for (info.field_names, info.field_types) |field_name, FieldType| {
-        const value = @field(record, field_name);
-        context.extra_data.appendAssumeCapacity(switch (FieldType) {
-            Ast.Node.Index,
-            Ast.Node.OptionalIndex,
-            Ast.OptionalTokenIndex,
-            Ast.ExtraIndex,
-            => @backingInt(value),
-            Ast.TokenIndex => value,
-            else => @compileError("unsupported AST extra_data field type"),
-        });
-    }
-    return start;
-}
-
-/// Append encoded `extra_data` words in order and return their starting index.
-///
-/// Copies `words`; the node tag still determines the record layout. `words` must
-/// not alias `extra_data`, which may reallocate during the copy. No padding or
-/// type conversion is added.
-///
-/// For an empty buffer, `addExtra(allocator, &.{ 10, 20 })` returns index zero
-/// and stores the two words in that order. A node must attach the resulting
-/// range or record; appending words alone creates no syntax nodes.
-///
-/// ### Errors
-///
-/// Returns `error.InvalidLifecycle` if `state != .building`, `error.IndexOverflow`
-/// if `extra_data` would exceed `max_extra_words`, or `error.OutOfMemory`.
-pub fn addExtra(
-    context: *Self,
-    allocator: Allocator,
-    words: []const u32,
-) ResultError!Ast.ExtraIndex {
-    if (context.state != .building) return error.InvalidLifecycle;
-    _ = try checkedEnd(context.extra_data.items.len, words.len, max_extra_words);
-    const extra_start: u32 = @intCast(context.extra_data.items.len);
-    try context.extra_data.appendSlice(allocator, words);
-    return @fromBackingInt(extra_start);
-}
-
-/// Register a top-level declaration node index in root declaration order.
-///
-/// `finishOwned` and `finish` copy `declarations` into `extra_data` and assign
-/// that range to root node zero. Does not verify that `declaration_node` exists
-/// in `nodes` or names a valid root member.
-///
-/// ### Errors
-///
-/// Returns `error.InvalidLifecycle` if `state != .building`, `error.InvalidRootNode`
-/// if `declaration_node == .root`, `error.IndexOverflow` if `declarations` would
-/// exceed `max_extra_words`, or `error.OutOfMemory`.
-pub fn addDeclaration(
-    context: *Self,
-    allocator: Allocator,
-    declaration_node: Ast.Node.Index,
-) ResultError!void {
-    if (context.state != .building) return error.InvalidLifecycle;
-    if (declaration_node == .root) return error.InvalidRootNode;
-    _ = try checkedEnd(context.declarations.items.len, 1, max_extra_words);
-    try context.declarations.append(allocator, @backingInt(declaration_node));
-}

@@ -1,17 +1,21 @@
-//! A borrowed container field shared by enum, union, and other emitters.
+//! A borrowed `Container` field for `struct`, `union`, and `enum` types.
 //!
 //! - An enum tag uses `.name = "ok", .value = .{ .integer_literal = "1" }`.
 //! - A union payload uses `.name = "count", .type_expression = .{ .identifier = "u32" }`.
-//! - A struct field can use both a type and a default value.
+//! - A struct field can combine `doc_comment`, `is_comptime`, `type_expression`,
+//!   `alignment`, and a default `value`.
 //!
-//! `null` omits that part: both null emits `name,`, a type emits `name: T,`,
-//! and a value adds `= expression` before the comma. The enclosing generator
-//! decides which forms are valid for its container; this struct does not
-//! validate those combinations.
+//! `null` omits an optional part: omitting both `type_expression` and `value`
+//! emits `name,`, a type emits `name: T,`, `alignment` adds `align(expr)` after
+//! `: T`, `is_comptime` prefixes `comptime`, `doc_comment` emits a `///` comment
+//! before the field, and `value` adds `= expression` before the comma.
+//! `Container` validates which combinations are valid for `struct`, `union`, and
+//! `enum` kinds; this struct does not validate container-specific rules itself.
 //!
 //! Use `Declaration` for a `const`/`var` binding: a field has no binding keyword
 //! or visibility and ends in a comma. A union field describes a payload's type;
-//! leave `value` null and use `Expression.struct_init` to construct a payload value.
+//! leave `value` null and use `Expression.initializer` (with `.fields`) to
+//! construct a payload value.
 //!
 //! ## Ownership and errors
 //!
@@ -27,7 +31,7 @@
 //! Import this struct with `const Field = @import("zast").Field;`.
 //! The example also uses `Container` from `@import("zast")`.
 //! Examples assume `AstContext = @import("zast").AstContext`, an `allocator`, and
-//! `var context: AstContext = .{};` with node zero reserved as `.root`.
+//! a context initialized with `AstContext.init(allocator)`.
 //! `AstContext` contains a complete example of finalizing and rendering it.
 //!
 //! ## Example
@@ -40,7 +44,7 @@
 //!         .{ .field = .{ .name = "ok", .value = .{ .integer_literal = "1" } } },
 //!     },
 //! };
-//! try context.emitDecl(allocator, status, "Status", .public);
+//! try context.emitChecked(allocator, status, "Status", .public);
 //!
 //! const payload: Container = .{
 //!     .kind = .{ .@"union" = .inferred },
@@ -49,24 +53,26 @@
 //!         .{ .field = .{ .name = "count", .type_expression = .{ .identifier = "u32" } } },
 //!     },
 //! };
-//! try context.emitDecl(allocator, payload, "Payload", .public);
+//! try context.emitChecked(allocator, payload, "Payload", .public);
 //!
 //! const count: Field = .{
+//!     .doc_comment = "Total observed count.",
 //!     .name = "count",
 //!     .type_expression = .{ .identifier = "u32" },
+//!     .alignment = .{ .integer_literal = "4" },
 //!     .value = .{ .integer_literal = "0" },
 //! };
 //! const counter: Container = .{
 //!     .kind = .{ .@"struct" = .{} },
 //!     .members = &.{.{ .field = count }},
 //! };
-//! try context.emitDecl(allocator, counter, "Counter", .public);
+//! try context.emitChecked(allocator, counter, "Counter", .public);
 //! ```
 //!
 //! ## Expected output
 //!
 //! Formatted declarations containing bare fields, an explicit enum tag value,
-//! a union payload type, and a struct field with a default value:
+//! a union payload type, and a documented, aligned struct field with a default:
 //!
 //! ```zig
 //! pub const Status = enum(u8) {
@@ -78,7 +84,8 @@
 //!     count: u32,
 //! };
 //! pub const Counter = struct {
-//!     count: u32 = 0,
+//!     /// Total observed count.
+//!     count: u32 align(4) = 0,
 //! };
 //! ```
 
@@ -115,25 +122,20 @@ pub fn emit(field: @This(), out: AstContext.Emitter) errors.EmitError!Ast.Node.I
     try out.docComment(.doc_comment, field.doc_comment);
     if (field.is_comptime) try out.syntax(.keyword_comptime);
     const field_token = try out.token(.identifier, field.name);
-    const type_node = if (field.type_expression) |type_expr| type_blk: {
-        try out.syntax(.colon);
-        break :type_blk try expr_mod.emitTypeExpression(type_expr, out);
-    } else try out.addNode(.identifier, field_token, undefined);
+    const type_node = (try expr_mod.emitOpt(out, field.type_expression, .{
+        .prefix = &.{.colon},
+        .min_prec = .type_prefix,
+    })).unwrap() orelse try out.addNode(.identifier, field_token, undefined);
     const align_node = try expr_mod.emitClause(out, field.alignment, .keyword_align);
     const val = try expr_mod.emitOpt(out, field.value, .{ .prefix = &.{.equal} });
-    const node = if (align_node == .none)
-        try out.addNode(.container_field_init, field_token, .{
-            .node_and_opt_node = .{ type_node, val },
-        })
-    else if (val == .none)
-        try out.addNode(.container_field_align, field_token, .{
-            .node_and_node = .{ type_node, align_node.unwrap().? },
-        })
-    else
-        try out.addNodeWithExtra(.container_field, field_token, type_node, Ast.Node.ContainerField{
-            .align_expr = align_node.unwrap().?,
-            .value_expr = val.unwrap().?,
-        }, .node_and_extra);
     try out.syntax(.comma);
-    return node;
+    if (align_node == .none) return out.addNode(.container_field_init, field_token, .{
+        .node_and_opt_node = .{ type_node, val },
+    });
+    const align_idx = align_node.unwrap().?;
+    const val_idx = val.unwrap() orelse return out.addNode(.container_field_align, field_token, .{
+        .node_and_node = .{ type_node, align_idx },
+    });
+    const extra: Ast.Node.ContainerField = .{ .align_expr = align_idx, .value_expr = val_idx };
+    return out.addNodeWithExtra(.container_field, field_token, type_node, extra, .node_and_extra);
 }

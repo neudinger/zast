@@ -7,26 +7,28 @@
 //! Run `zig build test` from `zast`.
 
 const std = @import("std");
-const zast = @import("zast");
-const helpers = @import("helpers.zig");
+const testing = std.testing;
+const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
+const zast = @import("zast");
+const dsl = @import("dsl.zig");
+const helpers = @import("helpers.zig");
 
-fn emitDeclarationTree(
-    allocator: std.mem.Allocator,
-    declaration: zast.Declaration,
-    name: []const u8,
-) !helpers.ParsedAst {
-    var context: zast.AstContext = .{};
-    defer context.deinit(allocator);
-    _ = try context.addNode(allocator, .root, 0, undefined);
-    try context.emitDecl(allocator, declaration, name, .public);
-    const tree = try context.finish(allocator);
-    return .{ .tree = tree, .source = tree.source };
+fn findNodeTag(tree: *const Ast, tag: Ast.Node.Tag) usize {
+    return std.mem.findScalar(Ast.Node.Tag, tree.nodes.items(.tag), tag).?;
+}
+
+fn expectCompareErr(alloc: Allocator, exp: []const u8, act: []const u8, err: anyerror) !void {
+    try testing.expectError(err, helpers.compareNormalizedSource(alloc, exp, act));
+}
+
+fn expectVerifyErr(alloc: Allocator, tree: *const Ast, err: anyerror) !void {
+    try testing.expectError(err, helpers.verifyConstructedAst(alloc, tree));
 }
 
 test "parseActual accepts valid Zig and rejects malformed syntax" {
-    const allocator = std.testing.allocator;
-    const valid_sources = [_][]const u8{
+    const alloc = testing.allocator;
+    for ([_][]const u8{
         "",
         "pub const answer = 42;\n",
         \\pub fn eval(comptime Field: type, cur: *const [9]Field, out: *[9]Field) void {
@@ -34,15 +36,14 @@ test "parseActual accepts valid Zig and rejects malformed syntax" {
         \\    inline for (0..8) |bit_index| out[bit_index + 1] = cur[bit_index + 1];
         \\}
         ,
-    };
-    for (valid_sources) |source| {
-        var parsed = try helpers.parseActual(allocator, source);
-        defer parsed.deinit(allocator);
-        try std.testing.expectEqual(@as(usize, 0), parsed.tree.errors.len);
-        try std.testing.expectEqual(@as(u8, 0), parsed.source[parsed.source.len]);
+    }) |src| {
+        errdefer std.debug.print("valid parseActual case: {s}\n", .{src});
+        var parsed = try helpers.parseActual(alloc, src);
+        defer parsed.deinit(alloc);
+        try testing.expectEqual(@as(usize, 0), parsed.tree.errors.len);
+        try testing.expectEqual(@as(u8, 0), parsed.source[parsed.source.len]);
     }
-
-    const invalid_sources = [_][]const u8{
+    for ([_][]const u8{
         "pub const missing_semi = 42",
         "pub const empty_init = ;",
         "pub fn unclosed(value: u32) void { return value;",
@@ -50,28 +51,24 @@ test "parseActual accepts valid Zig and rejects malformed syntax" {
         "pub const unterminated = \"abc;",
         "pub const embedded_nul = 1;\x00",
         "pub const stray = @@@;",
-    };
-    for (invalid_sources) |invalid_source| {
-        try std.testing.expectError(
-            error.ParseFailed,
-            helpers.parseActual(allocator, invalid_source),
-        );
+    }) |bad_src| {
+        errdefer std.debug.print("invalid parseActual case: {s}\n", .{bad_src});
+        try testing.expectError(error.ParseFailed, helpers.parseActual(alloc, bad_src));
     }
 }
 
 test "expectFormattedSource handles renderer canonicalizations and error classification" {
-    const allocator = std.testing.allocator;
-    const passing = [_]struct { [:0]const u8, []const u8 }{
+    const alloc = testing.allocator;
+    for ([_]struct { [:0]const u8, []const u8 }{
         .{ "pub const value=42;", "pub const value = 42;\n" },
         .{ "pub const @\"quoted\" = 1;", "pub const quoted = 1;\n" },
         .{
             "pub const cast = @constCast(@ptrCast(ptr));",
             "pub const cast = @ptrCast(@constCast(ptr));\n",
         },
-    };
-    for (passing) |case| try helpers.expectFormattedSource(allocator, case[0], case[1]);
+    }) |case| try helpers.expectFormattedSource(alloc, case[0], case[1]);
 
-    const failing = [_]struct { [:0]const u8, []const u8, anyerror }{
+    for ([_]struct { [:0]const u8, []const u8, anyerror }{
         .{ "pub const value = ;", "pub const value = 1;\n", error.ExpectedParseFailed },
         .{
             "pub inline fn func() callconv(.@\"inline\") void {}",
@@ -84,18 +81,14 @@ test "expectFormattedSource handles renderer canonicalizations and error classif
             "pub const expr = (alpha - beta) - gamma;\n",
             error.AstMismatch,
         },
-    };
-    for (failing) |case| {
-        try std.testing.expectError(
-            case[2],
-            helpers.expectFormattedSource(allocator, case[0], case[1]),
-        );
+    }) |case| {
+        try testing.expectError(case[2], helpers.expectFormattedSource(alloc, case[0], case[1]));
     }
 }
 
 test "normalized AST ignores formatting, comments, commas, and pointer qualifier order" {
-    const allocator = std.testing.allocator;
-    const equivalent_pairs = [_][2][]const u8{
+    const alloc = testing.allocator;
+    for ([_][2][]const u8{
         .{ "", "// comment only\n" },
         .{ "pub const sum=alpha+beta;", "pub const sum =\n    // sum\n    alpha + beta;\n" },
         .{
@@ -131,15 +124,12 @@ test "normalized AST ignores formatting, comments, commas, and pointer qualifier
             \\}
             ,
         },
-    };
-    for (equivalent_pairs) |pair| {
-        try helpers.compareNormalizedSource(allocator, pair[0], pair[1]);
-    }
+    }) |pair| try helpers.compareNormalizedSource(alloc, pair[0], pair[1]);
 }
 
 test "normalized AST detects precedence, grouping, ordering, modifier, and capture diffs" {
-    const allocator = std.testing.allocator;
-    const mismatch_pairs = [_][2][]const u8{
+    const alloc = testing.allocator;
+    for ([_][2][]const u8{
         .{ "pub const val = one - (two - tre);", "pub const val = (one - two) - tre;" },
         .{ "pub const val = one * (two + tre);", "pub const val = one * two + tre;" },
         .{ "pub const val = (one + two) << bit;", "pub const val = one + (two << bit);" },
@@ -181,165 +171,103 @@ test "normalized AST detects precedence, grouping, ordering, modifier, and captu
         .{ "pub fn run(val: anytype) void { _ = val; }", "pub fn run(val: u32) void { _ = val; }" },
         .{ "pub fn run() !u32 { return 1; }", "pub fn run() anyerror!u32 { return 1; }" },
         .{ "pub const Rec = struct { val: u8 };", "pub const Rec = packed struct { val: u8 };" },
-    };
-    for (mismatch_pairs) |pair| {
-        try std.testing.expectError(
-            error.AstMismatch,
-            helpers.compareNormalizedSource(allocator, pair[0], pair[1]),
-        );
+    }) |pair| {
+        errdefer std.debug.print("mismatch case: {s} vs {s}\n", .{ pair[0], pair[1] });
+        try expectCompareErr(alloc, pair[0], pair[1], error.AstMismatch);
     }
 }
 
 test "expectConstructedAst validates parity and normalizes inline vs out-of-line layouts" {
-    const allocator = std.testing.allocator;
-    const left_expr: zast.Expression = .{ .integer_literal = "1" };
-    const right_expr: zast.Expression = .{ .integer_literal = "3" };
-    var shift_tree = try emitDeclarationTree(
-        allocator,
-        .{ .value = .{ .binary = .{ .operator = .shl, .left = &left_expr, .right = &right_expr } } },
-        "mask",
-    );
-    defer shift_tree.deinit(allocator);
-    try helpers.expectConstructedAst(allocator, &shift_tree.tree, "pub const mask = 1 << 3;");
+    const alloc = testing.allocator;
+    const shift_decl: zast.Declaration = .{ .value = dsl.bin(.shl, dsl.one, dsl.intLit("3")) };
+    try helpers.expectRenderedNamed(shift_decl, "mask", .public, "pub const mask = 1 << 3;");
 
     // Manual out-of-line `.fn_proto_multi` and `.block_semicolon` match parsed inline tags.
-    var context: zast.AstContext = .{};
-    defer context.deinit(allocator);
-    _ = try context.addNode(allocator, .root, 0, undefined);
-
-    const fn_token = try context.token(allocator, .keyword_fn, null);
+    var ctx = try zast.AstContext.init(alloc);
+    defer ctx.deinit(alloc);
+    const out = ctx.emitter(alloc);
+    const fn_tok = try out.token(.keyword_fn, null);
     for ([_]struct { std.zig.Token.Tag, ?[]const u8 }{
         .{ .identifier, "identity" }, .{ .l_paren, null },
         .{ .identifier, "value" },    .{ .colon, null },
-    }) |token_spec| _ = try context.token(allocator, token_spec[0], token_spec[1]);
-    const param_type = try context.identifierExpression(allocator, "u32");
-    _ = try context.token(allocator, .r_paren, null);
-    const return_type = try context.identifierExpression(allocator, "u32");
-    const param_start = @backingInt(try context.addExtra(allocator, &.{@backingInt(param_type)}));
-    const proto = try context.addNode(allocator, .fn_proto_multi, fn_token, .{
-        .extra_and_opt_node = .{
-            try context.addExtra(allocator, &.{ param_start, param_start + 1 }),
-            return_type.toOptional(),
-        },
+    }) |spec| _ = try out.token(spec[0], spec[1]);
+    const param_ty = try ctx.emitChild(alloc, .node, dsl.u32_ty);
+    try out.syntax(.r_paren);
+    const ret_ty = try ctx.emitChild(alloc, .node, dsl.u32_ty);
+    const p_beg = @backingInt(try out.addExtra(&.{@backingInt(param_ty)}));
+    const proto = try out.addNode(.fn_proto_multi, fn_tok, .{
+        .extra_and_opt_node = .{ try out.addExtra(&.{ p_beg, p_beg + 1 }), ret_ty.toOptional() },
     });
-    const lbrace = try context.token(allocator, .l_brace, null);
-    const return_token = try context.token(allocator, .keyword_return, null);
-    const return_node = try context.addNode(allocator, .@"return", return_token, .{
-        .opt_node = (try context.identifierExpression(allocator, "value")).toOptional(),
+    const lbrace = try out.token(.l_brace, null);
+    const ret_tok = try out.token(.keyword_return, null);
+    const ret_val = try ctx.emitChild(alloc, .node, dsl.ident("value"));
+    const ret_node = try out.addNode(.@"return", ret_tok, .{ .opt_node = ret_val.toOptional() });
+    try out.syntaxList(&.{ .semicolon, .r_brace });
+    const s_beg = @backingInt(try out.addExtra(&.{@backingInt(ret_node)}));
+    const body = try out.addNode(.block_semicolon, lbrace, .{
+        .extra_range = .{ .start = @fromBackingInt(s_beg), .end = @fromBackingInt(s_beg + 1) },
     });
-    _ = try context.token(allocator, .semicolon, null);
-    _ = try context.token(allocator, .r_brace, null);
-    const stmt_start = @backingInt(try context.addExtra(allocator, &.{@backingInt(return_node)}));
-    const body = try context.addNode(allocator, .block_semicolon, lbrace, .{
-        .extra_range = .{
-            .start = @fromBackingInt(stmt_start),
-            .end = @fromBackingInt(stmt_start + 1),
-        },
-    });
-    const fn_decl = try context.addNode(allocator, .fn_decl, fn_token, .{
-        .node_and_node = .{ proto, body },
-    });
-    try context.declarations.append(allocator, @backingInt(fn_decl));
+    const fn_node = try out.addNode(.fn_decl, fn_tok, .{ .node_and_node = .{ proto, body } });
+    try out.addDeclaration(fn_node);
 
-    const tree = try context.finish(allocator);
-    var finished: helpers.ParsedAst = .{ .tree = tree, .source = tree.source };
-    defer finished.deinit(allocator);
-    try helpers.expectConstructedAst(
-        allocator,
-        &finished.tree,
-        "fn identity(value: u32) u32 { return value; }",
-    );
+    var owned = try ctx.finishOwned(alloc);
+    defer owned.deinit(alloc);
+    const want = "fn identity(value: u32) u32 { return value; }";
+    try helpers.expectConstructedAst(alloc, &owned.tree, want);
 }
 
 test "verifyConstructedAst catches corrupted tokens, starts, child links, and block tags" {
-    const allocator = std.testing.allocator;
-    const token_cases = [_]struct { []const u8, []const u8, anyerror }{
+    const alloc = testing.allocator;
+    for ([_]struct { []const u8, []const u8, anyerror }{
         .{ "alpha + beta", "broken", error.TokenTagMismatch },
         .{ " padded", "value", error.TokenStartMismatch },
-    };
-    for (token_cases) |case| {
-        var finished = try emitDeclarationTree(
-            allocator,
-            .{ .value = .{ .identifier = case[0] } },
-            case[1],
-        );
-        defer finished.deinit(allocator);
-        try std.testing.expectError(
-            case[2],
-            helpers.verifyConstructedAst(allocator, &finished.tree),
-        );
+    }) |case| {
+        const decl: zast.Declaration = .{ .value = .{ .identifier = case[0] } };
+        var owned = try helpers.emitUncheckedOwned(alloc, decl, case[1], .public);
+        defer owned.deinit(alloc);
+        try expectVerifyErr(alloc, &owned.tree, case[2]);
     }
 
-    var parsed_shift = try helpers.parseActual(allocator, "pub const shifted = alpha << beta;");
-    defer parsed_shift.deinit(allocator);
-    const shl_index = std.mem.findScalar(Ast.Node.Tag, parsed_shift.tree.nodes.items(.tag), .shl).?;
-    const left_node, const right_node =
-        parsed_shift.tree.nodes.items(.data)[shl_index].node_and_node;
-    parsed_shift.tree.nodes.items(.data)[shl_index] = .{
-        .node_and_node = .{ right_node, left_node },
-    };
-    try std.testing.expectError(
-        error.AstMismatch,
-        helpers.verifyConstructedAst(allocator, &parsed_shift.tree),
-    );
+    var parsed_shift = try helpers.parseActual(alloc, "pub const shifted = alpha << beta;");
+    defer parsed_shift.deinit(alloc);
+    const shl_idx = findNodeTag(&parsed_shift.tree, .shl);
+    const lhs, const rhs = parsed_shift.tree.nodes.items(.data)[shl_idx].node_and_node;
+    parsed_shift.tree.nodes.items(.data)[shl_idx] = .{ .node_and_node = .{ rhs, lhs } };
+    try expectVerifyErr(alloc, &parsed_shift.tree, error.AstMismatch);
 
-    var parsed_block = try helpers.parseActual(allocator, "pub fn wrongBlock() u32 { return 1; }");
-    defer parsed_block.deinit(allocator);
-    const block_index = std.mem.findScalar(
-        Ast.Node.Tag,
-        parsed_block.tree.nodes.items(.tag),
-        .block_two_semicolon,
-    ).?;
-    parsed_block.tree.nodes.items(.tag)[block_index] = .block_two;
-    try std.testing.expectError(
-        error.AstMismatch,
-        helpers.verifyConstructedAst(allocator, &parsed_block.tree),
-    );
+    var parsed_blk = try helpers.parseActual(alloc, "pub fn wrongBlock() u32 { return 1; }");
+    defer parsed_blk.deinit(alloc);
+    const blk_idx = findNodeTag(&parsed_blk.tree, .block_two_semicolon);
+    parsed_blk.tree.nodes.items(.tag)[blk_idx] = .block_two;
+    try expectVerifyErr(alloc, &parsed_blk.tree, error.AstMismatch);
 }
 
 test "compareNormalizedAst rejects unsupported constructs, invalid indices, and cycles" {
-    const allocator = std.testing.allocator;
+    const alloc = testing.allocator;
     for ([_][]const u8{
         "pub fn run() void { asm (\"nop\"); }",
         "pub const Frame = anyframe->u32;",
         "pub const Bits = *align(4:0:8) u8;",
-    }) |source| {
-        try std.testing.expectError(
-            error.UnsupportedNodeTag,
-            helpers.compareNormalizedSource(allocator, source, source),
-        );
+    }) |src| try expectCompareErr(alloc, src, src, error.UnsupportedNodeTag);
+    var zon_tree = try Ast.parse(alloc, ".{ .name = .zast }", .{ .mode = .zon });
+    defer zon_tree.deinit(alloc);
+    const zon_res = helpers.compareNormalizedAst(alloc, &zon_tree, &zon_tree);
+    try testing.expectError(error.UnsupportedNodeTag, zon_res);
+
+    var parsed = try helpers.parseActual(alloc, "pub const loop = (1);");
+    defer parsed.deinit(alloc);
+    const grp_idx = findNodeTag(&parsed.tree, .grouped_expression);
+    const rparen = parsed.tree.nodes.items(.data)[grp_idx].node_and_token[1];
+    for ([_]struct { u32, anyerror }{
+        .{ @intCast(grp_idx), error.DepthLimitExceeded },
+        .{ 9999, error.AstMismatch },
+    }) |case| {
+        parsed.tree.nodes.items(.data)[grp_idx] = .{
+            .node_and_token = .{ @fromBackingInt(case[0]), rparen },
+        };
+        const res = helpers.compareNormalizedAst(alloc, &parsed.tree, &parsed.tree);
+        try testing.expectError(case[1], res);
     }
-    var zon_tree = try Ast.parse(allocator, ".{ .name = .zast }", .{ .mode = .zon });
-    defer zon_tree.deinit(allocator);
-    try std.testing.expectError(
-        error.UnsupportedNodeTag,
-        helpers.compareNormalizedAst(allocator, &zon_tree, &zon_tree),
-    );
-
-    var parsed = try helpers.parseActual(allocator, "pub const loop = (1);");
-    defer parsed.deinit(allocator);
-    const group_index = std.mem.findScalar(
-        Ast.Node.Tag,
-        parsed.tree.nodes.items(.tag),
-        .grouped_expression,
-    ).?;
-    const rparen = parsed.tree.nodes.items(.data)[group_index].node_and_token[1];
-
-    parsed.tree.nodes.items(.data)[group_index] = .{
-        .node_and_token = .{ @fromBackingInt(@as(u32, @intCast(group_index))), rparen },
-    };
-    try std.testing.expectError(
-        error.DepthLimitExceeded,
-        helpers.compareNormalizedAst(allocator, &parsed.tree, &parsed.tree),
-    );
-
-    parsed.tree.nodes.items(.data)[group_index] = .{
-        .node_and_token = .{ @fromBackingInt(@as(u32, 9999)), rparen },
-    };
-    try std.testing.expectError(
-        error.AstMismatch,
-        helpers.compareNormalizedAst(allocator, &parsed.tree, &parsed.tree),
-    );
 }
 
 fn wideSumSource(comptime tail: []const u8) []const u8 {
@@ -351,66 +279,48 @@ fn wideSumSource(comptime tail: []const u8) []const u8 {
 }
 
 test "helpers doc example renders, verifies, dumps AST, and handles oversized trees" {
-    const allocator = std.testing.allocator;
-    const answer: zast.Declaration = .{ .value = .{ .integer_literal = "42" } };
-    const rendered = try helpers.renderNamedDescription(allocator, answer, "answer", .public);
-    defer allocator.free(rendered);
-    try helpers.expectFormattedSource(allocator, "pub const answer=42;", rendered);
+    const alloc = testing.allocator;
+    const answer: zast.Declaration = .{ .value = dsl.intLit("42") };
+    const rendered = try helpers.renderNamedDescription(alloc, answer, "answer", .public);
+    defer alloc.free(rendered);
+    try helpers.expectFormattedSource(alloc, "pub const answer=42;", rendered);
+    try helpers.expectAstGenClean(alloc, "pub const answer = 42;\n");
 
-    var parsed = try helpers.parseActual(allocator, rendered);
-    defer parsed.deinit(allocator);
-    var canonical: std.Io.Writer.Allocating = .init(allocator);
+    var parsed = try helpers.parseActual(alloc, rendered);
+    defer parsed.deinit(alloc);
+    var canonical: std.Io.Writer.Allocating = .init(alloc);
     defer canonical.deinit();
     try helpers.writeCanonicalAst(&parsed.tree, &canonical.writer);
-    try std.testing.expect(
-        std.mem.find(u8, canonical.written(), "(number_literal \"42\")") != null,
-    );
+    try testing.expect(std.mem.find(u8, canonical.written(), "(number_literal \"42\")") != null);
 
-    const large_expected = wideSumSource("beta");
-    try helpers.compareNormalizedSource(allocator, large_expected, large_expected);
-    try std.testing.expectError(
-        error.AstMismatch,
-        helpers.compareNormalizedSource(allocator, large_expected, wideSumSource("gamma")),
-    );
+    const large = wideSumSource("beta");
+    try helpers.compareNormalizedSource(alloc, large, large);
+    try expectCompareErr(alloc, large, wideSumSource("gamma"), error.AstMismatch);
 }
 
-fn oracleAllocationScenario(backing_allocator: std.mem.Allocator) !void {
-    // Disable in-place resize so every allocation site can fail deterministically.
-    var failing = std.testing.FailingAllocator.init(backing_allocator, .{ .resize_fail_index = 0 });
-    const allocator = failing.allocator();
-
-    var parsed = try helpers.parseActual(allocator, "pub const expr = alpha - (beta - gamma);\n");
-    parsed.deinit(allocator);
-    if (helpers.parseActual(allocator, "pub const broken = ;")) |unexpected| {
+fn oracleAllocationScenario(alloc: Allocator) !void {
+    var parsed = try helpers.parseActual(alloc, "pub const expr = alpha - (beta - gamma);\n");
+    parsed.deinit(alloc);
+    if (helpers.parseActual(alloc, "pub const broken = ;")) |unexpected| {
         var owned = unexpected;
-        owned.deinit(allocator);
+        owned.deinit(alloc);
         return error.TestExpectedError;
-    } else |failure| if (failure != error.ParseFailed) return failure;
+    } else |err| if (err != error.ParseFailed) return err;
 
     helpers.compareNormalizedSource(
-        allocator,
+        alloc,
         "pub const expr = alpha - (beta - gamma);",
         "pub const expr = (alpha - beta) - gamma;",
-    ) catch |failure| if (failure != error.AstMismatch) return failure;
+    ) catch |err| if (err != error.AstMismatch) return err;
     const wide = wideSumSource("beta");
-    try helpers.compareNormalizedSource(allocator, wide, wide);
+    try helpers.compareNormalizedSource(alloc, wide, wide);
 
-    var finished = try emitDeclarationTree(
-        allocator,
-        .{ .value = .{ .integer_literal = "42" } },
-        "answer",
-    );
-    defer finished.deinit(allocator);
-    try helpers.verifyConstructedAst(allocator, &finished.tree);
-    const rendered = try finished.tree.renderAlloc(allocator);
-    defer allocator.free(rendered);
-    try helpers.expectFormattedSource(allocator, "pub const @\"answer\" = 42;", rendered);
+    const decl: zast.Declaration = .{ .value = dsl.intLit("42") };
+    var owned = try helpers.emitUncheckedOwned(alloc, decl, "answer", .public);
+    defer owned.deinit(alloc);
+    try helpers.expectConstructedAst(alloc, &owned.tree, "pub const @\"answer\" = 42;");
 }
 
 test "oracle helpers clean up temporary parser and renderer buffers on every allocation failure" {
-    try std.testing.checkAllAllocationFailures(
-        std.testing.allocator,
-        oracleAllocationScenario,
-        .{},
-    );
+    try helpers.checkAllocationFailures(oracleAllocationScenario, .{});
 }

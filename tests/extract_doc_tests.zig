@@ -8,121 +8,81 @@ const Allocator = std.mem.Allocator;
 
 const read_limit: std.Io.Limit = .limited(4 * 1024 * 1024);
 
-fn emitZigString(writer: *std.Io.Writer, bytes: []const u8) !void {
-    try writer.print("\"{f}\"", .{std.zig.fmtString(bytes)});
+fn trimLine(line: []const u8) []const u8 {
+    return std.mem.trim(u8, line, " \t\r");
 }
 
-fn nextFence(lines: []const []const u8, start: usize, lang: []const u8) ?struct {
-    open: usize,
-    close: usize,
-} {
-    var index = start;
-    while (index < lines.len) : (index += 1) {
-        const trimmed = std.mem.trim(u8, lines[index], " \t\r");
+fn nextFence(lines: []const []const u8, start: usize, lang: []const u8) ?[2]usize {
+    for (lines[start..], start..) |line, idx| {
+        const trimmed = trimLine(line);
         if (trimmed.len == 0) continue;
-        if (!std.mem.startsWith(u8, trimmed, "```")) return null;
-        if (!std.mem.eql(u8, trimmed[3..], lang)) return null;
-        var close = index + 1;
-        while (close < lines.len) : (close += 1) {
-            if (std.mem.eql(u8, std.mem.trim(u8, lines[close], " \t\r"), "```")) {
-                return .{ .open = index + 1, .close = close };
-            }
+        if (!std.mem.startsWith(u8, trimmed, "```") or !std.mem.eql(u8, trimmed[3..], lang))
+            return null;
+        for (lines[idx + 1 ..], idx + 1..) |close_line, close| {
+            if (std.mem.eql(u8, trimLine(close_line), "```")) return .{ idx + 1, close };
         }
         return null;
     }
     return null;
 }
 
-fn emitMarkdownPairs(
-    allocator: Allocator,
-    writer: *std.Io.Writer,
-    markdown: []const u8,
-) !usize {
+fn emitMarkdownPairs(alloc: Allocator, out: *std.Io.Writer, markdown: []const u8) !usize {
     var line_list: std.ArrayList([]const u8) = .empty;
-    defer line_list.deinit(allocator);
-    var line_iter = std.mem.splitScalar(u8, markdown, '\n');
-    while (line_iter.next()) |line| try line_list.append(allocator, line);
+    defer line_list.deinit(alloc);
+    var iter = std.mem.splitScalar(u8, markdown, '\n');
+    while (iter.next()) |line| try line_list.append(alloc, line);
     const lines = line_list.items;
 
     var heading: []const u8 = "snippet";
     var pair_count: usize = 0;
-    var line_index: usize = 0;
-    while (line_index < lines.len) : (line_index += 1) {
-        const trimmed = std.mem.trim(u8, lines[line_index], " \t\r");
-        if (std.mem.startsWith(u8, trimmed, "## ")) {
-            heading = trimmed[3..];
-            continue;
-        }
-        if (std.mem.startsWith(u8, trimmed, "### ")) {
-            heading = trimmed[4..];
+    var idx: usize = 0;
+    while (idx < lines.len) : (idx += 1) {
+        const trimmed = trimLine(lines[idx]);
+        if (std.mem.startsWith(u8, trimmed, "## ") or std.mem.startsWith(u8, trimmed, "### ")) {
+            heading = std.mem.trimStart(u8, trimmed, "# ");
             continue;
         }
         if (!std.mem.eql(u8, trimmed, "**zast**")) continue;
-
-        const src_fence = nextFence(lines, line_index + 1, "zig") orelse continue;
-        var label_index = src_fence.close + 1;
-        while (label_index < lines.len and
-            std.mem.trim(u8, lines[label_index], " \t\r").len == 0) : (label_index += 1)
-        {}
-        if (label_index >= lines.len or
-            !std.mem.eql(u8, std.mem.trim(u8, lines[label_index], " \t\r"), "**Rendered Zig**"))
-        {
+        const src = nextFence(lines, idx + 1, "zig") orelse continue;
+        var lbl = src[1] + 1;
+        while (lbl < lines.len and trimLine(lines[lbl]).len == 0) lbl += 1;
+        if (lbl >= lines.len or !std.mem.eql(u8, trimLine(lines[lbl]), "**Rendered Zig**"))
             continue;
-        }
-        const exp_fence = nextFence(lines, label_index + 1, "zig") orelse continue;
+        const exp = nextFence(lines, lbl + 1, "zig") orelse continue;
 
         pair_count += 1;
-        try writer.print("test \"docs/examples.md #{d}: {f}\" {{\n", .{
-            pair_count,
-            std.zig.fmtString(heading),
-        });
-        try writer.writeAll(
-            "    const Runner = struct {\n" ++
-                "        const std = std_harness;\n" ++
-                "        const zast = zast_harness;\n" ++
-                "        fn run(allocator: std.mem.Allocator, context: *zast.AstContext) !void {\n",
+        try out.print(
+            "test \"docs/examples.md #{d}: {f}\" {{\n    const Runner = struct {{\n" ++
+                "        const std = std_harness;\n        const zast = zast_harness;\n" ++
+                "        fn run(allocator: std.mem.Allocator, " ++
+                "context: *zast.AstContext) !void {{\n",
+            .{ pair_count, std.zig.fmtString(heading) },
         );
-        for (lines[src_fence.open..src_fence.close]) |src_line| {
-            try writer.print("            {s}\n", .{src_line});
-        }
-        try writer.writeAll("        }\n    };\n    try expectRendered(Runner.run, ");
-
-        var expected_buf: std.ArrayList(u8) = .empty;
-        defer expected_buf.deinit(allocator);
-        for (lines[exp_fence.open..exp_fence.close]) |exp_line| {
-            try expected_buf.appendSlice(allocator, exp_line);
-            try expected_buf.append(allocator, '\n');
-        }
-        try emitZigString(writer, expected_buf.items);
-        try writer.writeAll(");\n}\n\n");
-        line_index = exp_fence.close;
+        for (lines[src[0]..src[1]]) |src_line| try out.print("            {s}\n", .{src_line});
+        try out.writeAll("        }\n    };\n    try expectRendered(Runner.run, \"");
+        for (lines[exp[0]..exp[1]]) |exp_line|
+            try out.print("{f}\\n", .{std.zig.fmtString(exp_line)});
+        try out.writeAll("\");\n}\n\n");
+        idx = exp[1];
     }
     return pair_count;
 }
 
-fn emitSourceDocTests(
-    allocator: Allocator,
-    writer: *std.Io.Writer,
-    source: []const u8,
-    counter: *usize,
-) !void {
+fn emitSourceDocTests(alloc: Allocator, out: *std.Io.Writer, src: []const u8, count: *usize) !void {
     var in_fence = false;
     var block: std.ArrayList(u8) = .empty;
-    defer block.deinit(allocator);
-
-    var line_iter = std.mem.splitScalar(u8, source, '\n');
-    while (line_iter.next()) |line| {
+    defer block.deinit(alloc);
+    var iter = std.mem.splitScalar(u8, src, '\n');
+    while (iter.next()) |line| {
         const stripped = std.mem.trimStart(u8, line, " \t");
-        if (!std.mem.startsWith(u8, stripped, "///") and
-            !std.mem.startsWith(u8, stripped, "//!"))
-        {
+        if (!std.mem.startsWith(u8, stripped, "///") and !std.mem.startsWith(u8, stripped, "//!")) {
             in_fence = false;
             block.clearRetainingCapacity();
             continue;
         }
-        var body = stripped[3..];
-        if (body.len != 0 and body[0] == ' ') body = body[1..];
-        const trimmed = std.mem.trim(u8, body, " \t\r");
+        const raw = stripped[3..];
+        const body = if (raw.len != 0 and raw[0] == ' ') raw[1..] else raw;
+        const trimmed = trimLine(body);
         if (!in_fence) {
             if (std.mem.eql(u8, trimmed, "```zig")) {
                 in_fence = true;
@@ -133,43 +93,38 @@ fn emitSourceDocTests(
         if (std.mem.eql(u8, trimmed, "```")) {
             in_fence = false;
             if (std.mem.find(u8, block.items, "test \"") != null) {
-                counter.* += 1;
-                try writer.print("const doc_source_test_{d} = struct {{\n", .{counter.*});
-                try writer.writeAll(block.items);
-                try writer.print(
-                    "}};\ncomptime {{\n" ++
-                        "    std_harness.testing.refAllDecls(doc_source_test_{d});\n}}\n\n",
-                    .{counter.*},
+                count.* += 1;
+                try out.print(
+                    "const doc_source_test_{d} = struct {{\n{s}}};\n" ++
+                        "comptime {{\n    std_harness.testing.refAllDecls(" ++
+                        "doc_source_test_{d});\n}}\n\n",
+                    .{ count.*, block.items, count.* },
                 );
             }
             block.clearRetainingCapacity();
             continue;
         }
-        try block.appendSlice(allocator, body);
-        try block.append(allocator, '\n');
+        try block.appendSlice(alloc, body);
+        try block.append(alloc, '\n');
     }
 }
 
 pub fn main(init: std.process.Init) !void {
-    const allocator = init.gpa;
-    var args_iter = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
+    const alloc = init.gpa;
+    var args_iter = try std.process.Args.Iterator.initAllocator(init.minimal.args, alloc);
     defer args_iter.deinit();
     _ = args_iter.next();
-
     const markdown_path = args_iter.next() orelse return error.InvalidArguments;
 
-    var output: std.Io.Writer.Allocating = .init(allocator);
+    var output: std.Io.Writer.Allocating = .init(alloc);
     defer output.deinit();
-    const writer = &output.writer;
-    try writer.writeAll(
+    const out = &output.writer;
+    try out.writeAll(
         \\const std_harness = @import("std");
         \\const zast_harness = @import("zast");
-        \\
         \\const GenerateFn = *const fn (
-        \\    std_harness.mem.Allocator,
-        \\    *zast_harness.AstContext,
+        \\    std_harness.mem.Allocator, *zast_harness.AstContext,
         \\) anyerror!void;
-        \\
         \\fn expectRendered(generate_fn: GenerateFn, expected: []const u8) !void {
         \\    const allocator = std_harness.testing.allocator;
         \\    var context = try zast_harness.AstContext.init(allocator);
@@ -185,28 +140,17 @@ pub fn main(init: std.process.Init) !void {
         \\
     );
 
-    const markdown = try std.Io.Dir.cwd().readFileAlloc(
-        init.io,
-        markdown_path,
-        allocator,
-        read_limit,
-    );
-    defer allocator.free(markdown);
-    const pair_count = try emitMarkdownPairs(allocator, writer, markdown);
-    if (pair_count < 14) return error.MissingMarkdownExamples;
+    const cwd = std.Io.Dir.cwd();
+    const markdown = try cwd.readFileAlloc(init.io, markdown_path, alloc, read_limit);
+    defer alloc.free(markdown);
+    if (try emitMarkdownPairs(alloc, out, markdown) < 14) return error.MissingMarkdownExamples;
 
-    var src_test_count: usize = 0;
-    while (args_iter.next()) |source_path| {
-        const source = try std.Io.Dir.cwd().readFileAlloc(
-            init.io,
-            source_path,
-            allocator,
-            read_limit,
-        );
-        defer allocator.free(source);
-        try emitSourceDocTests(allocator, writer, source, &src_test_count);
+    var src_count: usize = 0;
+    while (args_iter.next()) |src_path| {
+        const src = try cwd.readFileAlloc(init.io, src_path, alloc, read_limit);
+        defer alloc.free(src);
+        try emitSourceDocTests(alloc, out, src, &src_count);
     }
-    if (src_test_count < 3) return error.MissingSourceDocTests;
-
+    if (src_count < 3) return error.MissingSourceDocTests;
     try std.Io.File.stdout().writeStreamingAll(init.io, output.written());
 }

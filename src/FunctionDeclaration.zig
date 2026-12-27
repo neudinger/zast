@@ -15,25 +15,33 @@
 //!
 //! ## Usage
 //!
-//! - `AstContext.emitChecked` / `AstContext.emitDecl` register a complete named
-//!   function at the file root.
-//! - `AstContext.emitMember` returns a named function for a container to attach
-//!   as a member.
-//! - `AstContext.emitType` returns an anonymous prototype, omitting the body.
+//! - `AstContext.emitChecked` / `AstContext.emitRoot(.decl, ...)` register a
+//!   complete named function (or `extern` prototype) at the file root.
+//! - `AstContext.emitChild(.member, ...)` returns a named function node for a
+//!   container to attach as a member.
+//! - `AstContext.emitChild(.type_expr, ...)` (or `emitType`) returns an anonymous
+//!   function type prototype, omitting the body.
 //!
 //! All three build source tokens and AST nodes directly; they do not parse, render,
 //! or compile.
 //!
-//! This version emits ordinary functions, `inline`/`noinline`/`export`/`extern`
-//! modifiers (`Modifier`), `comptime`, `noalias`, and `anytype` parameters,
-//! `align(...)`/`callconv(...)` clauses, inferred error-set return types (`!T`),
-//! and function types. Variadic (`...`) parameters, `addrspace(...)`, and
-//! `linksection(...)` are not provided by this API.
+//! This descriptor emits ordinary functions, `///` doc comments (`doc_comment`),
+//! `inline`/`noinline`/`export`/`extern` modifiers (`Modifier`), `comptime`,
+//! `noalias`, and `anytype` parameters, trailing variadic (`...`) parameters
+//! (`is_var_args`), `align(...)`/`addrspace(...)`/`linksection(...)`/
+//! `callconv(...)` clauses, inferred error-set return types (`!T`), and bare
+//! function types. On bare function types (`emitType` / `emit(out, null)`),
+//! `doc_comment`, `modifier`, `alignment`, `@"addrspace"`, `@"linksection"`, and
+//! `inferred_error_set` are rejected with `error.InvalidFunctionModifier`.
+//! Parameter name requirements (`MissingParameterName`) are validated at emission
+//! time (and during enclosing `Container` validation) because mutable descriptors
+//! or borrowed parameter slices may change between construction and emission.
 //!
 //! ## Example
 //!
 //! Examples assume imports of `std`, `AstContext`, `Expression`, `Block`, and
-//! `FunctionDeclaration`, an `allocator`, and a context with its root reserved.
+//! `FunctionDeclaration`, an `allocator`, and a context initialized with
+//! `AstContext.init(allocator)`.
 //! Import generator types through `@import("zast")`, for example
 //! `const FunctionDeclaration = @import("zast").FunctionDeclaration;`.
 //! Import `Expression` as `@import("zast").Expression`; `Block` is
@@ -43,18 +51,19 @@
 //! `AstContext` shows the complete initialization, rendering, and cleanup.
 //!
 //! ```zig
+//! const value_ident: Expression = .{ .identifier = "value" };
 //! const parameters = [_]FunctionDeclaration.Parameter{
 //!     .{ .name = "value", .type_spec = .{ .explicit = .{ .identifier = "u32" } } },
 //! };
 //! const statements = [_]Block.Statement{
-//!     .{ .return_value = .{ .identifier = "value" } },
+//!     .{ .expression = .{ .@"return" = &value_ident } },
 //! };
 //! const function_decl: FunctionDeclaration = .{
 //!     .parameters = &parameters,
 //!     .return_type = .{ .identifier = "u32" },
 //!     .body = .{ .statements = &statements },
 //! };
-//! try context.emitDecl(allocator, function_decl, "identity", .public);
+//! try context.emitChecked(allocator, function_decl, "identity", .public);
 //! ```
 //!
 //! ## Expected output
@@ -76,11 +85,13 @@
 //!     .parameters = &.{.{ .type_spec = .{ .explicit = .{ .identifier = "u32" } } }},
 //!     .return_type = .{ .identifier = "u32" },
 //! };
-//! const function_type = Expression.fromType(&signature);
-//! const callback: Expression = .{ .pointer_type = .{
-//!     .child_type = &function_type, .is_const = true,
-//! } };
-//! try context.emitDecl(allocator, Declaration{ .value = callback }, "Callback", .public);
+//! const function_type: Expression = .{ .function_type = &signature };
+//! const callback_ptr: Expression.PointerType = .{
+//!     .child_type = &function_type,
+//!     .is_const = true,
+//! };
+//! const callback: Expression = .{ .pointer_type = &callback_ptr };
+//! try context.emitChecked(allocator, Declaration{ .value = callback }, "Callback", .public);
 //! ```
 //!
 //! ### Expected output
@@ -91,8 +102,8 @@
 //!
 //! ## Type factories
 //!
-//! Type factories return borrowed type descriptions through `Expression.fromType`.
-//! In a fresh context with the imports and allocator described above:
+//! Type factories return borrowed container descriptions through `Expression.container`
+//! (or `Expression.fromType`). In a fresh context with the imports and allocator above:
 //!
 //! ```zig
 //! const Container = @import("zast").Container;
@@ -103,6 +114,7 @@
 //!     .type_expression = .{ .array_type = .{ .length = &capacity, .child_type = &byte_type } },
 //!     .value = .{ .identifier = "undefined" },
 //! } }} };
+//! const storage_expr: Expression = .{ .container = &storage_type };
 //! const storage: FunctionDeclaration = .{
 //!     .parameters = &.{.{
 //!         .name = "capacity",
@@ -110,9 +122,9 @@
 //!         .type_spec = .{ .explicit = .{ .identifier = "usize" } },
 //!     }},
 //!     .return_type = .{ .identifier = "type" },
-//!     .body = .{ .statements = &.{.{ .return_value = Expression.fromType(&storage_type) }} },
+//!     .body = .{ .statements = &.{.{ .expression = .{ .@"return" = &storage_expr } }} },
 //! };
-//! try context.emitDecl(allocator, storage, "Storage", .public);
+//! try context.emitChecked(allocator, storage, "Storage", .public);
 //! ```
 //!
 //! ## Expected type factory output
@@ -137,6 +149,7 @@
 //! const value_type: Expression = .{ .identifier = "Value" };
 //! const error_type: Expression = .{ .identifier = "anyerror" };
 //! const decode_function: Expression = .{ .identifier = "decode" };
+//! const result_ident: Expression = .{ .identifier = "result" };
 //! const decode_call: Expression = .{ .call = .{
 //!     .callee = &decode_function, .arguments = &.{value_type},
 //! } };
@@ -155,13 +168,13 @@
 //!             .value = .{ .identifier = "undefined" },
 //!         } } },
 //!         .{ .assignment = .{
-//!             .target = .{ .identifier = "result" },
+//!             .target = result_ident,
 //!             .value = .{ .unary = .{ .operator = .@"try", .operand = &decode_call } },
 //!         } },
-//!         .{ .return_value = .{ .identifier = "result" } },
+//!         .{ .expression = .{ .@"return" = &result_ident } },
 //!     } },
 //! };
-//! try context.emitDecl(allocator, reader, "read", .public);
+//! try context.emitChecked(allocator, reader, "read", .public);
 //! ```
 //!
 //! ## Expected error propagation output
@@ -187,6 +200,7 @@
 //! combined with `.qualifier = .@"comptime"` or `.@"noalias"`. In a fresh context:
 //!
 //! ```zig
+//! const value_ident: Expression = .{ .identifier = "value" };
 //! const generic_fn: FunctionDeclaration = .{
 //!     .parameters = &.{
 //!         .{
@@ -197,9 +211,9 @@
 //!         .{ .name = "value", .type_spec = .@"anytype" },
 //!     },
 //!     .return_type = .{ .identifier = "T" },
-//!     .body = .{ .statements = &.{.{ .return_value = .{ .identifier = "value" } }} },
+//!     .body = .{ .statements = &.{.{ .expression = .{ .@"return" = &value_ident } }} },
 //! };
-//! try context.emitDecl(allocator, generic_fn, "passThrough", .public);
+//! try context.emitChecked(allocator, generic_fn, "passThrough", .public);
 //! ```
 //!
 //! ### Expected output
@@ -212,45 +226,49 @@
 //!
 //! ## Modifiers, calling conventions, and inferred errors
 //!
-//! Combine `Modifier`, `Parameter.qualifier` (`.@"noalias"`), `alignment`,
-//! `calling_convention`, and `inferred_error_set` on named declarations.
-//! `extern` functions emit a prototype terminated by `;` and require an empty,
-//! unlabeled `body`. In a fresh context:
+//! Combine `Modifier`, `Parameter.qualifier` (`.@"noalias"`), `is_var_args`,
+//! `alignment`, `@"addrspace"`, `@"linksection"`, `calling_convention`, and
+//! `inferred_error_set` on named declarations. `extern` functions emit a
+//! prototype terminated by `;` and require an empty, unlabeled `body`. In a
+//! fresh context:
 //!
 //! ```zig
 //! const byte_type: Expression = .{ .identifier = "u8" };
+//! const mut_many: Expression.PointerType = .{
+//!     .child_type = &byte_type,
+//!     .kind = .{ .many = null },
+//! };
+//! const const_many: Expression.PointerType = .{
+//!     .child_type = &byte_type,
+//!     .kind = .{ .many = null },
+//!     .is_const = true,
+//! };
+//! const zero_lit: Expression = .{ .integer_literal = "0" };
 //! const copy_extern: FunctionDeclaration = .{
 //!     .modifier = .{ .@"extern" = "\"c\"" },
 //!     .parameters = &.{
 //!         .{
 //!             .name = "dest",
 //!             .qualifier = .@"noalias",
-//!             .type_spec = .{ .explicit = .{ .pointer_type = .{
-//!                 .child_type = &byte_type,
-//!                 .kind = .{ .many = null },
-//!             } } },
+//!             .type_spec = .{ .explicit = .{ .pointer_type = &mut_many } },
 //!         },
 //!         .{
 //!             .name = "src",
 //!             .qualifier = .@"noalias",
-//!             .type_spec = .{ .explicit = .{ .pointer_type = .{
-//!                 .child_type = &byte_type,
-//!                 .kind = .{ .many = null },
-//!                 .is_const = true,
-//!             } } },
+//!             .type_spec = .{ .explicit = .{ .pointer_type = &const_many } },
 //!         },
 //!     },
 //!     .calling_convention = .{ .enum_literal = "c" },
 //! };
-//! try context.emitDecl(allocator, copy_extern, "copyBytes", .public);
+//! try context.emitChecked(allocator, copy_extern, "copyBytes", .public);
 //! const read_byte: FunctionDeclaration = .{
 //!     .modifier = .@"inline",
 //!     .alignment = .{ .integer_literal = "16" },
 //!     .inferred_error_set = true,
 //!     .return_type = .{ .identifier = "u8" },
-//!     .body = .{ .statements = &.{.{ .return_value = .{ .integer_literal = "0" } }} },
+//!     .body = .{ .statements = &.{.{ .expression = .{ .@"return" = &zero_lit } }} },
 //! };
-//! try context.emitDecl(allocator, read_byte, "readByte", .private);
+//! try context.emitChecked(allocator, read_byte, "readByte", .private);
 //! ```
 //!
 //! ### Expected output
@@ -260,6 +278,40 @@
 //! inline fn readByte() align(16) !u8 {
 //!     return 0;
 //! }
+//! ```
+//!
+//! ## Variadic parameters, doc comments, and placement clauses
+//!
+//! Named declarations also support `doc_comment`, trailing variadic `...`
+//! (`is_var_args`), `@"addrspace"`, and `@"linksection"`. In a fresh context:
+//!
+//! ```zig
+//! const byte_type: Expression = .{ .identifier = "u8" };
+//! const zero_sentinel: Expression = .{ .integer_literal = "0" };
+//! const fmt_ptr: Expression.PointerType = .{
+//!     .child_type = &byte_type,
+//!     .kind = .{ .many = &zero_sentinel },
+//!     .is_const = true,
+//! };
+//! const log_fn: FunctionDeclaration = .{
+//!     .doc_comment = "External C variadic logger.",
+//!     .modifier = .{ .@"extern" = "\"c\"" },
+//!     .parameters = &.{.{
+//!         .name = "format",
+//!         .type_spec = .{ .explicit = .{ .pointer_type = &fmt_ptr } },
+//!     }},
+//!     .is_var_args = true,
+//!     .@"linksection" = .{ .string_literal = "\".text.log\"" },
+//!     .calling_convention = .{ .enum_literal = "c" },
+//! };
+//! try context.emitChecked(allocator, log_fn, "logLine", .public);
+//! ```
+//!
+//! ### Expected output
+//!
+//! ```zig
+//! /// External C variadic logger.
+//! pub extern "c" fn logLine(format: [*:0]const u8, ...) linksection(".text.log") callconv(.c) void;
 //! ```
 
 const std = @import("std");
@@ -271,10 +323,15 @@ const expr_mod = @import("Expression.zig");
 const Expression = expr_mod.Expression;
 const Block = @import("Block.zig");
 const Declaration = @import("Declaration.zig");
-/// Standard AST node layouts used for function prototypes and declarations.
 const Ast = std.zig.Ast;
+const EmitError = errors.EmitError;
 const Emitter = AstContext.Emitter;
+const NodeIndex = Ast.Node.Index;
+const OptNode = Ast.Node.OptionalIndex;
 const Self = @This();
+
+/// Function descriptor validation error set (`errors.DescriptorError`).
+pub const Error = errors.DescriptorError;
 
 /// Prefix linkage or inlining modifier placed before `fn` on named declarations.
 ///
@@ -331,27 +388,24 @@ pub const Parameter = struct {
     ///
     /// Returns the emitted type expression node, or `.none` for an `anytype`
     /// parameter (Zig's AST omits `anytype` from prototype child node slices).
-    pub fn emit(parameter: Parameter, out: Emitter) errors.EmitError!Ast.Node.OptionalIndex {
-        switch (parameter.qualifier) {
-            .none => {},
-            .@"comptime" => try out.syntax(.keyword_comptime),
-            .@"noalias" => try out.syntax(.keyword_noalias),
-        }
+    pub fn emit(parameter: Parameter, out: Emitter) EmitError!OptNode {
+        if (parameter.qualifier != .none) try out.syntax(
+            if (parameter.qualifier == .@"comptime") .keyword_comptime else .keyword_noalias,
+        );
         if (parameter.name) |name| {
             _ = try out.token(.identifier, name);
             try out.syntax(.colon);
         }
-        return switch (parameter.type_spec) {
-            .explicit => |expr| (try expr_mod.emitTypeExpression(expr, out)).toOptional(),
-            .@"anytype" => anytype_blk: {
-                try out.syntax(.keyword_anytype);
-                break :anytype_blk .none;
-            },
-        };
+        if (parameter.type_spec == .@"anytype") {
+            try out.syntax(.keyword_anytype);
+            return .none;
+        }
+        return (try expr_mod.emitTypeExpression(parameter.type_spec.explicit, out)).toOptional();
     }
 };
 
 /// Optional `///` doc-comment text (without leading `///`), emitted before named functions.
+/// Rejected on `emitType` (`InvalidFunctionModifier`).
 doc_comment: ?[]const u8 = null,
 /// Borrowed parameters in source order, defaulting to an empty list.
 /// The slice is borrowed until emission finishes. Every named definition
@@ -378,7 +432,8 @@ inferred_error_set: bool = false,
 /// Child expressions remain borrowed until emission ends.
 alignment: ?Expression = null,
 /// Optional address-space expression emitted as `addrspace(expr)` after `align(...)`.
-/// Null omits `addrspace(...)`. Child expressions remain borrowed until emission ends.
+/// Null omits `addrspace(...)`. Rejected on `emitType` (`InvalidFunctionModifier`).
+/// Child expressions remain borrowed until emission ends.
 @"addrspace": ?Expression = null,
 /// Optional link-section expression emitted as `linksection(expr)` after `addrspace(...)`.
 /// Null omits `linksection(...)`. Rejected on `emitType` (`InvalidFunctionModifier`).
@@ -389,36 +444,22 @@ alignment: ?Expression = null,
 /// (`InvalidFunctionModifier`). Child expressions remain borrowed until emission ends.
 calling_convention: ?Expression = null,
 
-/// Validate every parameter in a named definition before writing tokens.
-///
-/// Checks `MissingParameterName` in parameter order (`qualifier` and `type_spec`
-/// validity is enforced statically by Zig's type system). Repeated at emission
-/// because a mutable descriptor or borrowed alias can change parameters between
-/// construction and emission. Unnamed parameters remain valid for `emitType`.
-/// Enclosing containers call this before writing headers.
-pub fn validateParameters(self: *const Self) errors.FunctionError!void {
-    for (self.parameters) |param| {
-        try descriptor_check.parameter(param, true, descriptor_check.fast_sink);
-    }
-}
-
-/// Emit `fn (parameters) [callconv(expr)] ReturnType` and return its node.
+/// Emit `fn (parameters[, ...]) [callconv(expr)] ReturnType` and return its node.
 ///
 /// ### Usage
 ///
-/// Parameter names may be `null`; supplied names are preserved as prototype syntax.
-/// This emits no function name, `pub`, modifier, `align(...)`, inferred error `!`,
+/// Shorthand for `self.emit(out, null)`. Prefer `AstContext.emitChild(.type_expr, ...)`
+/// or `Expression{ .function_type = &desc }`. Parameter names may be `null`; supplied
+/// names are preserved as prototype syntax. This emits no doc comment, `pub`, modifier,
+/// function name, `align(...)`, `addrspace(...)`, `linksection(...)`, inferred error `!`,
 /// body, semicolon, or root declaration. The caller attaches the node in the same
-/// context and supplies surrounding tokens in source order. Use `emit` for a named
-/// definition or `extern` declaration.
-///
-/// Pass the context's buffer allocator. Parameter names may be omitted, while
-/// `InvalidFunctionModifier` is checked before writes.
+/// context and supplies surrounding tokens in source order.
 ///
 /// ### Errors
 ///
-/// Reports `InvalidFunctionModifier` when `modifier != .none`, `alignment != null`,
-/// or `inferred_error_set` is `true` before writing tokens.
+/// Reports `InvalidFunctionModifier` before writing tokens when `doc_comment != null`,
+/// `modifier != .none`, `alignment != null`, `@"addrspace" != null`,
+/// `@"linksection" != null`, or `inferred_error_set` is `true`.
 /// `ParameterCountMismatch` is reported during emission if the number of emitted
 /// typed parameters differs from the reserved count; partial output may remain.
 /// Allocation and child type errors propagate and may leave partial output.
@@ -434,7 +475,7 @@ pub fn validateParameters(self: *const Self) errors.FunctionError!void {
 ///     .parameters = &parameters,
 ///     .return_type = .{ .identifier = "u32" },
 /// };
-/// const type_node = try context.emitType(allocator, function_type);
+/// const type_node = try context.emitChild(allocator, .type_expr, function_type);
 /// // Attach type_node as a declaration's initializer or another type's child.
 /// ```
 ///
@@ -445,152 +486,87 @@ pub fn validateParameters(self: *const Self) errors.FunctionError!void {
 /// ```zig
 /// fn (u32) u32
 /// ```
-pub fn emitType(self: *const Self, out: Emitter) errors.EmitError!Ast.Node.Index {
-    return self.emitPrototype(out, null, .private);
+pub fn emitType(self: *const Self, out: Emitter) EmitError!NodeIndex {
+    return self.emit(out, null);
 }
 
-/// Emit a named function definition or `extern` prototype and return its node.
+/// Emit either an anonymous function type (`target == null`) or a named function
+/// definition / `extern` prototype (`target != null`) and return its node without
+/// registering it at file root.
 ///
 /// ### Usage
 ///
-/// Emits `[pub] [modifier] fn name(params) [align(expr)] [callconv(expr)] [!]ReturnType`
-/// followed by `;` for `.@"extern"` (returning the prototype node directly without
-/// `.fn_decl`), or by `{ ... }` wrapped in `.fn_decl` otherwise, without registering
-/// a root member. Use it when an enclosing declaration attaches the function as a
-/// member. The caller supplies the container header and closing syntax.
-/// Reserve that container's member range before emitting children, since a
-/// prototype or body can append its own data to `context.extra_data`.
-/// `Container.Member` and `Container.emitType` perform this attachment.
+/// - When `target` is `null`, emits `fn (params[, ...]) [callconv(expr)] ReturnType`
+///   and ignores `body` (equivalent to `emitType`).
+/// - When `target` is non-null, emits:
+///   `[/// doc] [pub] [modifier] fn name(params[, ...]) [align(expr)] [addrspace(expr)] [linksection(expr)] [callconv(expr)] [!]ReturnType`
+///   followed by `;` for `.@"extern"` (returning the prototype node directly without
+///   `.fn_decl`), or by `{ ... }` wrapped in `.fn_decl` otherwise.
 ///
-/// `name` must be a complete Zig identifier spelling; no escaping is performed.
-/// `.public` includes `pub`; `.private` omits it. Pass the context's buffer
-/// allocator.
+/// Prefer `AstContext.emitChecked` / `AstContext.emitRoot(.decl, ...)` for root
+/// functions and `AstContext.emitChild(.member, ...)` (or `Container.Member.function`)
+/// for container methods. Reserve any enclosing container's member range before
+/// emitting children, since prototypes and bodies can grow `context.extra_data`.
+/// `target.name` must already be a complete Zig identifier spelling; no escaping
+/// is performed.
 ///
 /// ### Errors
 ///
 /// Header and parameter specifications are checked before AST writes
 /// (`InvalidFunctionModifier`, `UnexpectedFunctionBody`, `MissingParameterName`);
-/// `ParameterCountMismatch` is reported during emission if the number of emitted typed
-/// parameters differs from the reserved count. Mid-emission, allocation, or child type
-/// errors may leave partial output, with no rollback.
+/// `ParameterCountMismatch` is reported during emission if the number of emitted
+/// typed parameters differs from the reserved count. Mid-emission, allocation, or
+/// child type errors may leave partial output, with no rollback.
 ///
-/// ### Example
+/// ### Example (container member)
 ///
 /// Uses the descriptor setup from the module example.
 ///
 /// ```zig
-/// const member_node = try context.emitMember(
-///     allocator, function_decl, "identity", .public,
-/// );
+/// const member_node = try context.emitChild(allocator, .member, .{
+///     .descriptor = &function_decl,
+///     .name = "identity",
+///     .visibility = .public,
+/// });
 /// // Store member_node in the surrounding container's member range.
 /// // It is not automatically added to context.declarations.
 /// ```
 ///
+/// ### Example (file root)
+///
+/// Uses the same descriptor setup in a fresh context initialized with
+/// `AstContext.init(allocator)`. `emitChecked` validates and registers the
+/// returned node (`.fn_decl`, or `.fn_proto*` for `.@"extern"`) in
+/// `context.declarations`; finalization connects that list to `.root`.
+///
+/// ```zig
+/// try context.emitChecked(allocator, function_decl, "identity", .public);
+/// ```
+///
 /// ### Expected output
 ///
-/// Formatted member, shown without its container's indentation:
+/// Formatted function declaration (shown without enclosing container indentation
+/// for the member example):
 ///
 /// ```zig
 /// pub fn identity(value: u32) u32 {
 ///     return value;
 /// }
 /// ```
-pub fn emitNode(
-    self: *const Self,
-    out: Emitter,
-    name: []const u8,
-    visibility: Declaration.Visibility,
-) errors.EmitError!Ast.Node.Index {
-    const proto_node = try self.emitPrototype(out, name, visibility);
-    if (self.modifier == .@"extern") {
-        try out.syntax(.semicolon);
-        return proto_node;
-    }
-    const body_node = try self.body.emit(out);
-    const main_tok = out.context.nodes.items(.main_token)[@backingInt(proto_node)];
-    return out.addNode(.fn_decl, main_tok, .{ .node_and_node = .{ proto_node, body_node } });
-}
-
-/// Emit a named function definition or `extern` prototype and register it at root.
-///
-/// ### Usage
-///
-/// Prefer `AstContext.emitChecked` or `AstContext.emitDecl`. `.public` includes
-/// `pub`; `.private` omits it. `name` must be a complete Zig identifier
-/// spelling; no escaping is performed. Reserve the root before use. This
-/// appends the declaration's index (`.fn_decl`, or the `.fn_proto*` node for
-/// `.@"extern"`) to `context.declarations`; finalization must still connect that
-/// list to the root and terminate the source.
-///
-/// ### Errors
-///
-/// Header and parameter specifications are checked before AST writes
-/// (`InvalidFunctionModifier`, `UnexpectedFunctionBody`, `MissingParameterName`).
-/// `ParameterCountMismatch` is reported during emission if the number of emitted typed
-/// parameters differs from the reserved count; mid-emission, allocation, or child type
-/// errors may leave partial output.
-///
-/// ### Example
-///
-/// Uses the descriptor setup from the module example.
-///
-/// ```zig
-/// try context.emitDecl(allocator, function_decl, "identity", .public);
-/// ```
-///
-/// ### Expected output
-///
-/// ```zig
-/// pub fn identity(value: u32) u32 {
-///     return value;
-/// }
-/// ```
-pub fn emitRoot(
-    self: *const Self,
-    out: Emitter,
-    name: []const u8,
-    visibility: Declaration.Visibility,
-) errors.EmitError!void {
-    const declaration_node = try self.emitNode(out, name, visibility);
-    try out.addDeclaration(declaration_node);
-}
-
-/// Share prototype construction between anonymous types and named definitions.
-/// Validate parameter specs and reserve only typed-parameter slots before child
-/// emission so `anytype` parameters omit AST nodes per Zig 0.17.0.
-/// Without `align`/`callconv`, uses `fn_proto_simple` (0–1 typed params) or
-/// `fn_proto_multi` (2+); with either clause, uses `fn_proto_one` or `fn_proto`.
-fn emitPrototype(
-    self: *const Self,
-    out: Emitter,
-    name: ?[]const u8,
-    visibility: Declaration.Visibility,
-) errors.EmitError!Ast.Node.Index {
-    const is_named = name != null;
-    try descriptor_check.functionHeader(self, is_named, descriptor_check.fast_sink);
-    var typed_count: usize = 0;
-    for (self.parameters) |parameter| {
-        try descriptor_check.parameter(parameter, is_named, descriptor_check.fast_sink);
-        if (parameter.type_spec == .explicit) typed_count += 1;
-    }
+pub fn emit(self: *const Self, out: Emitter, target: ?Declaration.Target) EmitError!NodeIndex {
+    const is_named = target != null;
+    const fast = descriptor_check.fast_sink;
+    try descriptor_check.functionHeader(self, is_named, fast);
+    const typed_count = try descriptor_check.functionParams(self.parameters, is_named, fast);
     var children = try ChildNodes.init(out, typed_count, 1);
 
-    try out.docComment(.doc_comment, self.doc_comment);
-    if (visibility == .public) try out.syntax(.keyword_pub);
-    switch (self.modifier) {
-        .none => {},
-        inline else => |payload, tag| {
-            try out.syntax(@field(std.zig.Token.Tag, "keyword_" ++ @tagName(tag)));
-            if (tag == .@"extern") {
-                if (payload) |spelling| _ = try out.token(.string_literal, spelling);
-            }
-        },
-    }
-    const function_token = try out.token(.keyword_fn, null);
-    if (name) |function_name| _ = try out.token(.identifier, function_name);
+    const visibility: Declaration.Visibility = if (target) |tgt| tgt.visibility else .private;
+    try Declaration.emitPrefix(out, self.doc_comment, visibility, self.modifier);
+    const func_token = try out.token(.keyword_fn, null);
+    if (target) |tgt| _ = try out.token(.identifier, tgt.name);
     try out.syntax(.l_paren);
-    for (self.parameters, 0..) |parameter, parameter_index| {
-        if (parameter_index != 0) try out.syntax(.comma);
+    for (self.parameters, 0..) |parameter, index| {
+        if (index != 0) try out.syntax(.comma);
         if ((try parameter.emit(out)).unwrap()) |type_node| {
             if (children.len >= children.count) return error.ParameterCountMismatch;
             children.appendAssumeCapacity(out, type_node);
@@ -603,40 +579,43 @@ fn emitPrototype(
     }
     try out.syntax(.r_paren);
 
-    const none_word = @backingInt(Ast.Node.OptionalIndex.none);
-    const second_word = if (children.uses_extra)
-        @backingInt(children.range.end)
-    else
-        @backingInt(children.inline_nodes[0]);
-    var extra_words = [6]u32{
-        @backingInt(children.range.start), second_word, none_word, none_word, none_word, none_word,
+    const clauses = [4]OptNode{
+        try expr_mod.emitClause(out, self.alignment, .keyword_align),
+        try expr_mod.emitClause(out, self.@"addrspace", .keyword_addrspace),
+        try expr_mod.emitClause(out, self.@"linksection", .keyword_linksection),
+        try expr_mod.emitClause(out, self.calling_convention, .keyword_callconv),
     };
-    inline for (.{
-        .{ self.alignment, std.zig.Token.Tag.keyword_align, 2 },
-        .{ self.@"addrspace", std.zig.Token.Tag.keyword_addrspace, 3 },
-        .{ self.@"linksection", std.zig.Token.Tag.keyword_linksection, 4 },
-        .{ self.calling_convention, std.zig.Token.Tag.keyword_callconv, 5 },
-    }) |clause| {
-        const node = try expr_mod.emitClause(out, clause[0], clause[1]);
-        extra_words[clause[2]] = @backingInt(node);
-    }
     if (self.inferred_error_set) try out.syntax(.bang);
-    const return_node = try expr_mod.emitTypeExpression(self.return_type, out);
+    const return_node = (try expr_mod.emitTypeExpression(self.return_type, out)).toOptional();
 
-    const has_clauses = extra_words[2] != none_word or extra_words[3] != none_word or
-        extra_words[4] != none_word or extra_words[5] != none_word;
-    if (!has_clauses and !children.uses_extra) {
-        return out.addNode(.fn_proto_simple, function_token, .{
-            .opt_node_and_opt_node = .{ children.inline_nodes[0], return_node.toOptional() },
+    const has_clauses = !std.mem.allEqual(OptNode, &clauses, .none);
+    const proto_node = if (!has_clauses and !children.uses_extra)
+        try out.addNode(.fn_proto_simple, func_token, .{
+            .opt_node_and_opt_node = .{ children.inline_nodes[0], return_node },
+        })
+    else proto_blk: {
+        var words: [6]u32 = undefined;
+        words[0] = @backingInt(children.range.start);
+        words[1] = if (children.uses_extra)
+            @backingInt(children.range.end)
+        else
+            @backingInt(children.inline_nodes[0]);
+        words[2..6].* = @bitCast(clauses);
+        const slice = words[@intFromBool(!children.uses_extra)..if (has_clauses) 6 else 2];
+        const tag: Ast.Node.Tag = if (has_clauses)
+            (if (children.uses_extra) .fn_proto else .fn_proto_one)
+        else
+            .fn_proto_multi;
+        break :proto_blk try out.addNode(tag, func_token, .{
+            .extra_and_opt_node = .{ try out.addExtra(slice), return_node },
         });
+    };
+
+    if (!is_named) return proto_node;
+    if (self.modifier == .@"extern") {
+        try out.syntax(.semicolon);
+        return proto_node;
     }
-    const extra_slice = extra_words[@intFromBool(!children.uses_extra)..if (has_clauses) 6 else 2];
-    const extra_index = try out.addExtra(extra_slice);
-    const proto_tag: Ast.Node.Tag = if (has_clauses)
-        (if (children.uses_extra) .fn_proto else .fn_proto_one)
-    else
-        .fn_proto_multi;
-    return out.addNode(proto_tag, function_token, .{
-        .extra_and_opt_node = .{ extra_index, return_node.toOptional() },
-    });
+    const body_node = try self.body.emit(out);
+    return out.addNode(.fn_decl, func_token, .{ .node_and_node = .{ proto_node, body_node } });
 }

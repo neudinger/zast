@@ -3,7 +3,7 @@
 //! `Container` models Zig's `container_decl*` and `tagged_union*` AST families
 //! through a single descriptor with `kind` (struct layout/backing type, union
 //! tag form, or enum backing type/exhaustiveness) and an ordered `members` slice
-//! of fields, functions, and `const`/`var` declarations.
+//! of fields, functions, `const`/`var` declarations, and `test` blocks (`.@"test"`).
 //!
 //! ## Ownership
 //!
@@ -15,36 +15,43 @@
 //!
 //! ## Usage
 //!
-//! - `AstContext.emitChecked` / `AstContext.emitDecl` emit `[pub] const name = <type>;`
-//!   and register it at the file root.
-//! - `AstContext.emitType` emits an anonymous container type expression without a
-//!   semicolon or root registration.
+//! - `AstContext.emitChecked` / `AstContext.emitRoot(.decl, ...)` emit
+//!   `[pub] const name = <type>;` and register it at the file root.
+//! - `AstContext.emitChild(.type_expr, ...)` emits an anonymous container type
+//!   expression without a semicolon or root registration.
 //!
-//! Nested types use `Expression.fromType(&nested_container)` inside a `.declaration`
-//! member or field type. Function bodies reuse `Block`, not `Container.members`.
+//! Nested types use `Expression{ .container = &nested_container }` or
+//! `Expression.fromType(&nested_container)` inside a `.declaration` member or
+//! field type. Function bodies reuse `Block`, not `Container.members`.
 //!
 //! ## Validation and errors
 //!
 //! Emission validates the container descriptor via `descriptor_check.container`
-//! before writing any tokens, reporting `ContainerError`:
+//! before writing any tokens, reporting `DescriptorError`:
 //!
 //! - `UnexpectedBackingType`: non-null `backing_type` on a non-`packed` struct.
 //! - `MissingBackingType`: inferred enum with `non_exhaustive = true`, explicit
 //!   field values, or a `_` field.
 //! - `MissingFieldType`: struct or untagged union field with `type_expression == null`.
-//! - `NonContiguousFields`: struct field appearing after a non-field member.
-//! - `InvalidComptimeDeclaration` and `FunctionError`: invalid member declarations
-//!   or method headers/parameters.
+//! - `InvalidFieldQualifier`: `is_comptime` on a non-struct field, or `alignment`
+//!   on an enum field or a field without `type_expression`.
+//! - `NonContiguousFields`: field appearing after a non-field member in any
+//!   `struct`, `union`, or `enum` container.
+//! - `InvalidDeclaration`, `InvalidComptimeDeclaration`, `InvalidFunctionModifier`,
+//!   `UnexpectedFunctionBody`, `MissingParameterName`: invalid member declarations,
+//!   nested `test` blocks, or method headers/parameters.
 //!
 //! ## Example
 //!
-//! Examples assume imports of `AstContext`, `Container`, and `FunctionDeclaration`,
-//! an `allocator`, and a fresh `context` whose `.root` node is reserved.
+//! Examples assume imports of `AstContext`, `Container`, `Expression`, and
+//! `FunctionDeclaration`, an `allocator`, and a fresh context initialized via
+//! `AstContext.init(allocator)`.
 //!
 //! ```zig
+//! const answer_val: Expression = .{ .integer_literal = "84" };
 //! const method: FunctionDeclaration = .{
 //!     .return_type = .{ .identifier = "u32" },
-//!     .body = .{ .statements = &.{.{ .return_value = .{ .integer_literal = "84" } }} },
+//!     .body = .{ .statements = &.{.{ .expression = .{ .@"return" = &answer_val } }} },
 //! };
 //! const reading: Container = .{
 //!     .kind = .{ .@"struct" = .{} },
@@ -61,7 +68,7 @@
 //!         } },
 //!     },
 //! };
-//! try context.emitDecl(allocator, reading, "Reading", .public);
+//! try context.emitChecked(allocator, reading, "Reading", .public);
 //! ```
 //!
 //! ## Expected output
@@ -87,11 +94,10 @@ const Field = @import("Field.zig");
 const FunctionDeclaration = @import("FunctionDeclaration.zig");
 const Ast = std.zig.Ast;
 const Emitter = AstContext.Emitter;
-const Visibility = Declaration.Visibility;
-const Self = @This();
+const TokenTag = std.zig.Token.Tag;
 
-/// Container descriptor validation error set (`errors.ContainerError`).
-pub const Error = errors.ContainerError;
+/// Container descriptor validation error set (`errors.DescriptorError`).
+pub const Error = errors.DescriptorError;
 
 /// Struct header layout. Zig checks whether the selected layout permits each field type.
 pub const Layout = enum {
@@ -143,7 +149,7 @@ pub fn Named(comptime Decl: type) type {
         /// Borrowed declaration description.
         declaration: Decl,
         /// Whether to prefix this member with `pub`, independently of the container.
-        visibility: Visibility = .private,
+        visibility: Declaration.Visibility = .private,
     };
 }
 
@@ -162,12 +168,11 @@ pub const Member = union(enum) {
     pub fn emit(member: Member, out: Emitter) errors.EmitError!Ast.Node.Index {
         return switch (member) {
             .field => |field| field.emit(out),
-            .@"test" => |item| item.emitNode(out),
-            inline .function, .declaration => |bind| bind.declaration.emitNode(
-                out,
-                bind.name,
-                bind.visibility,
-            ),
+            .@"test" => |item| item.emit(out),
+            inline .function, .declaration => |bind| bind.declaration.emit(out, .{
+                .name = bind.name,
+                .visibility = bind.visibility,
+            }),
         };
     }
 };
@@ -176,92 +181,66 @@ pub const Member = union(enum) {
 doc_comment: ?[]const u8 = null,
 /// Container kind (`struct`, `union`, or `enum`) and header options.
 kind: Kind,
-/// Borrowed ordered members. For structs, all `.field` members must be contiguous.
+/// Borrowed ordered members. Across `struct`, `union`, and `enum` containers,
+/// all `.field` members must form one contiguous group.
 members: []const Member = &.{},
 
 /// Emit the anonymous container type expression and return its node index.
 ///
-/// Prefer `AstContext.emitType`. Validates the container descriptor via
-/// `descriptor_check.container` before writing any tokens. No `const Name =`,
-/// semicolon, or root registration is emitted. Allocation or child emission
-/// errors may leave partial output.
-pub fn emitType(self: *const Self, out: Emitter) errors.EmitError!Ast.Node.Index {
+/// Prefer `AstContext.emitChild` with `.type_expr`. Validates the container
+/// descriptor via `descriptor_check.container` before writing any tokens. No
+/// `const Name =`, semicolon, or root registration is emitted. Allocation or
+/// child emission errors may leave partial output.
+pub fn emitType(self: *const @This(), out: Emitter) errors.EmitError!Ast.Node.Index {
     try descriptor_check.container(self.*, descriptor_check.fast_sink);
+    const is_tagged_union = self.kind == .@"union" and
+        (self.kind.@"union" == .inferred or self.kind.@"union" == .backing_type);
+    const non_exhaustive = self.kind == .@"enum" and self.kind.@"enum".non_exhaustive;
     var argument_node: ?Ast.Node.Index = null;
-    var is_tagged_union = false;
-    var non_exhaustive = false;
 
     const main_token = switch (self.kind) {
-        .@"struct" => |info| struct_blk: {
-            if (info.layout == .@"extern") try out.syntax(.keyword_extern);
-            if (info.layout == .@"packed") try out.syntax(.keyword_packed);
-            const struct_token = try out.token(.keyword_struct, null);
+        inline .@"struct", .@"enum" => |info, tag| header_blk: {
+            if (tag == .@"struct" and info.layout != .automatic) try out.syntax(
+                if (info.layout == .@"extern") .keyword_extern else .keyword_packed,
+            );
+            const keyword = try out.token(@field(TokenTag, "keyword_" ++ @tagName(tag)), null);
             argument_node = (try expr_mod.emitOpt(out, info.backing_type, .{
                 .prefix = &.{.l_paren},
                 .suffix = &.{.r_paren},
-                .min_prec = .type_prefix,
             })).unwrap();
-            break :struct_blk struct_token;
+            break :header_blk keyword;
         },
         .@"union" => |tag| union_blk: {
-            const union_token = try out.token(.keyword_union, null);
+            const keyword = try out.token(.keyword_union, null);
             switch (tag) {
                 .untagged => {},
-                .inferred => {
-                    try out.syntaxList(&.{ .l_paren, .keyword_enum, .r_paren });
-                    is_tagged_union = true;
-                },
+                .inferred => try out.syntaxList(&.{ .l_paren, .keyword_enum, .r_paren }),
                 .backing_type => |type_expr| {
                     try out.syntaxList(&.{ .l_paren, .keyword_enum, .l_paren });
                     argument_node = try expr_mod.emit(type_expr, out);
                     try out.syntaxList(&.{ .r_paren, .r_paren });
-                    is_tagged_union = true;
                 },
                 .enum_type => |type_expr| {
+                    const grouped = type_expr == .type_description or
+                        type_expr == .container or type_expr == .function_type;
                     try out.syntax(.l_paren);
-                    const needs_parens = type_expr == .type_description or
-                        type_expr == .container or
-                        type_expr == .function_type;
-                    const arg = if (needs_parens)
-                        Expression{ .grouped = &type_expr }
-                    else
-                        type_expr;
-                    argument_node = try expr_mod.emit(arg, out);
+                    argument_node = try expr_mod.emitGroupedIf(type_expr, out, grouped);
                     try out.syntax(.r_paren);
                 },
             }
-            break :union_blk union_token;
-        },
-        .@"enum" => |info| enum_blk: {
-            const enum_token = try out.token(.keyword_enum, null);
-            argument_node = (try expr_mod.emitOpt(out, info.backing_type, .{
-                .prefix = &.{.l_paren},
-                .suffix = &.{.r_paren},
-                .min_prec = .type_prefix,
-            })).unwrap();
-            non_exhaustive = info.non_exhaustive;
-            break :enum_blk enum_token;
+            break :union_blk keyword;
         },
     };
 
     const member_count = self.members.len + @intFromBool(non_exhaustive);
-    const trailing_separator = non_exhaustive or (self.members.len != 0 and
-        switch (self.members[self.members.len - 1]) {
-            .field, .declaration => true,
-            .@"test" => false,
-            .function => |func| func.declaration.modifier == .@"extern",
-        });
-    const trailing_offset: usize = @intFromBool(trailing_separator);
     var children = try ChildNodes.init(out, member_count, 0);
 
     try out.syntax(.l_brace);
     try out.docComment(.container_doc_comment, self.doc_comment);
-    for (self.members) |member| {
-        children.appendAssumeCapacity(out, try member.emit(out));
-    }
-    if (non_exhaustive) {
-        children.appendAssumeCapacity(out, try (Field{ .name = "_" }).emit(out));
-    }
+    for (self.members) |member| children.appendAssumeCapacity(out, try member.emit(out));
+    if (non_exhaustive) children.appendAssumeCapacity(out, try (Field{ .name = "_" }).emit(out));
+    const last = out.lastTokenTag();
+    const trailing: usize = @intFromBool(last == .comma or last == .semicolon);
     try out.syntax(.r_brace);
 
     const family: [5]Ast.Node.Tag = if (is_tagged_union) .{
@@ -272,18 +251,8 @@ pub fn emitType(self: *const Self, out: Emitter) errors.EmitError!Ast.Node.Index
         .container_decl_arg_trailing, .container_decl_two,
     };
 
-    if (argument_node == null and member_count == 0) {
-        return out.addNode(family[4], main_token, .{
-            .opt_node_and_opt_node = .{ .none, .none },
-        });
-    }
-    if (argument_node) |arg| {
-        const range_index = try children.appendRange(out);
-        return out.addNode(family[2 + trailing_offset], main_token, .{
-            .node_and_extra = .{ arg, range_index },
-        });
-    }
-    return out.addNode(family[trailing_offset], main_token, .{
-        .extra_range = children.range,
+    if (argument_node) |arg| return out.addNode(family[2 + trailing], main_token, .{
+        .node_and_extra = .{ arg, try children.appendRange(out) },
     });
+    return children.finish(out, main_token, family[4], family[trailing], .direct);
 }

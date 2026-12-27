@@ -2,10 +2,11 @@
 //!
 //! Used for function bodies and nested scopes; `Container` handles type members.
 //! No allocator is stored and no deinit is needed on the description itself.
-//! The supported statements are the `Block.Statement` variants defined below,
-//! including control-flow statements (`if`, `for`, `inline for`, `while`,
-//! `inline while`, `switch`), `comptime`, `defer`, `errdefer`, compound
-//! assignments, labeled blocks, and labeled `break`/`continue`.
+//! The supported statements are the 9 `Block.Statement` variants defined below,
+//! covering expressions (including `return`, `break`, `continue`, nested blocks,
+//! and `[label:] switch`), local declarations, plain and compound assignments,
+//! control-flow statements (`if`, `[label:] [inline] for`, `[label:] [inline] while`),
+//! `comptime`, `defer`, and `errdefer`.
 //!
 //! ## Ownership and errors
 //!
@@ -19,22 +20,24 @@
 //! ## Usage
 //!
 //! Import this struct with `const Block = @import("zast").Block;`.
-//! Examples assume `AstContext = @import("zast").AstContext`, an `allocator`, and
-//! `var context: AstContext = .{};` with node zero reserved as `.root`.
+//! Examples assume `AstContext = @import("zast").AstContext`,
+//! `Expression = @import("zast").Expression`, an `allocator`, and a context
+//! initialized with `AstContext.init(allocator)`.
 //! `AstContext` contains a complete example of finalizing and rendering it.
 //!
 //! ## Example
 //!
 //! ```zig
+//! const answer_ident: Expression = .{ .identifier = "answer" };
 //! const statements = [_]Block.Statement{
 //!     .{ .declaration = .{
 //!         .name = "answer",
 //!         .declaration = .{ .value = .{ .integer_literal = "42" } },
 //!     } },
-//!     .{ .return_value = .{ .identifier = "answer" } },
+//!     .{ .expression = .{ .@"return" = &answer_ident } },
 //! };
 //! const body: Block = .{ .statements = &statements };
-//! const body_node = try context.emitNode(allocator, body);
+//! const body_node = try context.emitChild(allocator, .node, body);
 //! // Attach body_node to a function declaration.
 //! ```
 //!
@@ -58,15 +61,11 @@ const Declaration = @import("Declaration.zig");
 const descriptor_check = @import("descriptor_check.zig");
 const expr_mod = @import("Expression.zig");
 const Expression = expr_mod.Expression;
-const emitJump = expr_mod.emitJump;
-/// Standard AST node and token definitions used by this emitter.
-const Ast = std.zig.Ast;
+const EmitError = errors.EmitError;
 const Emitter = AstContext.Emitter;
-const NodeIndex = Ast.Node.Index;
-const NodeTag = Ast.Node.Tag;
+const NodeIndex = std.zig.Ast.Node.Index;
+const NodeTag = std.zig.Ast.Node.Tag;
 const TokenTag = std.zig.Token.Tag;
-/// This file is the component struct; descriptions own no allocations.
-const Self = @This();
 
 /// Compound assignment operator (`+=`, `-%=`, `|=`, etc.) for `Assignment`.
 ///
@@ -110,11 +109,13 @@ pub const CompoundAssignOperator = enum {
 
     fn tags(operator: CompoundAssignOperator) struct { TokenTag, NodeTag } {
         return switch (operator) {
-            inline else => |tag| .{
-                comptime @field(TokenTag, @tagName(expr_mod.binaryTokenTag(
-                    @field(Expression.BinaryOperator, @tagName(tag)),
-                )) ++ "_equal"),
-                @field(NodeTag, "assign_" ++ @tagName(tag)),
+            inline else => |tag| comptime tags_blk: {
+                const bin_op = @field(Expression.BinaryOperator, @tagName(tag));
+                const tok_name = @tagName(expr_mod.binary_meta[@backingInt(bin_op)][0]) ++ "_equal";
+                break :tags_blk .{
+                    @field(TokenTag, tok_name),
+                    @field(NodeTag, "assign_" ++ @tagName(tag)),
+                };
             },
         };
     }
@@ -142,22 +143,21 @@ pub const Assignment = struct {
     ///
     /// Uses the supplied allocator; allocation, context, and child validation
     /// errors propagate and may leave partial output.
-    pub fn emit(self: Assignment, out: Emitter) errors.EmitError!NodeIndex {
+    pub fn emit(self: Assignment, out: Emitter) EmitError!NodeIndex {
         const group = self.target.precedence().below(.bool_or) or
             expr_mod.startsWithBlockOrSwitch(self.target);
         const target = try expr_mod.emitGroupedIf(self.target, out, group);
-        const tok_tag, const node_tag = if (self.operator) |compound|
-            compound.tags()
-        else
-            .{ TokenTag.equal, NodeTag.assign };
+        const tok_tag, const node_tag = if (self.operator) |compound| compound.tags() else .{
+            TokenTag.equal, NodeTag.assign,
+        };
         const op_tok = try out.token(tok_tag, null);
         const val = try expr_mod.emit(self.value, out);
         return out.addNode(node_tag, op_tok, .{ .node_and_node = .{ target, val } });
     }
 };
 
-/// Optional target label and payload expression for `Expression.@"break"`,
-/// `Expression.@"continue"`, `Block.Statement.@"break"`, and `Block.Statement.@"continue"`.
+/// Optional target label and payload expression for `Expression.@"break"` and
+/// `Expression.@"continue"`.
 pub const Jump = struct {
     /// Optional target block, loop, or switch label without leading `:`.
     label: ?[]const u8 = null,
@@ -165,7 +165,7 @@ pub const Jump = struct {
     value: ?Expression = null,
 };
 
-/// Grammar context controlling semicolon termination for `Statement.emitWithMode`.
+/// Grammar context controlling semicolon termination for `Statement.emit`.
 ///
 /// - `block_statement`: block bodies and `else` branches (`expectStatement`).
 /// - `single_branch`: `defer`, `errdefer`, `comptime`, and unbraced `if`/`for`/`while`
@@ -175,12 +175,21 @@ pub const StatementMode = enum { block_statement, single_branch, unterminated };
 
 /// A borrowed statement description for a `Block`, not a container field.
 ///
-/// Expressions, declarations, assignments, returns, `break`, and `continue`
-/// end with `;`; nested blocks end with `}` without `;`; control-flow
-/// statements (`if`, `for`, `while`) inherit termination from their final branch.
+/// Models Zig's 9 true statement forms: expressions, local declarations,
+/// assignments, `if`, `for`, `while`, `comptime`, `defer`, and `errdefer`.
+/// Value-producing forms that Zig parses as expressions (`return`, `break`,
+/// `continue`, nested `block`, and `[label:] switch`) live on `Expression` and
+/// attach here through `.expression`.
+///
+/// Expressions (except block/switch-ending ones at block level), declarations,
+/// and assignments end with `;`; nested `.block` and `.@"switch"` expressions
+/// end with `}` without `;` in `.block_statement` mode; control-flow statements
+/// (`if`, `for`, `while`) inherit termination from their final branch.
 /// Child descriptions must remain valid until emission finishes and be acyclic.
 pub const Statement = union(enum) {
-    /// An expression used as a statement; Zig must permit its result to be ignored.
+    /// An expression used as a statement (including `return`, `break`, `continue`,
+    /// nested `{ ... }` blocks, and `[label:] switch`); Zig checks whether its
+    /// result may be ignored.
     expression: Expression,
     /// A named local `const`/`var`. Its initializer and annotation reuse `Declaration`.
     declaration: struct {
@@ -198,52 +207,40 @@ pub const Statement = union(enum) {
     /// Example: `.{ .assignment = .{ .target = .{ .identifier = "count" },
     /// .value = .{ .integer_literal = "42" } } }` emits `count = 42;`.
     assignment: Assignment,
-    /// `return expression;`, or `return;` when the payload is null.
-    return_value: ?Expression,
-    /// A borrowed nested statement block. It is not registered as a root member.
-    block: *const Self,
     /// Statement conditional `if (cond) [|val|] then_body [else [|err|] else_body]`.
     @"if": ControlFlow.If,
-    /// Loop `[inline] for (inputs...) |captures...| body [else else_body]`.
+    /// Loop `[label:] [inline] for (inputs...) |captures...| body [else else_body]`.
     @"for": ControlFlow.For,
-    /// Loop `[inline] while (cond) [|val|] [: (cont)] body [else [|err|] else_body]`.
+    /// Loop `[label:] [inline] while (cond) [|val|] [: (cont)] body [else [|err|] else_body]`.
     @"while": ControlFlow.While,
-    /// Statement `[label:] switch (cond) { prongs... }`.
-    @"switch": ControlFlow.Switch,
     /// Compile-time statement `comptime { ... }` or `comptime expr;`.
     @"comptime": ControlFlow.Body,
     /// Scope-exit cleanup `defer { ... }` or `defer expr;` (block-level only).
     @"defer": ControlFlow.Body,
     /// Error-path cleanup `errdefer { ... }` or `errdefer expr;` (block-level only).
     @"errdefer": ControlFlow.Body,
-    /// `break [:label] [value];` targeting an enclosing block, loop, or switch.
-    @"break": Jump,
-    /// `continue [:label] [value];` targeting an enclosing loop or labeled switch.
-    @"continue": Jump,
 
     /// Emit this statement for `mode` and return its node index.
     ///
+    /// Pass `.block_statement` for block bodies and `else` branches, `.single_branch`
+    /// for `defer`/`errdefer`/`comptime` and unbraced single branches, or `.unterminated`
+    /// before `else` and inside `switch` prongs. Performs no name resolution,
+    /// return-type checks, or reachability checks.
+    ///
+    /// ### Errors
+    ///
     /// Rejects statement kinds disallowed outside `.block_statement` with
-    /// `error.InvalidBranchStatement` before writing syntax.
-    pub fn emitWithMode(
-        statement: Statement,
-        out: Emitter,
-        mode: StatementMode,
-    ) errors.EmitError!Ast.Node.Index {
+    /// `error.InvalidBranchStatement` before writing syntax. Allocation, context,
+    /// and child validation errors propagate and may leave partial output.
+    pub fn emit(statement: Statement, out: Emitter, mode: StatementMode) EmitError!NodeIndex {
         const fast = descriptor_check.fast_sink;
         if (mode != .block_statement)
             try descriptor_check.branchStatement(.{ .statement = &statement }, false, fast);
         const node = switch (statement) {
-            .block => |body| return body.emit(out),
-            .declaration => |binding| return binding.declaration.emitLocal(
-                out,
-                binding.name,
-                .private,
-            ),
-            inline .@"if", .@"for", .@"while", .@"switch" => |control| return ControlFlow.emit(
-                control,
-                out,
-            ),
+            .declaration => |bind| {
+                return bind.declaration.emit(out, .{ .name = bind.name, .scope = .local });
+            },
+            inline .@"if", .@"for", .@"while" => |control| return ControlFlow.emit(control, out),
             inline .@"comptime", .@"defer", .@"errdefer" => |body, kind| {
                 try descriptor_check.branchStatement(body, false, fast);
                 const tok = try out.token(@field(TokenTag, "keyword_" ++ @tagName(kind)), null);
@@ -253,37 +250,14 @@ pub const Statement = union(enum) {
             .expression => |expr| expr_blk: {
                 const grouped = expr_mod.needsStatementGrouping(expr);
                 const inner = try expr_mod.emitGroupedIf(expr, out, grouped);
-                const omit_semi = mode == .unterminated or (!grouped and switch (mode) {
-                    .block_statement => expr_mod.endsWithBlock(expr),
-                    .single_branch => expr == .block,
-                    .unterminated => unreachable,
-                });
-                if (omit_semi) return inner;
+                if (!grouped and ((mode == .block_statement and expr_mod.endsWithBlock(expr)) or
+                    (mode == .single_branch and expr == .block))) return inner;
                 break :expr_blk inner;
             },
             .assignment => |payload| try payload.emit(out),
-            .return_value => |val| try emitJump(out, .@"return", null, val),
-            inline .@"break", .@"continue" => |jmp, kind| try emitJump(
-                out,
-                @field(expr_mod.JumpKind, @tagName(kind)),
-                jmp.label,
-                jmp.value,
-            ),
         };
         if (mode != .unterminated) try out.syntax(.semicolon);
         return node;
-    }
-
-    /// Append this statement in `.block_statement` mode and return its node.
-    ///
-    /// Performs no name resolution, return-type checks, or reachability checks.
-    ///
-    /// ### Errors
-    ///
-    /// Allocation, context, and child validation errors propagate and may leave
-    /// partial output.
-    pub fn emit(self: Statement, out: Emitter) errors.EmitError!NodeIndex {
-        return self.emitWithMode(out, .block_statement);
     }
 };
 
@@ -294,9 +268,9 @@ statements: []const Statement = &.{},
 
 /// Emit optional `label:`, braces, and statements, returning a block node without registration.
 ///
-/// Prefer `AstContext.emitNode`. The caller supplies the function prototype,
-/// enclosing statement list, or expression slot and attaches this node there.
-/// A block is not a container member or root declaration.
+/// Prefer `AstContext.emitChild` with `.node`. The caller supplies the function
+/// prototype, enclosing statement list, or expression slot and attaches this node
+/// there. A block is not a container member or root declaration.
 ///
 /// Zero through two statements use inline node slots; longer blocks reserve
 /// a contiguous `extra_data` range before children can grow that buffer.
@@ -305,17 +279,15 @@ statements: []const Statement = &.{},
 /// ### Errors
 ///
 /// Allocation and child type errors propagate and may leave partial output.
-pub fn emit(body: Self, out: Emitter) errors.EmitError!NodeIndex {
+pub fn emit(body: @This(), out: Emitter) EmitError!NodeIndex {
     var children = try ChildNodes.init(out, body.statements.len, 2);
     _ = try out.optLabel(body.label);
     const open = try out.token(.l_brace, null);
-    for (body.statements) |stmt| {
-        children.appendAssumeCapacity(out, try stmt.emit(out));
-    }
-    const semi = body.statements.len != 0 and
-        out.context.tokens.items(.tag)[out.context.tokens.len - 1] == .semicolon;
+    for (body.statements) |stmt|
+        children.appendAssumeCapacity(out, try stmt.emit(out, .block_statement));
+    const semi = out.lastTokenTag() == .semicolon;
     try out.syntax(.r_brace);
     const two: NodeTag = if (semi) .block_two_semicolon else .block_two;
     const multi: NodeTag = if (semi) .block_semicolon else .block;
-    return children.finishDirect(out, open, two, multi);
+    return children.finish(out, open, two, multi, .direct);
 }

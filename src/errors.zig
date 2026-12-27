@@ -1,27 +1,29 @@
 //! Public error domains for `zast`.
 //!
 //! Define all library error sets here and reference them at each failure site.
-//! The `zast` root module re-exports `IndexError`, `ContextError`, `DeclarationError`,
-//! `ContainerError`, `FunctionError`, `ControlFlowError`, `IdentifierError`,
-//! `LiteralError`, `ValidationError`, `DescriptorError`, `EmitError`, and `Error`, while
-//! `AstContext.Error` aliases `ContextError`, `Container.Error` aliases
-//! `ContainerError`, `Declaration.Error` aliases `DeclarationError`,
-//! `ControlFlow.Error` aliases `ControlFlowError`, `Identifier.Error` aliases
+//! The `zast` root module re-exports `IndexError`, `ContextError`,
+//! `DescriptorError`, `IdentifierError`, `LiteralError`, `ValidationError`,
+//! `EmitError`, and `Error`, while `AstContext.Error` aliases `ContextError`,
+//! `Declaration.Error`, `FunctionDeclaration.Error`, `Container.Error`, and
+//! `ControlFlow.Error` alias `DescriptorError`, `Identifier.Error` aliases
 //! `IdentifierError`, `Literal.Error` aliases `LiteralError`, and
 //! `Validation.Error` aliases `ValidationError`.
 //!
-//! Descriptor validation errors (`DeclarationError`, `ContainerError`,
-//! `FunctionError`, `ControlFlowError`) are checked before a
-//! component writes its own syntax, except `FunctionError.ParameterCountMismatch`,
-//! which is reported during emission if the number of emitted typed parameters
-//! differs from the reserved count (leaving partial output).
-//! `Validation` runs full preflight graph checks (`ValidationError`,
-//! `DescriptorError`, `IdentifierError`, `LiteralError`, and `IndexError`) before
-//! any AST mutation occurs. `AstContext.emitChecked` runs preflight before
-//! entering its fail-closed emit guard, leaving `state` and buffers untouched on
-//! readiness or preflight failure and poisoning `state` to `.failed` on
-//! mid-emission failure. Allocating operations can additionally return
-//! `std.mem.Allocator.Error`.
+//! Descriptor validation errors (`DescriptorError`) are checked before a
+//! component writes its own syntax, except
+//! `DescriptorError.ParameterCountMismatch`, which is reported during emission
+//! if the number of emitted typed parameters differs from the reserved count
+//! (leaving partial output). `Validation` runs full preflight graph checks
+//! (`ValidationError`, `DescriptorError`, `IdentifierError`, `LiteralError`,
+//! and `IndexError`) before any AST mutation occurs. Checked `AstContext.emitRoot`
+//! and `AstContext.emitChecked` run preflight before entering their fail-closed
+//! emit guard, leaving `state` and buffers untouched on readiness or preflight
+//! failure and poisoning `state` to `.failed` on mid-emission failure.
+//! Allocating operations can additionally return `std.mem.Allocator.Error`.
+//!
+//! Every library error tag belongs to one of these centralized sets; `src/`
+//! never defines ad-hoc inline `error{...}` literals outside this file, and
+//! test-only errors live exclusively in `tests/`.
 
 const std = @import("std");
 
@@ -33,60 +35,51 @@ pub const IndexError = error{
 
 /// `AstContext` lifecycle, root-node, token-spelling, and buffer-capacity failures.
 pub const ContextError = IndexError || error{
-    /// `emitChecked`, `finishOwned`, or `finish` ran with `nodes.len == 0` (no `.root`).
+    /// Checked `emitRoot`, `emitChecked`, `finishOwned`, or `finish` ran with `nodes.len == 0`.
     MissingRootNode,
     /// Node zero is not `.root`, `.root` was added twice, or `.root` was added as a decl.
     InvalidRootNode,
     /// Operation was called when `state != .building` or after appending a `.eof` token.
     InvalidLifecycle,
-    /// `null` spelling was passed to `token` for a tag whose `lexeme()` is `null`.
+    /// `null` spelling was passed to `Emitter.token` for a tag whose `lexeme()` is `null`.
     MissingTokenSpelling,
     /// Built AST buffers violate a structural invariant (invalid node, token,
     /// `extra_data`, or declaration index, non-monotonic token offsets, stray `.eof`,
-    /// or an unfilled `ChildNodes` sentinel slot).
+    /// empty `multiline_string_literal`, or an unfilled `ChildNodes` sentinel slot).
     InvalidAstInvariant,
 };
 
-/// Declaration descriptor validation failures reported before declaration syntax is emitted.
-pub const DeclarationError = error{
+/// Flat descriptor validation error set across declarations, functions,
+/// containers, and control flow (all 15 structural error tags).
+pub const DescriptorError = error{
     /// `is_comptime = true` was used on a `const` binding or outside a private local `var`.
     InvalidComptimeDeclaration,
     /// A declaration uses an invalid modifier, clause, initializer, local/global qualifier,
     /// doc comment on a local binding, or labeled `test` block.
     InvalidDeclaration,
-};
-
-/// Function descriptor validation and parameter-count consistency errors.
-pub const FunctionError = error{
     /// A named function or method definition contains a parameter with `name == null`.
     MissingParameterName,
     /// A function or function type uses an incompatible modifier or prototype clause:
-    /// `emitType` with `modifier != .none`, `alignment != null`, or `inferred_error_set`;
-    /// `.@"inline"` with `calling_convention != null`; or `.@"extern"` with `inferred_error_set`.
+    /// `emitType` with `doc_comment != null`, `modifier != .none`, `alignment != null`,
+    /// `addrspace != null`, `linksection != null`, or `inferred_error_set`; `.@"inline"`
+    /// with `calling_convention != null`; or `.@"extern"` with `inferred_error_set`.
     InvalidFunctionModifier,
     /// An `extern` function specifies a non-empty or labeled `body`.
     UnexpectedFunctionBody,
     /// The number of emitted typed parameters diverged from the reserved count during emission
     /// (for example, a custom type emitter mutated a later parameter through a mutable alias).
     ParameterCountMismatch,
-};
-
-/// Container descriptor validation failures reported before container syntax is emitted.
-pub const ContainerError = DeclarationError || FunctionError || error{
     /// Explicit enum values or a non-exhaustive `_` require an explicit backing type.
     MissingBackingType,
     /// A struct field or untagged union field has `type_expression == null`.
     MissingFieldType,
-    /// A struct field appeared after a non-field member (declaration or function).
+    /// A container (`struct`, `union`, or `enum`) field appeared after a non-field member
+    /// (declaration, function, or `test`).
     NonContiguousFields,
     /// A struct specifies a non-null `backing_type` when `layout != .@"packed"`.
     UnexpectedBackingType,
     /// A container field uses `comptime` on a non-struct or `align` on an enum or untyped field.
     InvalidFieldQualifier,
-};
-
-/// Control-flow descriptor validation failures reported before control-flow syntax is emitted.
-pub const ControlFlowError = error{
     /// A `for` loop has zero inputs (`inputs.len == 0`).
     EmptyForInputs,
     /// A `for` loop's capture count does not match its input count (`captures.len != inputs.len`).
@@ -111,8 +104,9 @@ pub const IdentifierError = error{
 
 /// Typed literal formatting and single-token validation failures.
 pub const LiteralError = error{
-    /// A number, integer, string, or character literal spelling or value was invalid
-    /// under Zig's literal grammar (for example, `codepoint > 0x10ffff`, bad digits,
+    /// A number, integer, string, character, doc-comment (`///`/`//!`), or `\\` multiline
+    /// string literal spelling or value was invalid under Zig's literal grammar (for example,
+    /// `codepoint > 0x10ffff`, bad digits, control bytes in doc comments or `\\` lines,
     /// or an empty or NUL-containing `extern` library name).
     InvalidLiteral,
 };
@@ -133,10 +127,6 @@ pub const ValidationError = error{
     /// An enum field specifies a non-null `type_expression` (enum fields have no types in Zig).
     UnexpectedEnumFieldType,
 };
-
-/// Combined descriptor validation errors across declaration, container, function,
-/// and control flow.
-pub const DescriptorError = ContainerError || ControlFlowError;
 
 /// Combined error set returned by standard `zast` descriptor emitters, covering
 /// allocation, `AstContext` bounds/lifecycle, and descriptor validation errors.

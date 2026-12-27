@@ -12,16 +12,15 @@ const zast = @import("zast");
 const printDeclaration = @import("support.zig").printDeclaration;
 
 pub fn main(init: std.process.Init) !void {
-    const parameters = [_]zast.FunctionDeclaration.Parameter{
-        .{ .name = "value", .type_spec = .{ .explicit = .{ .identifier = "u32" } } },
-    };
-    const statements = [_]zast.Block.Statement{
-        .{ .return_value = .{ .identifier = "value" } },
-    };
     const declaration: zast.FunctionDeclaration = .{
-        .parameters = &parameters,
+        .parameters = &.{.{
+            .name = "value",
+            .type_spec = .{ .explicit = .{ .identifier = "u32" } },
+        }},
         .return_type = .{ .identifier = "u32" },
-        .body = .{ .statements = &statements },
+        .body = .{ .statements = &.{
+            .{ .expression = .{ .@"return" = &.{ .identifier = "value" } } },
+        } },
     };
     try printDeclaration(init, &declaration, "identity", .public);
 }

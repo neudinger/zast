@@ -7,7 +7,8 @@
 //! Only indexes are retained, so buffer growth cannot invalidate this description.
 //! `AstContext` owns all allocated storage. Tokens, node tags, and the final
 //! `Node.Data` layout remain caller decisions. Callers append every child in order via
-//! `appendAssumeCapacity` before reading `range`, `inline_nodes`, or calling `appendRange`.
+//! `appendAssumeCapacity` before reading `range`, `inline_nodes`, calling `appendRange`,
+//! or finalizing with `finish`.
 //!
 //! This helper is internal and is not exported by `@import("zast")`. Generator
 //! implementations import it as `@import("ChildNodes.zig")`.
@@ -21,7 +22,7 @@
 //! const out = context.emitter(allocator);
 //! var children = try ChildNodes.init(out, 3, 2);
 //! for ([_][]const u8{ "first", "second", "third" }) |name| {
-//!     const node = try context.identifierExpression(allocator, name);
+//!     const node = try out.addNode(.identifier, try out.token(.identifier, name), undefined);
 //!     children.appendAssumeCapacity(out, node);
 //! }
 //! const range_index = try children.appendRange(out);
@@ -61,6 +62,19 @@ len: u32 = 0,
 /// Whether children belong in the reserved `extra_data` range rather than `inline_nodes`.
 uses_extra: bool,
 
+/// `Ast.Node.Data` encoding layout selected when finalizing a `ChildNodes` list.
+pub const Layout = union(enum) {
+    /// Direct child list: `.opt_node_and_opt_node` inline or `.extra_range` out of line.
+    direct,
+    /// Lead node (`node`) followed by child list: `.node_and_node` (when `require_single`
+    /// is `true` and `count != 0`, as required by typed `.array_init_one*`) or
+    /// `.node_and_opt_node` inline, or `.node_and_extra` with `SubRange` out of line.
+    lead: struct { node: Ast.Node.Index, require_single: bool = false },
+    /// Child list followed by a trailing node: `.opt_node_and_node` inline or
+    /// `.extra_and_node` with `SubRange` out of line (used by `switch` prongs).
+    trailing: Ast.Node.Index,
+};
+
 /// Reserve out-of-line slots filled with `Ast.Node.OptionalIndex.none` before child emission.
 ///
 /// `inline_capacity` may be runtime data, as typed and inferred initializers have different inline
@@ -72,21 +86,16 @@ uses_extra: bool,
 /// Returns `error.InvalidLifecycle` if `context.state != .building`, `error.IndexOverflow` if
 /// `extra_data` would exceed `AstContext.max_extra_words`, or `error.OutOfMemory` on allocation
 /// failure. Discard and `deinit` the enclosing context after failure.
-pub fn init(
-    out: AstContext.Emitter,
-    count: usize,
-    inline_capacity: usize,
-) ResultError!Self {
+pub fn init(out: AstContext.Emitter, count: usize, inline_capacity: usize) ResultError!Self {
     std.debug.assert(inline_capacity <= 2);
     if (out.context.state != .building) return error.InvalidLifecycle;
     const uses_extra = count > inline_capacity;
-    const extra_count = if (uses_extra) count else 0;
+    const extra_len = out.context.extra_data.items.len;
     const max_words = AstContext.max_extra_words;
-    const end = try AstContext.checkedEnd(out.context.extra_data.items.len, extra_count, max_words);
-    const start: u32 = @intCast(out.context.extra_data.items.len);
+    const end = try AstContext.checkedEnd(extra_len, if (uses_extra) count else 0, max_words);
     if (uses_extra) try out.context.extra_data.appendNTimes(out.allocator, empty_slot, count);
     return .{
-        .range = .{ .start = @fromBackingInt(start), .end = @fromBackingInt(end) },
+        .range = .{ .start = @fromBackingInt(@intCast(extra_len)), .end = @fromBackingInt(end) },
         .count = @intCast(count),
         .uses_extra = uses_extra,
     };
@@ -98,7 +107,7 @@ pub fn init(
 /// cursor for the same context passed to `init` with its reserved range intact. Asserts
 /// `self.len < self.count` and that `node` does not alias `Ast.Node.OptionalIndex.none`
 /// (via `toOptional()`). Callers must write all `count` children via `appendAssumeCapacity`
-/// before reading `range`, `inline_nodes`, or calling `appendRange`.
+/// before reading `range`, `inline_nodes`, calling `appendRange`, or calling `finish`.
 pub fn appendAssumeCapacity(self: *Self, out: AstContext.Emitter, node: Ast.Node.Index) void {
     std.debug.assert(self.len < self.count);
     const optional_node = node.toOptional();
@@ -117,7 +126,7 @@ pub fn appendAssumeCapacity(self: *Self, out: AstContext.Emitter, node: Ast.Node
 ///
 /// ### Errors
 ///
-/// Delegates to `AstContext.addExtraStruct`, returning `error.InvalidLifecycle` if
+/// Delegates to `AstContext.Emitter.addExtraStruct`, returning `error.InvalidLifecycle` if
 /// `out.context.state != .building`, `error.IndexOverflow` if `extra_data` would exceed
 /// `AstContext.max_extra_words`, or `error.OutOfMemory`.
 pub fn appendRange(self: Self, out: AstContext.Emitter) ResultError!Ast.ExtraIndex {
@@ -141,49 +150,33 @@ pub fn appendCommaSeparated(
     }
 }
 
-/// Finalize a direct child-list node choosing `.opt_node_and_opt_node` vs `.extra_range`.
+/// Finalize a child-list node under `layout`, choosing `inline_tag` when `!uses_extra`
+/// or `extra_tag` when `uses_extra`.
 ///
+/// Appends a `SubRange` record automatically for `.lead` and `.trailing` out-of-line
+/// layouts; `.direct` out-of-line layouts store `.extra_range = self.range` directly.
 /// Asserts every reserved slot was filled via `appendAssumeCapacity`.
-pub fn finishDirect(
+pub fn finish(
     self: Self,
     out: AstContext.Emitter,
     main_token: Ast.TokenIndex,
     inline_tag: Ast.Node.Tag,
     extra_tag: Ast.Node.Tag,
+    layout: Layout,
 ) ResultError!Ast.Node.Index {
     std.debug.assert(self.len == self.count);
-    return if (!self.uses_extra)
-        out.addNode(inline_tag, main_token, .{
-            .opt_node_and_opt_node = .{ self.inline_nodes[0], self.inline_nodes[1] },
-        })
-    else
-        out.addNode(extra_tag, main_token, .{ .extra_range = self.range });
-}
-
-/// Finalize a lead-node + child-list construct choosing inline vs `SubRange` extra data.
-///
-/// When `single_is_required` is `true` and `count == 1`, encodes `.node_and_node` (as
-/// required by typed `.array_init_one*`); otherwise encodes `.node_and_opt_node`. Larger
-/// lists append a `SubRange` and emit `.node_and_extra`. Asserts `self.len == self.count`.
-pub fn finishWithNode(
-    self: Self,
-    emitter: AstContext.Emitter,
-    main_token: Ast.TokenIndex,
-    lead_node: Ast.Node.Index,
-    inline_tag: Ast.Node.Tag,
-    extra_tag: Ast.Node.Tag,
-    comptime single_is_required: bool,
-) ResultError!Ast.Node.Index {
-    std.debug.assert(self.len == self.count);
-    if (!self.uses_extra) {
-        const data: Ast.Node.Data = if (single_is_required and self.count != 0)
-            .{ .node_and_node = .{ lead_node, self.inline_nodes[0].unwrap().? } }
+    const slots = self.inline_nodes;
+    const data: Ast.Node.Data = if (!self.uses_extra) switch (layout) {
+        .direct => .{ .opt_node_and_opt_node = .{ slots[0], slots[1] } },
+        .lead => |lead| if (lead.require_single and self.count != 0)
+            .{ .node_and_node = .{ lead.node, slots[0].unwrap().? } }
         else
-            .{ .node_and_opt_node = .{ lead_node, self.inline_nodes[0] } };
-        return emitter.addNode(inline_tag, main_token, data);
-    }
-    const range_index = try self.appendRange(emitter);
-    return emitter.addNode(extra_tag, main_token, .{
-        .node_and_extra = .{ lead_node, range_index },
-    });
+            .{ .node_and_opt_node = .{ lead.node, slots[0] } },
+        .trailing => |tail| .{ .opt_node_and_node = .{ slots[0], tail } },
+    } else switch (layout) {
+        .direct => .{ .extra_range = self.range },
+        .lead => |lead| .{ .node_and_extra = .{ lead.node, try self.appendRange(out) } },
+        .trailing => |tail| .{ .extra_and_node = .{ try self.appendRange(out), tail } },
+    };
+    return out.addNode(if (self.uses_extra) extra_tag else inline_tag, main_token, data);
 }

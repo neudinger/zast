@@ -22,66 +22,51 @@
 
 const std = @import("std");
 const zast = @import("zast");
-const printDeclaration = @import("support.zig").printDeclaration;
+const support = @import("support.zig");
+const ast = support.ast;
+const Expr = zast.Expression;
+
+inline fn sliceExpr(comptime base: Expr, comptime spec: Expr.Postfix.Slice) Expr {
+    return comptime .{
+        .postfix = .{ .base = ast.ref(base), .operation = .{ .slice = ast.ref(spec) } },
+    };
+}
 
 pub fn main(init: std.process.Init) !void {
-    const byte_type: zast.Expression = .{ .identifier = "u8" };
-    const zero: zast.Expression = .{ .integer_literal = "0" };
-    const one: zast.Expression = .{ .integer_literal = "1" };
-    const two: zast.Expression = .{ .integer_literal = "2" };
-    const byte_ptr: zast.Expression = .{ .pointer_type = .{ .child_type = &byte_type } };
-    const items: zast.Expression = .{ .identifier = "items" };
-    const tail: zast.Expression = .{ .identifier = "tail" };
-    const maybe_out: zast.Expression = .{ .identifier = "maybe_out" };
-    const unwrapped_out: zast.Expression = .{ .unwrap_optional = &maybe_out };
+    const byte_type = ast.ident("u8");
+    const zero = ast.int("0");
+    const one = ast.int("1");
+    const items = ast.ident("items");
+    const unwrapped: Expr = .{ .postfix = .{
+        .base = ast.ref(ast.ident("maybe_out")),
+        .operation = .unwrap_optional,
+    } };
     const inspect: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{ .name = "items", .type_spec = .{ .explicit = .{ .pointer_type = .{
-                .kind = .{ .slice = &zero },
-                .child_type = &byte_type,
-                .is_const = true,
-            } } } },
-            .{ .name = "maybe_out", .type_spec = .{ .explicit = .{
-                .optional_type = &byte_ptr,
-            } } },
+            ast.param("items", ast.sliceOf(byte_type, true, zero)),
+            ast.param("maybe_out", .{ .optional_type = ast.ref(ast.ptr(byte_type, false)) }),
         },
-        .return_type = .{ .pointer_type = .{
-            .kind = .{ .slice = null },
-            .child_type = &byte_type,
-            .is_const = true,
-        } },
+        .return_type = ast.sliceOf(byte_type, true, null),
         .body = .{ .statements = &.{
-            .{ .declaration = .{ .name = "first", .declaration = .{
-                .value = .{ .array_access = .{ .base = &items, .index = &zero } },
-            } } },
-            .{ .declaration = .{ .name = "head", .declaration = .{
-                .value = .{ .slice = .{
-                    .base = &items,
-                    .start = &zero,
-                    .end = &two,
-                    .sentinel = &zero,
-                } },
-            } } },
-            .{ .declaration = .{ .name = "tail", .declaration = .{
-                .value = .{ .slice = .{ .base = &items, .start = &one } },
-            } } },
-            .{ .declaration = .{ .name = "rest", .declaration = .{
-                .value = .{ .slice = .{ .base = &items, .start = &one, .sentinel = &zero } },
-            } } },
-            .{ .assignment = .{
-                .target = .{ .deref = &unwrapped_out },
-                .value = .{ .identifier = "first" },
-            } },
-            .{ .assignment = .{
-                .target = .{ .identifier = "_" },
-                .value = .{ .identifier = "head" },
-            } },
-            .{ .assignment = .{
-                .target = .{ .identifier = "_" },
-                .value = .{ .identifier = "rest" },
-            } },
-            .{ .return_value = .{ .slice = .{ .base = &tail, .start = &zero, .end = &one } } },
+            ast.localVal("first", ast.index(items, zero)),
+            ast.localVal("head", sliceExpr(items, .{
+                .start = ast.ref(zero),
+                .end = ast.ref(ast.int("2")),
+                .sentinel = ast.ref(zero),
+            })),
+            ast.localVal("tail", sliceExpr(items, .{ .start = ast.ref(one) })),
+            ast.localVal("rest", sliceExpr(items, .{
+                .start = ast.ref(one),
+                .sentinel = ast.ref(zero),
+            })),
+            ast.assign(null, ast.deref(unwrapped), ast.ident("first")),
+            ast.assign(null, ast.ident("_"), ast.ident("head")),
+            ast.assign(null, ast.ident("_"), ast.ident("rest")),
+            ast.ret(sliceExpr(ast.ident("tail"), .{
+                .start = ast.ref(zero),
+                .end = ast.ref(one),
+            })),
         } },
     };
-    try printDeclaration(init, &inspect, "inspect", .public);
+    try support.printDeclaration(init, &inspect, "inspect", .public);
 }

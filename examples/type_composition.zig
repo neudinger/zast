@@ -22,51 +22,48 @@
 
 const std = @import("std");
 const zast = @import("zast");
-const printDeclaration = @import("support.zig").printDeclaration;
+const support = @import("support.zig");
+const ast = support.ast;
 
 pub fn main(init: std.process.Init) !void {
     const tags: zast.Container = .{
-        .kind = .{ .@"enum" = .{ .backing_type = .{ .identifier = "u8" } } },
+        .kind = .{ .@"enum" = .{ .backing_type = ast.ident("u8") } },
         .members = &.{
-            .{ .field = .{ .name = "none", .value = .{ .integer_literal = "0" } } },
-            .{ .field = .{ .name = "text", .value = .{ .integer_literal = "1" } } },
+            ast.fieldMem("none", null, ast.int("0")),
+            ast.fieldMem("text", null, ast.int("1")),
         },
     };
-    const options: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{.{ .field = .{
-        .name = "enabled",
-        .type_expression = .{ .identifier = "bool" },
-        .value = .{ .identifier = "false" },
-    } }} };
-    const capacity: zast.Expression = .{ .identifier = "capacity" };
-    const byte_type: zast.Expression = .{ .identifier = "u8" };
-    const storage_type: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{.{ .field = .{
-        .name = "buffer",
-        .type_expression = .{ .array_type = .{ .length = &capacity, .child_type = &byte_type } },
-        .value = .{ .identifier = "undefined" },
-    } }} };
-    const storage: zast.FunctionDeclaration = .{
-        .parameters = &.{.{
-            .name = "capacity",
-            .qualifier = .@"comptime",
-            .type_spec = .{ .explicit = .{ .identifier = "usize" } },
-        }},
-        .return_type = .{ .identifier = "type" },
-        .body = .{ .statements = &.{.{ .return_value = .{ .container = &storage_type } }} },
+    const options: zast.Container = .{
+        .kind = .{ .@"struct" = .{} },
+        .members = &.{ast.fieldMem("enabled", ast.ident("bool"), ast.ident("false"))},
     };
-    const standard_library: zast.Expression = .{ .identifier = "std" };
-    const array_function: zast.Expression = .{ .field_access = .{ .base = &standard_library, .name = "EnumArray" } };
-    const counts: zast.Expression = .{ .call = .{
-        .callee = &array_function,
-        .arguments = &.{ .{ .container = &tags }, .{ .identifier = "u32" } },
-    } };
+    const storage_type: zast.Container = .{
+        .kind = .{ .@"struct" = .{} },
+        .members = &.{ast.fieldMem(
+            "buffer",
+            .{ .array_type = .{
+                .length = ast.ref(ast.ident("capacity")),
+                .child_type = ast.ref(ast.ident("u8")),
+            } },
+            ast.ident("undefined"),
+        )},
+    };
+    const storage: zast.FunctionDeclaration = .{
+        .parameters = &.{ast.qualParam("capacity", .@"comptime", ast.ident("usize"))},
+        .return_type = ast.ident("type"),
+        .body = .{ .statements = &.{ast.retPtr(&.{ .container = &storage_type })} },
+    };
     const generated: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
         .{ .declaration = .{ .name = "std", .declaration = .{ .value = .{ .builtin_call = .{
             .name = "@import",
             .arguments = &.{.{ .string_literal = "\"std\"" }},
         } } } } },
-        .{ .declaration = .{ .name = "Counts", .visibility = .public, .declaration = .{ .value = counts } } },
-        .{ .declaration = .{ .name = "Options", .visibility = .public, .declaration = .{ .value = .{ .container = &options } } } },
+        ast.pubConst("Counts", null, .{ .call = .{
+            .callee = ast.ref(ast.field(ast.ident("std"), "EnumArray")),
+            .arguments = &.{ .{ .container = &tags }, ast.ident("u32") },
+        } }),
+        ast.pubConst("Options", null, .{ .container = &options }),
         .{ .function = .{ .name = "Storage", .visibility = .public, .declaration = &storage } },
     } };
-    try printDeclaration(init, &generated, "Generated", .public);
+    try support.printDeclaration(init, &generated, "Generated", .public);
 }

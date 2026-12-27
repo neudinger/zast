@@ -38,12 +38,14 @@
 
 const std = @import("std");
 const zast = @import("zast");
-const printDeclaration = @import("support.zig").printDeclaration;
+const support = @import("support.zig");
+const ast = support.ast;
+const Bld = support.Bld;
 
 pub fn main(init: std.process.Init) !void {
-    const allocator = init.gpa;
-    var builder = zast.Builder.init(allocator);
+    var builder = zast.Builder.init(init.gpa);
     defer builder.deinit();
+    const bld: Bld = .{ .inner = &builder };
 
     const word_type = try builder.identRaw("u32");
     const size_type = try builder.identRaw("usize");
@@ -51,16 +53,10 @@ pub fn main(init: std.process.Init) !void {
         .error_set = try builder.identRaw("anyerror"),
         .payload_type = word_type,
     });
-    const out_type = try builder.expr(.pointer_type, .{
-        .kind = .single,
-        .child_type = try builder.expr(.array_type, .{
-            .length = try builder.uint(4),
-            .child_type = word_type,
-        }),
-    });
+    const out_type = try bld.ptr(.{ .child_type = try bld.arr(4, word_type) });
 
     const step = try builder.ident("step");
-    const out_deref = try builder.deref(try builder.ident("out"));
+    const out_deref = try bld.derefIdent("out");
     const base = try builder.ident("base");
     const delta = try builder.ident("delta");
     const slot = try builder.ident("slot");
@@ -69,127 +65,99 @@ pub fn main(init: std.process.Init) !void {
     const one = try builder.uint(1);
     const four = try builder.uint(4);
 
-    const size_of_word = try builder.builtinCall("@sizeOf", &.{word_type});
-    const compile_err = try builder.stmt(
-        .expression,
-        try builder.builtinCall("@compileError", &.{try builder.string("expected 32-bit word")}),
-    );
-    const comptime_guard = try builder.stmt(.@"comptime", try builder.bodyBlock(&.{
-        try builder.stmt(.@"if", .{
-            .condition = try builder.binary(.bang_equal, size_of_word, four),
-            .then_body = try builder.bodyStmt(compile_err),
-        }),
-    }));
-
-    const step_block = try builder.expr(.block, .{
+    const size_of_word = try builder.expr(.builtin_call, .{
+        .name = "@sizeOf",
+        .arguments = &.{word_type.*},
+    });
+    const compile_err = try builder.expr(.builtin_call, .{
+        .name = "@compileError",
+        .arguments = &.{(try builder.string("expected 32-bit word")).*},
+    });
+    const comptime_guard = try builder.stmt(.@"comptime", ast.block(&.{ast.ifStmt(
+        try bld.bin(.bang_equal, size_of_word, four),
+        try bld.exprBody(compile_err.*),
+        null,
+    )}));
+    const step_block = try builder.expr(.block, &.{
         .label = "step_blk",
         .statements = &.{
-            try builder.stmtDecl(
-                .constant,
-                "raw",
-                null,
-                try builder.expr(.@"catch", .{
-                    .left = step,
-                    .capture = "err",
-                    .right = try builder.expr(.@"return", try builder.ident("err")),
-                }),
-            ),
-            try builder.stmt(.@"break", .{
+            ast.localVal("raw", .{ .@"catch" = .{
+                .left = step,
+                .capture = "err",
+                .right = try builder.expr(.@"return", try builder.ident("err")),
+            } }),
+            .{ .expression = .{ .@"break" = &.{
                 .label = "step_blk",
-                .value = try builder.binary(.add_wrap, try builder.ident("raw"), one),
-            }),
+                .value = (try bld.bin(.add_wrap, try builder.ident("raw"), one)).*,
+            } } },
         },
     });
-
-    const lane_term = try builder.binary(
-        .add_wrap,
-        delta,
-        try builder.builtinCall("@as", &.{ word_type, try builder.ident("lane") }),
-    );
+    const lane_as_word = try builder.expr(.builtin_call, .{
+        .name = "@as",
+        .arguments = &.{ word_type.*, (try builder.ident("lane")).* },
+    });
     const unrolled = try builder.stmt(.@"for", .{
         .is_inline = true,
-        .inputs = &.{.{ .range = .{ .start = zero, .end = four } }},
+        .inputs = &.{.{ .range = .{ .start = zero.*, .end = four.* } }},
         .captures = &.{.{ .name = "lane" }},
-        .body = try builder.bodyBlock(&.{
-            try builder.stmt(.assignment, .{
-                .operator = .add_wrap,
-                .target = try builder.index(out_deref, slot),
-                .value = lane_term,
-            }),
-            try builder.stmt(.assignment, .{
-                .operator = .add,
-                .target = slot,
-                .value = one,
-            }),
+        .body = ast.block(&.{
+            ast.assign(
+                .add_wrap,
+                (try bld.index(out_deref, slot)).*,
+                (try bld.bin(.add_wrap, delta, lane_as_word)).*,
+            ),
+            ast.assign(.add, slot.*, one.*),
         }),
     });
-
+    const out_lane = (try bld.index(out_deref, lane_index)).*;
     const mask_loop = try builder.stmt(.@"while", .{
-        .condition = try builder.binary(.less_than, lane_index, four),
-        .continue_expression = .{ .assignment = .{
+        .condition = try bld.bin(.less_than, lane_index, four),
+        .continue_expression = &.{ .assignment = .{
             .operator = .add,
-            .target = lane_index,
-            .value = one,
+            .target = lane_index.*,
+            .value = one.*,
         } },
-        .body = try builder.bodyBlock(&.{
-            try builder.stmt(.assignment, .{
-                .operator = .bit_or,
-                .target = try builder.index(out_deref, lane_index),
-                .value = try builder.ident("backup"),
-            }),
-        }),
+        .body = ast.block(&.{ast.assign(.bit_or, out_lane, (try builder.ident("backup")).*)}),
     });
-
-    const eval_opcode = try builder.func(&.{
-        try builder.param("seed", try builder.expr(.optional_type, word_type), .{}),
-        try builder.param("step", err_word, .{}),
-        try builder.param("out", out_type, .{}),
-    }, err_word, &.{
-        comptime_guard,
-        try builder.stmtDecl(
-            .constant,
-            "word_bytes",
-            word_type,
-            try builder.expr(.@"comptime", size_of_word),
-        ),
-        try builder.stmtDecl(
-            .constant,
-            "base",
-            null,
-            try builder.binary(.@"orelse", try builder.ident("seed"), try builder.ident("word_bytes")),
-        ),
-        try builder.stmtDecl(
-            .constant,
-            "backup",
-            null,
-            try builder.expr(.@"catch", .{ .left = step, .right = one }),
-        ),
-        try builder.stmt(.@"defer", try builder.bodyStmt(
-            try builder.stmtAssign(try builder.index(out_deref, try builder.uint(3)), base),
-        )),
-        try builder.stmt(.@"errdefer", try builder.bodyBlock(&.{
-            try builder.stmtAssign(try builder.index(out_deref, zero), zero),
-            try builder.stmtAssign(try builder.index(out_deref, one), zero),
-        })),
-        try builder.stmtDecl(.constant, "delta", null, step_block),
-        try builder.stmt(.declaration, .{
-            .name = "slot",
-            .declaration = .{
+    const out_two = try bld.index(out_deref, try builder.uint(2));
+    const eval_opcode = try builder.create(zast.FunctionDeclaration, .{
+        .parameters = &.{
+            Bld.param("seed", try builder.expr(.optional_type, word_type)),
+            Bld.param("step", err_word),
+            Bld.param("out", out_type),
+        },
+        .return_type = err_word.*,
+        .body = .{ .statements = &.{
+            comptime_guard,
+            ast.local("word_bytes", .{
+                .type_expression = word_type.*,
+                .value = .{ .@"comptime" = size_of_word },
+            }),
+            ast.localVal("base", (try bld.bin(
+                .@"orelse",
+                try builder.ident("seed"),
+                try builder.ident("word_bytes"),
+            )).*),
+            ast.localVal("backup", .{ .@"catch" = .{ .left = step, .right = one } }),
+            .{ .@"defer" = try bld.stmtBody(
+                ast.assign(null, (try bld.index(out_deref, try builder.uint(3))).*, base.*),
+            ) },
+            .{ .@"errdefer" = ast.block(&.{
+                ast.assign(null, (try bld.index(out_deref, zero)).*, zero.*),
+                ast.assign(null, (try bld.index(out_deref, one)).*, zero.*),
+            }) },
+            ast.localVal("delta", step_block.*),
+            ast.local("slot", .{
                 .kind = .variable,
                 .is_comptime = true,
-                .type_expression = size_type,
-                .value = zero,
-            },
-        }),
-        unrolled,
-        try builder.stmtDecl(.variable, "lane_index", size_type, zero),
-        mask_loop,
-        try builder.stmtReturn(try builder.binary(
-            .add_wrap,
-            try builder.binary(.add_wrap, base, delta),
-            try builder.index(out_deref, try builder.uint(2)),
-        )),
-    }, .{});
-
-    try printDeclaration(init, eval_opcode, "evalOpcode", .public);
+                .type_expression = size_type.*,
+                .value = zero.*,
+            }),
+            unrolled,
+            ast.localVar("lane_index", size_type.*, zero.*),
+            mask_loop,
+            ast.retPtr(try bld.bin(.add_wrap, try bld.bin(.add_wrap, base, delta), out_two)),
+        } },
+    });
+    try support.printDeclaration(init, eval_opcode, "evalOpcode", .public);
 }

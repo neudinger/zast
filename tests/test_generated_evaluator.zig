@@ -36,16 +36,12 @@ const Field17 = struct {
 const sentinel: Field17 = .{ .value = 255 };
 
 fn expectedTransition(cur_val: u8, next_val: u8) u8 {
-    const cur_wide: u32 = cur_val;
-    const next_wide: u32 = next_val;
-    const square = (cur_wide * cur_wide) % modulus;
-    return @intCast((next_wide + modulus - square) % modulus);
+    const sqr = (@as(u32, cur_val) * cur_val) % modulus;
+    return @intCast((@as(u32, next_val) + modulus - sqr) % modulus);
 }
 
 fn expectedBit(bit_val: u8) u8 {
-    const bit_wide: u32 = bit_val;
-    const diff = (bit_wide + modulus - 1) % modulus;
-    return @intCast((bit_wide * diff) % modulus);
+    return @intCast((@as(u32, bit_val) * (@as(u32, bit_val) + modulus - 1)) % modulus);
 }
 
 fn evalTransition(first: u8, bits: [8]u8, next_val: u8) [9]Field17 {
@@ -59,12 +55,8 @@ fn evalTransition(first: u8, bits: [8]u8, next_val: u8) [9]Field17 {
 }
 
 const expected_source: [:0]const u8 =
-    \\pub fn evaluateTransition(
-    \\    comptime Field: type,
-    \\    current: *const [9]Field,
-    \\    next: *const [1]Field,
-    \\    constraints: *[9]Field
-    \\) void {
+    \\pub fn evaluateTransition(comptime Field: type, current: *const [9]Field,
+    \\    next: *const [1]Field, constraints: *[9]Field) void {
     \\    const state = current[0];
     \\    const next_value = next[0];
     \\    constraints[0] = Field.sub(next_value, Field.mul(state, state));
@@ -112,16 +104,12 @@ test "evaluateTransition checks all 17 values across every bit position" {
             var bits = [_]u8{ 0, 1, 0, 1, 0, 1, 0, 1 };
             bits[bit_pos] = candidate;
             const constraints = evalTransition(4, bits, 16); // 4^2 mod 17 == 16
-
             try testing.expectEqual(@as(u8, 0), constraints[0].value);
             for (0..8) |slot_pos| {
-                const want = expectedBit(bits[slot_pos]);
-                try testing.expectEqual(want, constraints[slot_pos + 1].value);
-                if (slot_pos == bit_pos) {
-                    try testing.expectEqual(candidate <= 1, constraints[slot_pos + 1].value == 0);
-                } else {
-                    try testing.expectEqual(@as(u8, 0), constraints[slot_pos + 1].value);
-                }
+                const got = constraints[slot_pos + 1].value;
+                try testing.expectEqual(expectedBit(bits[slot_pos]), got);
+                const want_zero = if (slot_pos == bit_pos) candidate <= 1 else true;
+                try testing.expectEqual(want_zero, got == 0);
             }
         }
     }
@@ -129,20 +117,15 @@ test "evaluateTransition checks all 17 values across every bit position" {
 
 test "evaluateTransition handles valid bit patterns and simultaneous multi-slot failures" {
     const valid_patterns = [_][8]u8{
-        .{ 0, 0, 0, 0, 0, 0, 0, 0 },
-        .{ 1, 1, 1, 1, 1, 1, 1, 1 },
-        .{ 0, 1, 0, 1, 0, 1, 0, 1 },
-        .{ 1, 0, 1, 0, 1, 0, 1, 0 },
+        .{ 0, 0, 0, 0, 0, 0, 0, 0 }, .{ 1, 1, 1, 1, 1, 1, 1, 1 },
+        .{ 0, 1, 0, 1, 0, 1, 0, 1 }, .{ 1, 0, 1, 0, 1, 0, 1, 0 },
     };
     for (valid_patterns) |pattern| {
-        const constraints = evalTransition(3, pattern, 9); // 3^2 mod 17 == 9
-        for (constraints) |slot| try testing.expectEqual(@as(u8, 0), slot.value);
+        for (evalTransition(3, pattern, 9)) |slot| try testing.expectEqual(@as(u8, 0), slot.value);
     }
-
     // Simultaneous bad transition (3^2 != 7 mod 17) and multiple non-binary bits.
     const bad_bits = [_]u8{ 2, 0, 5, 1, 16, 0, 9, 1 };
     const constraints = evalTransition(3, bad_bits, 7);
-
     try testing.expectEqual(expectedTransition(3, 7), constraints[0].value);
     try testing.expect(constraints[0].value != 0);
     for (bad_bits, 0..) |bit_val, pos| {
@@ -154,70 +137,50 @@ test "evaluateTransition handles valid bit patterns and simultaneous multi-slot 
 test "evaluateGenericBatch executes compiled anytype reader and slice output accurately" {
     const SliceReader = struct {
         samples: []const Field17,
-
         pub fn get(self: @This(), index: usize) Field17 {
             return self.samples[index];
         }
     };
-
-    // Empty slice leaves no writes and succeeds.
-    const empty_reader: SliceReader = .{ .samples = &.{} };
-    var empty_out = [_]Field17{};
-    generated.evaluateGenericBatch(Field17, empty_reader, &empty_out);
-
-    // Single-element slice exercises the i == 0 value-if branch.
-    const single_samples = [_]Field17{Field17.from(11)};
-    var single_out = [_]Field17{sentinel};
-    generated.evaluateGenericBatch(
-        Field17,
-        SliceReader{ .samples = &single_samples },
-        &single_out,
-    );
-    try testing.expectEqual(@as(u8, 11), single_out[0].value);
-
-    // Multi-element slice exercises both branches and modular wrap-around subtraction.
-    const samples = [_]Field17{
-        Field17.from(5),
-        Field17.from(12),
-        Field17.from(3),
-        Field17.from(3),
-        Field17.from(16),
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "empty", &.{}, &.{} },
+        .{ "single", &.{11}, &.{11} },
+        .{ "multi", &.{ 5, 12, 3, 3, 16 }, &.{ 5, 7, 8, 0, 13 } },
     };
-    var output: [samples.len]Field17 = @splat(sentinel);
-    generated.evaluateGenericBatch(Field17, SliceReader{ .samples = &samples }, &output);
+    for (cases) |case| {
+        errdefer std.debug.print("Generic batch case: {s}\n", .{case[0]});
+        const len = case[1].len;
+        var samples: [5]Field17 = undefined;
+        for (case[1], 0..) |raw, pos| samples[pos] = Field17.from(raw);
+        var output: [5]Field17 = @splat(sentinel);
+        const reader: SliceReader = .{ .samples = samples[0..len] };
+        generated.evaluateGenericBatch(Field17, reader, output[0..len]);
+        for (case[2], output[0..len]) |want, got| try testing.expectEqual(want, got.value);
+        for (output[len..]) |slot| try testing.expectEqual(sentinel, slot);
+    }
+}
 
-    const expected = [_]u8{ 5, 7, 8, 0, 13 };
-    for (expected, output) |want, got| try testing.expectEqual(want, got.value);
+fn renderEval(allocator: std.mem.Allocator) ![]u8 {
+    var owned = try evaluator.buildAst(allocator);
+    defer owned.deinit(allocator);
+    return owned.renderAlloc(allocator);
 }
 
 test "computational evaluator generation is deterministic and passes full AST parity" {
     const allocator = testing.allocator;
-
     var first_owned = try evaluator.buildAst(allocator);
     defer first_owned.deinit(allocator);
     try helpers.expectConstructedAst(allocator, &first_owned.tree, expected_source);
     const first_render = try first_owned.renderAlloc(allocator);
     defer allocator.free(first_render);
-
-    var second_owned = try evaluator.buildAst(allocator);
-    defer second_owned.deinit(allocator);
-    const second_render = try second_owned.renderAlloc(allocator);
+    const second_render = try renderEval(allocator);
     defer allocator.free(second_render);
     try testing.expectEqualStrings(first_render, second_render);
 }
 
-fn renderEvaluatorSweep(backing_allocator: std.mem.Allocator) !void {
-    var allocator_state = testing.FailingAllocator.init(
-        backing_allocator,
-        .{ .resize_fail_index = 0 },
-    );
-    const allocator = allocator_state.allocator();
-    var owned = try evaluator.buildAst(allocator);
-    defer owned.deinit(allocator);
-    const rendered = try owned.renderAlloc(allocator);
-    defer allocator.free(rendered);
+fn renderEvaluatorSweep(allocator: std.mem.Allocator) !void {
+    allocator.free(try renderEval(allocator));
 }
 
 test "computational evaluator generation cleans up on every allocation failure" {
-    try testing.checkAllAllocationFailures(testing.allocator, renderEvaluatorSweep, .{});
+    try helpers.checkAllocationFailures(renderEvaluatorSweep, .{});
 }

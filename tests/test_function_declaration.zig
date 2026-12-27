@@ -1,14 +1,17 @@
-//! Function declarations, anonymous prototypes, methods, and composed bodies.
+//! Function declarations, generic `anytype` signatures, prototypes, methods, and clauses.
 //!
 //! ## Coverage
 //!
 //! - Borrowed parameters, pointer constness, and zero through three parameters.
-//! - Anonymous prototypes, methods, comptime parameters, and composed types.
+//! - Anonymous prototypes, methods, `comptime`/`noalias`/`anytype` parameters, sparse
+//!   `.fn_proto_simple`/`.fn_proto_multi` layouts, and trailing variadic `...` parameters.
 //! - Local declarations, nested blocks, assignments, returns, and `try` precedence.
 //! - AST links, statement ranges, token spellings, and raw-source reparsing.
 //! - Function modifiers (`inline`, `noinline`, `export`, `extern`, `extern "c"`),
-//!   `noalias` parameters, inferred error sets (`!T`), `align`, and `callconv`.
-//! - Parameter/modifier validation, `Builder.func`, and OOM sweeps.
+//!   inferred error sets (`!T`), `align`, `addrspace`, `linksection`, and `callconv`.
+//! - Full 384-case modifier/clause/`!T` matrix verified against Zig `0.17.0` `AstGen`.
+//! - Pre-write validation, diagnostic paths, mid-emission `ParameterCountMismatch`,
+//!   concrete `Builder` construction, compiled `generated_smoke` runtime checks, and OOM sweeps.
 //!
 //! Parsed expectations establish syntax and formatting, not generated-code
 //! compilation. Some fixtures intentionally leave referenced functions unresolved.
@@ -18,53 +21,217 @@
 //! ```sh
 //! zig build test
 //! ```
+
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const zast = @import("zast");
+const generated_smoke = @import("generated_smoke");
+const dsl = @import("dsl.zig");
 const helpers = @import("helpers.zig");
 
-fn expectRendered(description: anytype, name: []const u8, expected_source: [:0]const u8) !void {
-    const allocator = std.testing.allocator;
-    const rendered = try helpers.renderNamedDescription(allocator, description, name, .public);
-    defer allocator.free(rendered);
-    try helpers.expectFormattedSource(allocator, expected_source, rendered);
+const testing = std.testing;
+const Ast = std.zig.Ast;
+const Token = std.zig.Token;
+const AstContext = zast.AstContext;
+const Bld = dsl.Bld;
+const Block = zast.Block;
+const Container = zast.Container;
+const Decl = zast.Declaration;
+const Expr = zast.Expression;
+const FnDecl = zast.FunctionDeclaration;
+const Param = FnDecl.Parameter;
+const Stmt = Block.Statement;
+
+const param = dsl.param;
+const qualParam = dsl.qualParam;
+const anyParam = dsl.anyParam;
+const fnMem = dsl.fnMem;
+const bin = dsl.bin;
+const unr = dsl.unr;
+const field = dsl.field;
+const callExpr = dsl.callExpr;
+const constDecl = dsl.constDecl;
+const setStmt = dsl.setStmt;
+const retStmt = dsl.retStmt;
+const u32_ty = dsl.u32_ty;
+const u8_ty = dsl.u8_ty;
+const bool_ty = dsl.bool_ty;
+const void_ty = dsl.void_ty;
+const type_ty = dsl.type_ty;
+const elem_ty = dsl.ident("Elem");
+const align_16 = dsl.intLit("16");
+const space_generic = dsl.enumLit("generic");
+const section_hot = dsl.strLit("\".text.hot\"");
+const callconv_c = dsl.enumLit("c");
+const callconv_inline = dsl.enumLit("@\"inline\"");
+const elem_array_ptr = dsl.singlePtr(dsl.arrType(dsl.intLit("9"), elem_ty, null), true);
+const elem_slice = dsl.sliceType(elem_ty, false, null);
+const c_str_type = dsl.ptrType(.{
+    .kind = .{ .many = dsl.ref(dsl.zero) },
+    .child_type = dsl.ref(u8_ty),
+    .is_const = true,
+});
+const value_param = [_]Param{param("value", u32_ty)};
+const return_value_body: Block = .{ .statements = &.{retStmt(dsl.ident("value"))} };
+const FunctionType = helpers.AnonTypeEmitter(FnDecl);
+
+const structOf = dsl.structOf;
+
+const ProtoMode = enum { pub_fn, priv_fn, anon, anon_ptr };
+
+fn expectProtoLayout(tree: *const Ast, proto: Ast.Node.Index, tag: Ast.Node.Tag, len: usize) !void {
+    try testing.expectEqual(tag, tree.nodeTag(proto));
+    var buf: [1]Ast.Node.Index = undefined;
+    try testing.expectEqual(len, tree.fullFnProto(&buf, proto).?.ast.params.len);
+}
+
+fn expectProtoParams(
+    tree: *const Ast,
+    proto_node: Ast.Node.Index,
+    tag: Ast.Node.Tag,
+    typed_len: usize,
+    expected_params: []const Param,
+    expected_var_args: bool,
+) !void {
+    try expectProtoLayout(tree, proto_node, tag, typed_len);
+    var buf: [1]Ast.Node.Index = undefined;
+    var iter = tree.fullFnProto(&buf, proto_node).?.iterate(tree);
+    for (expected_params) |expected| {
+        const item = iter.next() orelse return error.TestUnexpectedResult;
+        if (expected.name) |name| {
+            try testing.expectEqualStrings(name, tree.tokenSlice(item.name_token.?));
+        } else try testing.expectEqual(@as(?Ast.TokenIndex, null), item.name_token);
+        const want_qual: ?Token.Tag = switch (expected.qualifier) {
+            .none => null,
+            .@"comptime" => .keyword_comptime,
+            .@"noalias" => .keyword_noalias,
+        };
+        if (want_qual) |qual_tag| {
+            try testing.expectEqual(qual_tag, tree.tokenTag(item.comptime_noalias.?));
+        } else try testing.expectEqual(@as(?Ast.TokenIndex, null), item.comptime_noalias);
+        if (expected.type_spec == .@"anytype") {
+            const any_tok = item.anytype_ellipsis3.?;
+            try testing.expectEqual(Token.Tag.keyword_anytype, tree.tokenTag(any_tok));
+            try testing.expectEqual(@as(?Ast.Node.Index, null), item.type_expr);
+        } else {
+            try testing.expectEqual(@as(?Ast.TokenIndex, null), item.anytype_ellipsis3);
+            try testing.expect(item.type_expr != null);
+        }
+    }
+    if (expected_var_args) {
+        const var_param = iter.next() orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(?Ast.TokenIndex, null), var_param.name_token);
+        try testing.expectEqual(@as(?Ast.TokenIndex, null), var_param.comptime_noalias);
+        try testing.expectEqual(Token.Tag.ellipsis3, tree.tokenTag(var_param.anytype_ellipsis3.?));
+        try testing.expectEqual(@as(?Ast.Node.Index, null), var_param.type_expr);
+    }
+    try testing.expectEqual(@as(?Ast.full.FnProto.Param, null), iter.next());
+}
+
+fn expectProto(
+    mode: ProtoMode,
+    name: []const u8,
+    decl: FnDecl,
+    tag: Ast.Node.Tag,
+    typed_len: usize,
+    expected_source: [:0]const u8,
+) !void {
+    const alloc = testing.allocator;
+    errdefer std.debug.print("proto case ({s}): {s}\n", .{ @tagName(mode), expected_source });
+    const fn_expr = Expr.fromType(&decl);
+    const ptr_spec: Expr.PointerType = .{ .child_type = &fn_expr, .is_const = true };
+    const alias: Decl = .{
+        .value = if (mode == .anon_ptr) .{ .pointer_type = &ptr_spec } else fn_expr,
+    };
+    var owned = switch (mode) {
+        .pub_fn => try helpers.emitOwnedDeclaration(alloc, &decl, name, .public),
+        .priv_fn => try helpers.emitOwnedDeclaration(alloc, &decl, name, .private),
+        .anon, .anon_ptr => try helpers.emitOwnedDeclaration(alloc, alias, name, .public),
+    };
+    defer owned.deinit(alloc);
+    const tree = &owned.tree;
+    const root_decl = tree.rootDecls()[0];
+    const proto_node = switch (mode) {
+        .pub_fn, .priv_fn => proto_blk: {
+            const is_ext = decl.modifier == .@"extern";
+            if (!is_ext) try testing.expectEqual(Ast.Node.Tag.fn_decl, tree.nodeTag(root_decl));
+            break :proto_blk if (is_ext) root_decl else tree.nodeData(root_decl).node_and_node[0];
+        },
+        .anon => helpers.rootInitNode(tree),
+        .anon_ptr => tree.fullPtrType(helpers.rootInitNode(tree)).?.ast.child_type,
+    };
+    try expectProtoParams(tree, proto_node, tag, typed_len, decl.parameters, decl.is_var_args);
+    try helpers.expectConstructedAst(alloc, tree, expected_source);
+}
+
+fn expectNamedHeaderRejected(
+    bad_fn: *const FnDecl,
+    expected_error: anyerror,
+    expected_slot: []const u8,
+    expected_member_path: []const u8,
+) !void {
+    const alloc = testing.allocator;
+    const bad_struct = structOf(&.{fnMem("bad", bad_fn, .private)});
+    const item = .{ .descriptor = bad_fn, .name = "bad", .visibility = Decl.Visibility.public };
+    var raw_ctx = try AstContext.init(alloc);
+    defer raw_ctx.deinit(alloc);
+    try testing.expectError(
+        expected_error,
+        helpers.emitUncheckedDecl(alloc, &raw_ctx, bad_fn, "bad", .public),
+    );
+    try testing.expectError(expected_error, raw_ctx.emitChild(alloc, .member, item));
+    try testing.expectError(
+        expected_error,
+        helpers.emitUncheckedDecl(alloc, &raw_ctx, bad_struct, "Bad", .public),
+    );
+    try testing.expectError(expected_error, raw_ctx.emitChild(alloc, .type_expr, bad_struct));
+    try helpers.expectUntouchedContext(&raw_ctx);
+
+    try helpers.expectRejectedBoth(
+        .{ .function = bad_fn },
+        bad_fn,
+        "bad",
+        expected_error,
+        .invalid_descriptor,
+        expected_slot,
+    );
+    try helpers.expectRejectedBoth(
+        .{ .container = &bad_struct },
+        &bad_struct,
+        "Bad",
+        expected_error,
+        .invalid_descriptor,
+        expected_member_path,
+    );
 }
 
 test "function declaration borrows parameters and supports deferred assignment" {
-    const allocator = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const builder_allocator = arena.allocator();
-    const statements = [_]zast.Block.Statement{.{ .return_value = .{ .identifier = "changed" } }};
-    var parameters: std.ArrayList(zast.FunctionDeclaration.Parameter) = .empty;
-    try parameters.append(builder_allocator, .{
-        .name = "original",
-        .type_spec = .{ .explicit = .{ .identifier = "u32" } },
-    });
-    const fixed_function: zast.FunctionDeclaration = .{
+    const statements = [_]Stmt{retStmt(dsl.ident("changed"))};
+    var parameters: std.ArrayList(Param) = .empty;
+    try parameters.append(arena.allocator(), param("original", u32_ty));
+    const fixed_fn: FnDecl = .{
         .parameters = parameters.items,
-        .return_type = .{ .identifier = "u32" },
+        .return_type = u32_ty,
         .body = .{ .statements = &statements },
     };
-    try std.testing.expect(fixed_function.parameters.ptr == parameters.items.ptr);
+    try testing.expect(fixed_fn.parameters.ptr == parameters.items.ptr);
     parameters.items[0].name = "changed";
-    try expectRendered(&fixed_function, "identity", "pub fn identity(changed: u32) u32 { return changed; }");
+    const expected = "pub fn identity(changed: u32) u32 { return changed; }";
+    try helpers.expectRenderedNamed(&fixed_fn, "identity", .public, expected);
 
-    var mutable_function: zast.FunctionDeclaration = .{
-        .return_type = .{ .identifier = "u32" },
-        .body = .{ .statements = &statements },
-    };
-    mutable_function.parameters = parameters.items;
-    try expectRendered(&mutable_function, "identity", "pub fn identity(changed: u32) u32 { return changed; }");
-    const empty_function: zast.FunctionDeclaration = .{};
-    try expectRendered(&empty_function, "noop", "pub fn noop() void {}");
+    var mutable_fn: FnDecl = .{ .return_type = u32_ty, .body = .{ .statements = &statements } };
+    mutable_fn.parameters = parameters.items;
+    try helpers.expectRenderedNamed(&mutable_fn, "identity", .public, expected);
+    try helpers.expectRenderedNamed(FnDecl{}, "noop", .public, "pub fn noop() void {}");
 }
 
 test "zero through three typed parameters render simple and multi prototypes" {
-    const byte_type: zast.Expression = .{ .identifier = "u8" };
-    const parameters = [_]zast.FunctionDeclaration.Parameter{
-        .{ .name = "_", .type_spec = .{ .explicit = .{ .identifier = "u32" } } },
-        .{ .name = "_", .type_spec = .{ .explicit = .{ .identifier = "bool" } } },
-        .{ .name = "_", .type_spec = .{ .explicit = .{ .pointer_type = .{ .child_type = &byte_type, .is_const = true } } } },
+    const parameters = [_]Param{
+        param("_", u32_ty),
+        param("_", bool_ty),
+        param("_", dsl.singlePtr(u8_ty, true)),
     };
     const expected_sources = [_][:0]const u8{
         "pub fn noop() void {}",
@@ -72,1059 +239,763 @@ test "zero through three typed parameters render simple and multi prototypes" {
         "pub fn noop(_: u32, _: bool) void {}",
         "pub fn noop(_: u32, _: bool, _: *const u8) void {}",
     };
-    for (expected_sources, 0..) |expected_source, parameter_count| {
-        const declaration: zast.FunctionDeclaration = .{ .parameters = parameters[0..parameter_count] };
-        try expectRendered(&declaration, "noop", expected_source);
+    for (expected_sources, 0..) |expected_source, count| {
+        errdefer std.debug.print("param_count={d}\n", .{count});
+        const decl: FnDecl = .{ .parameters = parameters[0..count] };
+        try helpers.expectRenderedNamed(&decl, "noop", .public, expected_source);
     }
 }
 
-test "function return expressions compose with parameters and pointer types" {
-    const value: zast.Expression = .{ .identifier = "value" };
-    const amount: zast.Expression = .{ .identifier = "amount" };
-    const shift_function: zast.FunctionDeclaration = .{
-        .parameters = &.{
-            .{ .name = "value", .type_spec = .{ .explicit = .{ .identifier = "u32" } } },
-            .{ .name = "amount", .type_spec = .{ .explicit = .{ .identifier = "u5" } } },
-        },
-        .return_type = .{ .identifier = "u32" },
-        .body = .{ .statements = &.{.{ .return_value = .{ .binary = .{
-            .operator = .shl,
-            .left = &value,
-            .right = &amount,
-        } } }} },
-    };
-    try expectRendered(&shift_function, "shift", "pub fn shift(value: u32, amount: u5) u32 { return value << amount; }");
+test "function bodies, returns, nested blocks, and generic setters render with parity" {
+    const opt_const_u32 = comptime dsl.optType(dsl.singlePtr(u32_ty, true));
+    const value_ty = comptime dsl.ident("Value");
+    const try_decode = comptime unr(.@"try", callExpr(dsl.ident("decode"), &.{value_ty}));
+    const try_check = comptime unr(.@"try", callExpr(dsl.ident("check"), &.{dsl.ident("result")}));
+    const record_ty = comptime dsl.ident("Record");
+    const field_id = comptime dsl.ident("field");
 
-    const integer_type: zast.Expression = .{ .identifier = "u32" };
-    const pointer_type: zast.Expression = .{ .pointer_type = .{ .child_type = &integer_type, .is_const = true } };
-    const optional_pointer: zast.Expression = .{ .optional_type = &pointer_type };
-    const pointer_function: zast.FunctionDeclaration = .{
-        .parameters = &.{.{ .name = "value", .type_spec = .{ .explicit = optional_pointer } }},
-        .return_type = optional_pointer,
-        .body = .{ .statements = &.{.{ .return_value = value }} },
+    const shl_val = comptime bin(.shl, dsl.ident("value"), dsl.ident("amount"));
+    const shl_base = comptime bin(.shl, dsl.ident("base"), dsl.ident("amount"));
+    const blk_42 = comptime dsl.blockStmt(.{ .statements = &.{retStmt(dsl.intLit("42"))} });
+
+    const cases = [_]struct { []const u8, FnDecl, [:0]const u8 }{
+        .{
+            "shift",
+            .{
+                .parameters = &.{ param("value", u32_ty), param("amount", dsl.ident("u5")) },
+                .return_type = u32_ty,
+                .body = .{ .statements = &.{retStmt(shl_val)} },
+            },
+            "pub fn shift(value: u32, amount: u5) u32 { return value << amount; }",
+        },
+        .{
+            "identity",
+            .{
+                .parameters = &.{param("value", opt_const_u32)},
+                .return_type = opt_const_u32,
+                .body = return_value_body,
+            },
+            "pub fn identity(value: ?*const u32) ?*const u32 { return value; }",
+        },
+        .{
+            "nested",
+            .{
+                .return_type = u32_ty,
+                .body = .{ .statements = &.{
+                    constDecl("base", u32_ty, dsl.one),
+                    constDecl("amount", dsl.ident("u5"), dsl.four),
+                    dsl.blockStmt(.{ .statements = &.{
+                        constDecl("shifted", null, shl_base),
+                        constDecl("copied", null, dsl.ident("shifted")),
+                        retStmt(dsl.ident("copied")),
+                    } }),
+                } },
+            },
+            "pub fn nested() u32 { const base: u32 = 1; const amount: u5 = 4; " ++
+                "{ const shifted = base << amount; const copied = shifted; return copied; } }",
+        },
+        .{
+            "nested",
+            .{ .return_type = u32_ty, .body = .{ .statements = &.{blk_42} } },
+            "pub fn nested() u32 { { return 42; } }",
+        },
+        .{
+            "consume",
+            .{
+                .parameters = &.{param("nothing", void_ty)},
+                .body = .{
+                    .statements = &.{ .{ .expression = dsl.ident("nothing") }, retStmt(null) },
+                },
+            },
+            "pub fn consume(nothing: void) void { nothing; return; }",
+        },
+        .{
+            "read",
+            .{
+                .parameters = &.{qualParam("Value", .@"comptime", type_ty)},
+                .return_type = dsl.errUnion(dsl.ident("anyerror"), value_ty),
+                .body = .{ .statements = &.{
+                    .{ .declaration = .{
+                        .name = "result",
+                        .declaration = .{ .kind = .variable, .value = try_decode },
+                    } },
+                    setStmt(dsl.ident("result"), try_decode),
+                    setStmt(dsl.ident("_"), try_decode),
+                    .{ .expression = try_check },
+                    retStmt(try_decode),
+                } },
+            },
+            "pub fn read(comptime Value: type) anyerror!Value { var result = try decode(Value); " ++
+                "result = try decode(Value); _ = try decode(Value); try check(result); " ++
+                "return try decode(Value); }",
+        },
+        .{
+            "setField",
+            .{
+                .parameters = &.{
+                    qualParam("Record", .@"comptime", type_ty),
+                    param("record", dsl.singlePtr(record_ty, false)),
+                    qualParam("field", .@"comptime", dsl.sliceType(u8_ty, true, null)),
+                    param("value", dsl.builtinCall("@FieldType", &.{ record_ty, field_id })),
+                },
+                .body = .{ .statements = &.{setStmt(
+                    dsl.builtinCall("@field", &.{ dsl.ident("record"), field_id }),
+                    dsl.ident("value"),
+                )} },
+            },
+            "pub fn setField(comptime Record: type, record: *Record, " ++
+                "comptime field: []const u8, value: @FieldType(Record, field)) void { " ++
+                "@field(record, field) = value; }",
+        },
     };
-    try expectRendered(&pointer_function, "identity", "pub fn identity(value: ?*const u32) ?*const u32 { return value; }");
+    for (cases) |case| {
+        errdefer std.debug.print("Function body case: {s}\n", .{case[0]});
+        try helpers.expectRenderedNamed(&case[1], case[0], .public, case[2]);
+    }
 }
 
 test "local declarations remain in their block and longer bodies use a member range" {
-    const statements = [_]zast.Block.Statement{
-        .{ .declaration = .{ .name = "first", .declaration = .{
-            .type_expression = .{ .identifier = "u32" },
-            .value = .{ .integer_literal = "42" },
-        } } },
-        .{ .declaration = .{ .name = "second", .declaration = .{ .value = .{ .identifier = "first" } } } },
-        .{ .declaration = .{ .name = "third", .declaration = .{ .value = .{ .identifier = "second" } } } },
-        .{ .return_value = .{ .identifier = "third" } },
-    };
-    const declaration: zast.FunctionDeclaration = .{ .return_type = .{ .identifier = "u32" }, .body = .{ .statements = &statements } };
-    try expectRendered(&declaration, "answer",
-        \\pub fn answer() u32 {
-        \\    const first: u32 = 42;
-        \\    const second = first;
-        \\    const third = second;
-        \\    return third;
-        \\}
-    );
-
-    var context: zast.AstContext = .{};
-    defer context.deinit(std.testing.allocator);
-    _ = try context.addNode(std.testing.allocator, .root, 0, undefined);
-    try context.emitDecl(std.testing.allocator, declaration, "answer", .private);
-    try std.testing.expectEqual(@as(usize, 1), context.declarations.items.len);
-    try std.testing.expect(std.mem.startsWith(u8, context.source.items, "fn answer"));
-    const terminated = try std.testing.allocator.dupeSentinel(u8, context.source.items, 0);
-    defer std.testing.allocator.free(terminated);
-    var reparsed = try std.zig.Ast.parse(std.testing.allocator, terminated, .{ .mode = .zig });
-    defer reparsed.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 0), reparsed.errors.len);
-    const rendered_raw = try reparsed.renderAlloc(std.testing.allocator);
-    defer std.testing.allocator.free(rendered_raw);
-    const rendered_ast = try helpers.renderNamedDescription(std.testing.allocator, &declaration, "answer", .private);
-    defer std.testing.allocator.free(rendered_ast);
-    try std.testing.expectEqualStrings(rendered_raw, rendered_ast);
-}
-
-test "nested blocks preserve outer ranges and trailing brace variants" {
-    const base: zast.Expression = .{ .identifier = "base" };
-    const amount: zast.Expression = .{ .identifier = "amount" };
-    const nested_body: zast.Block = .{ .statements = &.{
-        .{ .declaration = .{ .name = "shifted", .declaration = .{ .value = .{ .binary = .{
-            .operator = .shl,
-            .left = &base,
-            .right = &amount,
-        } } } } },
-        .{ .declaration = .{ .name = "copied", .declaration = .{ .value = .{ .identifier = "shifted" } } } },
-        .{ .return_value = .{ .identifier = "copied" } },
-    } };
-    const declaration: zast.FunctionDeclaration = .{
-        .return_type = .{ .identifier = "u32" },
+    const alloc = testing.allocator;
+    const decl: FnDecl = .{
+        .return_type = u32_ty,
         .body = .{ .statements = &.{
-            .{ .declaration = .{ .name = "base", .declaration = .{ .type_expression = .{ .identifier = "u32" }, .value = .{ .integer_literal = "1" } } } },
-            .{ .declaration = .{ .name = "amount", .declaration = .{ .type_expression = .{ .identifier = "u5" }, .value = .{ .integer_literal = "4" } } } },
-            .{ .block = &nested_body },
+            constDecl("first", u32_ty, dsl.intLit("42")),
+            constDecl("second", null, dsl.ident("first")),
+            constDecl("third", null, dsl.ident("second")),
+            retStmt(dsl.ident("third")),
         } },
     };
-    try expectRendered(&declaration, "nested",
-        \\pub fn nested() u32 {
-        \\    const base: u32 = 1;
-        \\    const amount: u5 = 4;
-        \\    {
-        \\        const shifted = base << amount;
-        \\        const copied = shifted;
-        \\        return copied;
-        \\    }
-        \\}
+    try helpers.expectRenderedNamed(
+        &decl,
+        "answer",
+        .public,
+        "pub fn answer() u32 { const first: u32 = 42; const second = first; " ++
+            "const third = second; return third; }",
     );
-    const inner: zast.Block = .{ .statements = &.{.{ .return_value = .{ .integer_literal = "42" } }} };
-    const single_block: zast.FunctionDeclaration = .{
-        .return_type = .{ .identifier = "u32" },
-        .body = .{ .statements = &.{.{ .block = &inner }} },
-    };
-    try expectRendered(&single_block, "nested", "pub fn nested() u32 { { return 42; } }");
-}
 
-test "void functions support expression statements and bare returns" {
-    const declaration: zast.FunctionDeclaration = .{
-        .parameters = &.{.{ .name = "nothing", .type_spec = .{ .explicit = .{ .identifier = "void" } } }},
-        .body = .{ .statements = &.{
-            .{ .expression = .{ .identifier = "nothing" } },
-            .{ .return_value = null },
-        } },
-    };
-    try expectRendered(&declaration, "consume", "pub fn consume(nothing: void) void { nothing; return; }");
+    var context: AstContext = .{};
+    defer context.deinit(alloc);
+    _ = try context.emitter(alloc).addNode(.root, 0, undefined);
+    try helpers.emitUncheckedDecl(alloc, &context, decl, "answer", .private);
+    try testing.expectEqual(@as(usize, 1), context.declarations.items.len);
+    try testing.expect(std.mem.startsWith(u8, context.source.items, "fn answer"));
+    var reparsed = try helpers.parseActual(alloc, context.source.items);
+    defer reparsed.deinit(alloc);
+    const rendered_raw = try reparsed.renderAlloc(alloc);
+    defer alloc.free(rendered_raw);
+    const rendered_ast = try helpers.renderNamedDescription(alloc, &decl, "answer", .private);
+    defer alloc.free(rendered_ast);
+    try testing.expectEqualStrings(rendered_raw, rendered_ast);
 }
 
 test "try preserves prefix and suffix precedence inside function returns" {
-    const decode_function: zast.Expression = .{ .identifier = "decode" };
-    const decode_call: zast.Expression = .{ .call = .{ .callee = &decode_function } };
-    const unwrapped: zast.Expression = .{ .unary = .{ .operator = .@"try", .operand = &decode_call } };
-    const shift_amount: zast.Expression = .{ .integer_literal = "1" };
-    const shifted: zast.Expression = .{ .binary = .{
-        .operator = .shl,
-        .left = &decode_call,
-        .right = &shift_amount,
-    } };
-    const member: zast.Expression = .{ .field_access = .{ .base = &decode_call, .name = "value" } };
-    const result_type: zast.Expression = .{ .identifier = "u32" };
-    const error_type: zast.Expression = .{ .identifier = "anyerror" };
-    const cases = [_]struct { expression: zast.Expression, spelling: []const u8 }{
-        .{ .expression = unwrapped, .spelling = "try decode()" },
-        .{ .expression = .{ .field_access = .{ .base = &unwrapped, .name = "value" } }, .spelling = "(try decode()).value" },
-        .{ .expression = .{ .call = .{ .callee = &unwrapped } }, .spelling = "(try decode())()" },
-        .{ .expression = .{ .unary = .{ .operator = .negation, .operand = &unwrapped } }, .spelling = "-try decode()" },
-        .{ .expression = .{ .unary = .{ .operator = .@"try", .operand = &shifted } }, .spelling = "try (decode() << 1)" },
-        .{ .expression = .{ .unary = .{ .operator = .@"try", .operand = &unwrapped } }, .spelling = "try try decode()" },
-        .{ .expression = .{ .unary = .{ .operator = .@"try", .operand = &member } }, .spelling = "try decode().value" },
+    const alloc = testing.allocator;
+    const decode_call = comptime callExpr(dsl.ident("decode"), &.{});
+    const unwrapped = comptime unr(.@"try", decode_call);
+    const cases = [_]struct { Expr, []const u8 }{
+        .{ unwrapped, "try decode()" },
+        .{ field(unwrapped, "value"), "(try decode()).value" },
+        .{ callExpr(unwrapped, &.{}), "(try decode())()" },
+        .{ unr(.negation, unwrapped), "-try decode()" },
+        .{ unr(.@"try", bin(.shl, decode_call, dsl.one)), "try (decode() << 1)" },
+        .{ unr(.@"try", unwrapped), "try try decode()" },
+        .{ unr(.@"try", field(decode_call, "value")), "try decode().value" },
     };
     // Unresolved decode signatures deliberately exercise distinct parse shapes.
     for (cases) |case| {
-        const declaration: zast.FunctionDeclaration = .{
-            .return_type = .{ .error_union_type = .{ .error_set = &error_type, .payload_type = &result_type } },
-            .body = .{ .statements = &.{.{ .return_value = case.expression }} },
+        errdefer std.debug.print("try precedence case: {s}\n", .{case[1]});
+        const decl: FnDecl = .{
+            .return_type = comptime dsl.errUnion(dsl.ident("anyerror"), u32_ty),
+            .body = .{ .statements = &.{.{ .expression = .{ .@"return" = &case[0] } }} },
         };
-        const expected = try std.fmt.allocPrintSentinel(std.testing.allocator, "pub fn read() anyerror!u32 {{ return {s}; }}", .{case.spelling}, 0);
-        defer std.testing.allocator.free(expected);
-        try expectRendered(&declaration, "read", expected);
+        const expected = try std.fmt.allocPrintSentinel(
+            alloc,
+            "pub fn read() anyerror!u32 {{ return {s}; }}",
+            .{case[1]},
+            0,
+        );
+        defer alloc.free(expected);
+        try helpers.expectRenderedNamed(&decl, "read", .public, expected);
     }
 }
 
 test "assignments link target and try nodes in inline and ranged blocks" {
-    const allocator = std.testing.allocator;
-    const builder: zast.Expression = .{ .identifier = "builder" };
-    const decode_function: zast.Expression = .{ .identifier = "decode" };
-    const decode_call: zast.Expression = .{ .call = .{
-        .callee = &decode_function,
-        .arguments = &.{ .{ .identifier = "first" }, .{ .identifier = "second" }, .{ .identifier = "third" } },
-    } };
-    const assignment: zast.Block.Statement = .{ .assignment = .{
-        .target = .{ .field_access = .{ .base = &builder, .name = "force_defaults" } },
-        .value = .{ .unary = .{ .operator = .@"try", .operand = &decode_call } },
-    } };
-    const statements: [3]zast.Block.Statement = @splat(assignment);
-    for (1..4) |statement_count| {
-        var context: zast.AstContext = .{};
-        defer context.deinit(allocator);
-        _ = try context.addNode(allocator, .root, 0, undefined);
-        const declaration: zast.FunctionDeclaration = .{ .body = .{ .statements = statements[0..statement_count] } };
-        try context.emitDecl(allocator, declaration, "write", .public);
-        var tree = try context.finish(allocator);
-        const source = tree.source;
-        defer allocator.free(source);
-        defer tree.deinit(allocator);
+    const alloc = testing.allocator;
+    const decode_call = comptime callExpr(dsl.ident("decode"), &.{
+        dsl.ident("first"),
+        dsl.ident("second"),
+        dsl.ident("third"),
+    });
+    const assignment = setStmt(
+        field(dsl.ident("builder"), "force_defaults"),
+        comptime unr(.@"try", decode_call),
+    );
+    const statements: [3]Stmt = @splat(assignment);
+    for (1..4) |count| {
+        const decl: FnDecl = .{ .body = .{ .statements = statements[0..count] } };
+        var owned = try helpers.emitOwnedDeclaration(alloc, &decl, "write", .public);
+        defer owned.deinit(alloc);
+        const tree = &owned.tree;
         const body_node = tree.nodeData(tree.rootDecls()[0]).node_and_node[1];
-        const expected_tag: std.zig.Ast.Node.Tag = if (statement_count <= 2) .block_two_semicolon else .block_semicolon;
-        try std.testing.expectEqual(expected_tag, tree.nodeTag(body_node));
-        var statement_buffer: [2]std.zig.Ast.Node.Index = undefined;
-        const statement_nodes = tree.blockStatements(&statement_buffer, body_node).?;
-        try std.testing.expectEqual(statement_count, statement_nodes.len);
-        for (statement_nodes) |statement_node| {
-            try std.testing.expectEqual(.assign, tree.nodeTag(statement_node));
-            try std.testing.expectEqual(.equal, tree.tokenTag(tree.nodeMainToken(statement_node)));
-            const target_node, const value_node = tree.nodeData(statement_node).node_and_node;
-            try std.testing.expectEqual(.field_access, tree.nodeTag(target_node));
+        const want_tag: Ast.Node.Tag = if (count <= 2) .block_two_semicolon else .block_semicolon;
+        try testing.expectEqual(want_tag, tree.nodeTag(body_node));
+        var stmt_buf: [2]Ast.Node.Index = undefined;
+        const stmt_nodes = tree.blockStatements(&stmt_buf, body_node).?;
+        try testing.expectEqual(count, stmt_nodes.len);
+        for (stmt_nodes) |stmt_node| {
+            try testing.expectEqual(.assign, tree.nodeTag(stmt_node));
+            try testing.expectEqual(.equal, tree.tokenTag(tree.nodeMainToken(stmt_node)));
+            const target_node, const value_node = tree.nodeData(stmt_node).node_and_node;
+            try testing.expectEqual(.field_access, tree.nodeTag(target_node));
             const base_node, const member_token = tree.nodeData(target_node).node_and_token;
-            try std.testing.expectEqualStrings("builder", tree.tokenSlice(tree.nodeMainToken(base_node)));
-            try std.testing.expectEqualStrings("force_defaults", tree.tokenSlice(member_token));
-            try std.testing.expectEqual(.@"try", tree.nodeTag(value_node));
-            try std.testing.expectEqual(.keyword_try, tree.tokenTag(tree.nodeMainToken(value_node)));
-            const call_node = tree.nodeData(value_node).node;
-            var argument_buffer: [1]std.zig.Ast.Node.Index = undefined;
-            const arguments = tree.fullCall(&argument_buffer, call_node).?.ast.params;
-            try std.testing.expectEqual(@as(usize, 3), arguments.len);
-            for (arguments, [_][]const u8{ "first", "second", "third" }) |argument_node, expected_name| {
-                try std.testing.expectEqualStrings(expected_name, tree.tokenSlice(tree.nodeMainToken(argument_node)));
+            try helpers.expectIdent(tree, base_node, "builder");
+            try testing.expectEqualStrings("force_defaults", tree.tokenSlice(member_token));
+            try testing.expectEqual(.@"try", tree.nodeTag(value_node));
+            try testing.expectEqual(.keyword_try, tree.tokenTag(tree.nodeMainToken(value_node)));
+            var arg_buf: [1]Ast.Node.Index = undefined;
+            const args = tree.fullCall(&arg_buf, tree.nodeData(value_node).node).?.ast.params;
+            try testing.expectEqual(@as(usize, 3), args.len);
+            for (args, [_][]const u8{ "first", "second", "third" }) |arg_node, name| {
+                try helpers.expectIdent(tree, arg_node, name);
             }
-            try std.testing.expectEqual(.semicolon, tree.tokenTag(tree.lastToken(statement_node) + 1));
+            try testing.expectEqual(.semicolon, tree.tokenTag(tree.lastToken(stmt_node) + 1));
         }
-        // Parse raw spellings independently to catch mismatched tokens or links.
-        var parsed = try std.zig.Ast.parse(allocator, source, .{});
-        defer parsed.deinit(allocator);
-        try std.testing.expectEqual(@as(usize, 0), parsed.errors.len);
-        try std.testing.expectEqualSlices(std.zig.Token.Tag, parsed.tokens.items(.tag), tree.tokens.items(.tag));
-        const rendered = try tree.renderAlloc(allocator);
-        defer allocator.free(rendered);
-        try helpers.expectFormattedSource(allocator, source, rendered);
-        try std.testing.expectEqual(@as(usize, 1), tree.rootDecls().len);
+        try helpers.expectConstructedAst(alloc, tree, owned.source);
+        try testing.expectEqual(@as(usize, 1), tree.rootDecls().len);
     }
-}
-
-test "generic functions compose try in declarations assignments statements and returns" {
-    const value_type: zast.Expression = .{ .identifier = "Value" };
-    const error_type: zast.Expression = .{ .identifier = "anyerror" };
-    const decode_call: zast.Expression = .{ .call = .{
-        .callee = &.{ .identifier = "decode" },
-        .arguments = &.{value_type},
-    } };
-    const check_call: zast.Expression = .{ .call = .{
-        .callee = &.{ .identifier = "check" },
-        .arguments = &.{.{ .identifier = "result" }},
-    } };
-    const declaration: zast.FunctionDeclaration = .{
-        .parameters = &.{.{
-            .name = "Value",
-            .qualifier = .@"comptime",
-            .type_spec = .{ .explicit = .{ .identifier = "type" } },
-        }},
-        .return_type = .{ .error_union_type = .{ .error_set = &error_type, .payload_type = &value_type } },
-        .body = .{ .statements = &.{
-            .{ .declaration = .{ .name = "result", .declaration = .{
-                .kind = .variable,
-                .value = .{ .unary = .{ .operator = .@"try", .operand = &decode_call } },
-            } } },
-            .{ .assignment = .{
-                .target = .{ .identifier = "result" },
-                .value = .{ .unary = .{ .operator = .@"try", .operand = &decode_call } },
-            } },
-            .{ .assignment = .{
-                .target = .{ .identifier = "_" },
-                .value = .{ .unary = .{ .operator = .@"try", .operand = &decode_call } },
-            } },
-            .{ .expression = .{ .unary = .{ .operator = .@"try", .operand = &check_call } } },
-            .{ .return_value = .{ .unary = .{ .operator = .@"try", .operand = &decode_call } } },
-        } },
-    };
-    try expectRendered(&declaration, "read",
-        \\pub fn read(comptime Value: type) anyerror!Value {
-        \\    var result = try decode(Value);
-        \\    result = try decode(Value);
-        \\    _ = try decode(Value);
-        \\    try check(result);
-        \\    return try decode(Value);
-        \\}
-    );
-}
-
-test "comptime field names determine later parameter types in setters" {
-    const record_type: zast.Expression = .{ .identifier = "Record" };
-    const byte_type: zast.Expression = .{ .identifier = "u8" };
-    const field_name: zast.Expression = .{ .identifier = "field" };
-    const declaration: zast.FunctionDeclaration = .{
-        .parameters = &.{
-            .{
-                .name = "Record",
-                .qualifier = .@"comptime",
-                .type_spec = .{ .explicit = .{ .identifier = "type" } },
-            },
-            .{
-                .name = "record",
-                .type_spec = .{ .explicit = .{ .pointer_type = .{ .child_type = &record_type } } },
-            },
-            .{
-                .name = "field",
-                .qualifier = .@"comptime",
-                .type_spec = .{ .explicit = .{ .pointer_type = .{
-                    .kind = .{ .slice = null },
-                    .child_type = &byte_type,
-                    .is_const = true,
-                } } },
-            },
-            .{ .name = "value", .type_spec = .{ .explicit = .{ .builtin_call = .{
-                .name = "@FieldType",
-                .arguments = &.{ record_type, field_name },
-            } } } },
-        },
-        .body = .{ .statements = &.{.{ .assignment = .{
-            .target = .{ .builtin_call = .{
-                .name = "@field",
-                .arguments = &.{ .{ .identifier = "record" }, field_name },
-            } },
-            .value = .{ .identifier = "value" },
-        } }} },
-    };
-    try expectRendered(&declaration, "setField",
-        \\pub fn setField(comptime Record: type, record: *Record, comptime field: []const u8, value: @FieldType(Record, field)) void {
-        \\    @field(record, field) = value;
-        \\}
-    );
 }
 
 test "try and assignments propagate child emission errors" {
-    const invalid: zast.Container = .{
-        .kind = .{ .@"enum" = .{ .backing_type = null, .non_exhaustive = true } },
-    };
-    const invalid_expression = zast.Expression.fromType(&invalid);
-    const statements = [_]zast.Block.Statement{
-        .{ .expression = .{ .unary = .{ .operator = .@"try", .operand = &invalid_expression } } },
-        .{ .assignment = .{ .target = invalid_expression, .value = .{ .integer_literal = "0" } } },
+    const alloc = testing.allocator;
+    const invalid: Container = .{ .kind = .{ .@"enum" = .{ .non_exhaustive = true } } };
+    const invalid_expr = Expr.fromType(&invalid);
+    const statements = [_]Stmt{
+        .{ .expression = .{ .unary = .{ .operator = .@"try", .operand = &invalid_expr } } },
+        .{ .assignment = .{ .target = invalid_expr, .value = dsl.zero } },
         .{ .assignment = .{
-            .target = .{ .identifier = "result" },
-            .value = .{ .unary = .{ .operator = .@"try", .operand = &invalid_expression } },
+            .target = dsl.ident("result"),
+            .value = .{ .unary = .{ .operator = .@"try", .operand = &invalid_expr } },
         } },
     };
-    for (statements) |statement| {
-        var context: zast.AstContext = .{};
-        defer context.deinit(std.testing.allocator);
-        _ = try context.addNode(std.testing.allocator, .root, 0, undefined);
-        try std.testing.expectError(error.MissingBackingType, context.emitNode(std.testing.allocator, statement));
-        try std.testing.expectEqual(@as(usize, 0), context.declarations.items.len);
+    for (statements) |stmt| {
+        var context = try AstContext.init(alloc);
+        defer context.deinit(alloc);
+        try testing.expectError(error.MissingBackingType, context.emitChild(alloc, .node, stmt));
+        try testing.expectEqual(@as(usize, 0), context.declarations.items.len);
     }
 }
 
-const FunctionType = struct {
-    declaration: *const zast.FunctionDeclaration,
-
-    pub fn emit(description: FunctionType, allocator: std.mem.Allocator, context: *zast.AstContext, name: []const u8, visibility: zast.Declaration.Visibility) !void {
-        if (visibility == .public) _ = try context.token(allocator, .keyword_pub, null);
-        const declaration_token = try context.token(allocator, .keyword_const, null);
-        _ = try context.token(allocator, .identifier, name);
-        _ = try context.token(allocator, .equal, null);
-        const type_node = try context.emitType(allocator, description.declaration);
-        try std.testing.expectEqual(@as(usize, 0), context.declarations.items.len);
-        _ = try context.token(allocator, .semicolon, null);
-        const declaration_node = try context.addNode(allocator, .simple_var_decl, declaration_token, .{
-            .opt_node_and_opt_node = .{ .none, type_node.toOptional() },
-        });
-        try context.declarations.append(allocator, @backingInt(declaration_node));
-    }
-};
-
-test "emitType embeds anonymous prototypes with named or unnamed parameters" {
-    const unnamed: zast.FunctionDeclaration = .{
-        .parameters = &.{
-            .{ .type_spec = .{ .explicit = .{ .identifier = "u32" } } },
-            .{ .type_spec = .{ .explicit = .{ .identifier = "bool" } } },
-        },
-        .return_type = .{ .identifier = "u32" },
+test "emitType embeds anonymous prototypes and struct methods share extra data" {
+    const unnamed: FnDecl = .{
+        .parameters = &.{ param(null, u32_ty), param(null, bool_ty) },
+        .return_type = u32_ty,
     };
-    try expectRendered(FunctionType{ .declaration = &unnamed }, "Callback", "pub const Callback = fn (u32, bool) u32;");
-    const named: zast.FunctionDeclaration = .{
-        .parameters = &.{.{ .name = "value", .type_spec = .{ .explicit = .{ .identifier = "u32" } } }},
-        .return_type = .{ .identifier = "u32" },
-    };
-    try expectRendered(FunctionType{ .declaration = &named }, "Callback", "pub const Callback = fn (value: u32) u32;");
-}
+    try helpers.expectRenderedNamed(
+        FunctionType{ .declaration = &unnamed },
+        "Callback",
+        .public,
+        "pub const Callback = fn (u32, bool) u32;",
+    );
+    const named: FnDecl = .{ .parameters = &value_param, .return_type = u32_ty };
+    try helpers.expectRenderedNamed(
+        FunctionType{ .declaration = &named },
+        "Callback",
+        .public,
+        "pub const Callback = fn (value: u32) u32;",
+    );
 
-test "emitNode embeds a method whose prototype and body both use extra data" {
-    const reading_type: zast.Expression = .{ .identifier = "Reading" };
-    const receiver: zast.Expression = .{ .identifier = "self" };
-    const field_value: zast.Expression = .{ .field_access = .{ .base = &receiver, .name = "answer" } };
-    const amount: zast.Expression = .{ .identifier = "amount" };
-    const declaration: zast.FunctionDeclaration = .{
+    const shifted_ans = comptime bin(.shl, field(dsl.ident("self"), "answer"), dsl.ident("amount"));
+    const method: FnDecl = .{
         .parameters = &.{
-            .{
-                .name = "self",
-                .type_spec = .{ .explicit = .{ .pointer_type = .{ .child_type = &reading_type, .is_const = true } } },
-            },
-            .{ .name = "amount", .type_spec = .{ .explicit = .{ .identifier = "u5" } } },
+            param("self", dsl.singlePtr(dsl.ident("Reading"), true)),
+            param("amount", dsl.ident("u5")),
         },
-        .return_type = .{ .identifier = "u32" },
+        .return_type = u32_ty,
         .body = .{ .statements = &.{
-            .{ .declaration = .{ .name = "shifted", .declaration = .{ .value = .{ .binary = .{
-                .operator = .shl,
-                .left = &field_value,
-                .right = &amount,
-            } } } } },
-            .{ .declaration = .{ .name = "result", .declaration = .{ .value = .{ .identifier = "shifted" } } } },
-            .{ .return_value = .{ .identifier = "result" } },
+            constDecl("shifted", null, shifted_ans),
+            constDecl("result", null, dsl.ident("shifted")),
+            retStmt(dsl.ident("result")),
         } },
     };
-    const structure: zast.Container = .{
-        .kind = .{ .@"struct" = .{} },
-        .members = &.{
-            .{ .field = .{
-                .name = "answer",
-                .type_expression = .{ .identifier = "u32" },
-                .value = .{ .integer_literal = "65" },
-            } },
-            .{ .function = .{ .name = "read", .declaration = &declaration, .visibility = .public } },
-        },
-    };
-    try expectRendered(&structure, "Reading",
-        \\pub const Reading = struct {
-        \\    answer: u32 = 65,
-        \\    pub fn read(self: *const Reading, amount: u5) u32 {
-        \\        const shifted = self.answer << amount;
-        \\        const result = shifted;
-        \\        return result;
-        \\    }
-        \\};
+    const structure = structOf(&.{
+        dsl.fieldMem("answer", u32_ty, dsl.intLit("65")),
+        fnMem("read", &method, .public),
+    });
+    try helpers.expectRenderedNamed(
+        &structure,
+        "Reading",
+        .public,
+        "pub const Reading = struct { answer: u32 = 65, " ++
+            "pub fn read(self: *const Reading, amount: u5) u32 { " ++
+            "const shifted = self.answer << amount; const result = shifted; return result; } };",
     );
 }
 
-test "missing definition parameter names are rejected before any AST writes" {
-    const allocator = std.testing.allocator;
-    var parameters = [_]zast.FunctionDeclaration.Parameter{.{
-        .name = "value",
-        .type_spec = .{ .explicit = .{ .identifier = "u32" } },
-    }};
-    const declaration: zast.FunctionDeclaration = .{ .parameters = &parameters };
-    parameters[0].name = null;
-    var context: zast.AstContext = .{};
-    defer context.deinit(allocator);
-    _ = try context.addNode(allocator, .root, 0, undefined);
-    try std.testing.expectError(error.MissingParameterName, context.emitMember(allocator, declaration, "invalid", .public));
-    try std.testing.expectError(error.MissingParameterName, context.emitDecl(allocator, declaration, "invalid", .public));
-    try std.testing.expectEqual(@as(usize, 1), context.nodes.len);
-    try std.testing.expectEqual(@as(usize, 0), context.tokens.len);
-    try std.testing.expectEqual(@as(usize, 0), context.source.items.len);
-    try std.testing.expectEqual(@as(usize, 0), context.extra_data.items.len);
-    try std.testing.expectEqual(@as(usize, 0), context.declarations.items.len);
+test "anytype parameters emit sparse fn_proto layouts matching Zig 0.17.0 parser" {
+    const cases = [_]struct { FnDecl, Ast.Node.Tag, usize, [:0]const u8 }{
+        .{
+            .{ .parameters = &.{anyParam("value", .none)} },
+            .fn_proto_simple,
+            0,
+            "pub fn run(value: anytype) void {}",
+        },
+        .{
+            .{ .parameters = &.{ anyParam("first", .none), anyParam("second", .none) } },
+            .fn_proto_simple,
+            0,
+            "pub fn run(first: anytype, second: anytype) void {}",
+        },
+        .{
+            .{ .parameters = &.{anyParam("value", .@"comptime")} },
+            .fn_proto_simple,
+            0,
+            "pub fn run(comptime value: anytype) void {}",
+        },
+        .{
+            .{
+                .parameters = &.{
+                    qualParam("Elem", .@"comptime", type_ty),
+                    anyParam("trace", .none),
+                    anyParam("out", .none),
+                },
+                .return_type = elem_ty,
+            },
+            .fn_proto_simple,
+            1,
+            "pub fn run(comptime Elem: type, trace: anytype, out: anytype) Elem {}",
+        },
+        .{
+            .{ .parameters = &.{
+                anyParam("first", .none),
+                param("count", u32_ty),
+                anyParam("third", .none),
+                param("flag", bool_ty),
+            } },
+            .fn_proto_multi,
+            2,
+            "pub fn run(first: anytype, count: u32, third: anytype, flag: bool) void {}",
+        },
+        .{
+            .{
+                .parameters = &.{
+                    qualParam("Elem", .@"comptime", type_ty),
+                    param("items", elem_array_ptr),
+                    anyParam("collector", .none),
+                    param("out", elem_slice),
+                },
+                .return_type = elem_ty,
+            },
+            .fn_proto_multi,
+            3,
+            "pub fn run(comptime Elem: type, items: *const [9]Elem, " ++
+                "collector: anytype, out: []Elem) Elem {}",
+        },
+    };
+    for (cases) |case| try expectProto(.pub_fn, "run", case[0], case[1], case[2], case[3]);
 }
 
-fn allocationScenario(backing_allocator: std.mem.Allocator) !void {
-    // Force growing buffers to relocate while parent child ranges are live.
-    var allocator_state = std.testing.FailingAllocator.init(backing_allocator, .{ .resize_fail_index = 0 });
-    const allocator = allocator_state.allocator();
-    const parameters = [_]zast.FunctionDeclaration.Parameter{
-        .{ .name = "value", .type_spec = .{ .explicit = .{ .identifier = "u32" } } },
-        .{ .name = "_", .qualifier = .@"comptime", .type_spec = .{ .explicit = .{ .identifier = "bool" } } },
-        .{ .name = "_", .type_spec = .{ .explicit = .{ .identifier = "void" } } },
+test "emitType, nested prototypes, and struct methods preserve sparse anytype layouts" {
+    const anon_cases = [_]struct { []const Param, Ast.Node.Tag, usize, [:0]const u8 }{
+        .{ &.{anyParam(null, .none)}, .fn_proto_simple, 0, "pub const Proto = fn (anytype) void;" },
+        .{
+            &.{anyParam(null, .@"comptime")},
+            .fn_proto_simple,
+            0,
+            "pub const Proto = fn (comptime anytype) void;",
+        },
+        .{
+            &.{ anyParam(null, .none), param(null, u32_ty) },
+            .fn_proto_simple,
+            1,
+            "pub const Proto = fn (anytype, u32) void;",
+        },
+        .{
+            &.{
+                anyParam("first", .none),
+                param(null, u32_ty),
+                anyParam("second", .@"comptime"),
+                param(null, bool_ty),
+            },
+            .fn_proto_multi,
+            2,
+            "pub const Proto = fn (first: anytype, u32, comptime second: anytype, bool) void;",
+        },
     };
-    const decode_call: zast.Expression = .{ .call = .{
-        .callee = &.{ .identifier = "decode" },
-        .arguments = &.{ .{ .identifier = "value" }, .{ .integer_literal = "0" }, .{ .integer_literal = "1" } },
+    for (anon_cases) |case| {
+        try expectProto(.anon, "Proto", .{ .parameters = case[0] }, case[1], case[2], case[3]);
+    }
+
+    // Nested multi-parameter function type inside a multi-parameter function with anytype.
+    const inner_sig: FnDecl = .{ .parameters = &.{ param(null, u32_ty), param(null, bool_ty) } };
+    const nested_decl: FnDecl = .{ .parameters = &.{
+        param("callback", Expr.fromType(&inner_sig)),
+        anyParam("ctx", .none),
+        param("out", elem_slice),
     } };
-    const inner: zast.Block = .{ .statements = &.{
-        .{ .declaration = .{ .name = "first", .declaration = .{ .kind = .variable, .value = .{ .identifier = "value" } } } },
-        .{ .assignment = .{
-            .target = .{ .identifier = "first" },
-            .value = .{ .unary = .{ .operator = .@"try", .operand = &decode_call } },
+    try expectProto(
+        .pub_fn,
+        "run",
+        nested_decl,
+        .fn_proto_multi,
+        2,
+        "pub fn run(callback: fn (u32, bool) void, ctx: anytype, out: []Elem) void {}",
+    );
+
+    // Struct methods compose anytype parameters with explicit self receivers.
+    const method: FnDecl = .{
+        .parameters = &.{
+            param("self", dsl.singlePtr(dsl.ident("Runner"), true)),
+            anyParam("input", .none),
+        },
+        .body = .{ .statements = &.{
+            setStmt(dsl.ident("_"), dsl.ident("self")),
+            setStmt(dsl.ident("_"), dsl.ident("input")),
         } },
-        .{ .declaration = .{ .name = "second", .declaration = .{ .value = .{ .identifier = "first" } } } },
-        .{ .return_value = .{ .identifier = "second" } },
-    } };
-    const declaration: zast.FunctionDeclaration = .{
-        .parameters = &parameters,
-        .return_type = .{ .identifier = "u32" },
-        .body = .{ .statements = &.{.{ .block = &inner }} },
     };
-    const rendered = try helpers.renderNamedDescription(allocator, &declaration, "identity", .public);
-    defer allocator.free(rendered);
-    const rendered_type = try helpers.renderNamedDescription(allocator, FunctionType{ .declaration = &declaration }, "Callback", .public);
-    defer allocator.free(rendered_type);
-}
-
-test "function and block emission clean up allocation failures" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationScenario, .{});
-}
-
-fn expectProtoLayout(
-    tree: *const std.zig.Ast,
-    proto_node: std.zig.Ast.Node.Index,
-    expected_tag: std.zig.Ast.Node.Tag,
-    expected_typed_len: usize,
-) !void {
-    try std.testing.expectEqual(expected_tag, tree.nodeTag(proto_node));
-    var param_buffer: [1]std.zig.Ast.Node.Index = undefined;
-    const full = tree.fullFnProto(&param_buffer, proto_node).?;
-    try std.testing.expectEqual(expected_typed_len, full.ast.params.len);
+    const record = structOf(&.{
+        dsl.fieldMem("bias", u32_ty, null),
+        fnMem("apply", &method, .public),
+    });
+    try helpers.expectRenderedNamed(
+        &record,
+        "Runner",
+        .public,
+        "pub const Runner = struct { bias: u32, " ++
+            "pub fn apply(self: *const Runner, input: anytype) void { _ = self; _ = input; } };",
+    );
 }
 
 test "function modifiers emit valid ASTs at root scope and as struct members" {
-    const allocator = std.testing.allocator;
-    const testing = std.testing;
-    const word_type: zast.Expression = .{ .identifier = "u32" };
-    const one_param = [_]zast.FunctionDeclaration.Parameter{
-        .{ .name = "value", .type_spec = .{ .explicit = word_type } },
-    };
-    const return_value: zast.Block = .{
-        .statements = &.{.{ .return_value = .{ .identifier = "value" } }},
-    };
-
-    const ModifierCase = struct {
-        modifier: zast.FunctionDeclaration.Modifier,
-        body: zast.Block,
-        visibility: zast.Declaration.Visibility,
-        is_extern: bool,
-        source: [:0]const u8,
-    };
-    const cases = [_]ModifierCase{
-        .{
-            .modifier = .@"inline",
-            .body = return_value,
-            .visibility = .public,
-            .is_extern = false,
-            .source = "pub inline fn target(value: u32) u32 { return value; }",
-        },
-        .{
-            .modifier = .@"noinline",
-            .body = return_value,
-            .visibility = .public,
-            .is_extern = false,
-            .source = "pub noinline fn target(value: u32) u32 { return value; }",
-        },
-        .{
-            .modifier = .@"export",
-            .body = return_value,
-            .visibility = .public,
-            .is_extern = false,
-            .source = "pub export fn target(value: u32) u32 { return value; }",
-        },
-        .{
-            .modifier = .{ .@"extern" = null },
-            .body = .{},
-            .visibility = .public,
-            .is_extern = true,
-            .source = "pub extern fn target(value: u32) u32;",
-        },
-        .{
-            .modifier = .{ .@"extern" = "\"c\"" },
-            .body = .{},
-            .visibility = .private,
-            .is_extern = true,
-            .source = "extern \"c\" fn target(value: u32) u32;",
-        },
-    };
-
-    for (cases) |case| {
-        const declaration: zast.FunctionDeclaration = .{
-            .modifier = case.modifier,
-            .parameters = &one_param,
-            .return_type = word_type,
-            .body = case.body,
-        };
-        var owned = try helpers.emitOwnedDeclaration(
-            allocator,
-            &declaration,
-            "target",
-            case.visibility,
-        );
-        defer owned.deinit(allocator);
-        const root_decl = owned.tree.rootDecls()[0];
-        const proto_node = if (case.is_extern)
-            root_decl
-        else
-            owned.tree.nodeData(root_decl).node_and_node[0];
-        if (!case.is_extern) {
-            try testing.expectEqual(std.zig.Ast.Node.Tag.fn_decl, owned.tree.nodeTag(root_decl));
+    const alloc = testing.allocator;
+    const makeFn = struct {
+        fn build(mod: FnDecl.Modifier, body: Block) FnDecl {
+            return .{
+                .modifier = mod,
+                .parameters = &value_param,
+                .return_type = u32_ty,
+                .body = body,
+            };
         }
-        try expectProtoLayout(&owned.tree, proto_node, .fn_proto_simple, 1);
-        try helpers.expectConstructedAst(allocator, &owned.tree, case.source);
+    }.build;
+
+    const inline_fn = makeFn(.@"inline", return_value_body);
+    const noinline_fn = makeFn(.@"noinline", return_value_body);
+    const export_fn = makeFn(.@"export", return_value_body);
+    const bare_extern = makeFn(.{ .@"extern" = null }, .{});
+    const c_extern = makeFn(.{ .@"extern" = "\"c\"" }, .{});
+
+    const root_cases = [_]struct { ProtoMode, FnDecl, [:0]const u8 }{
+        .{ .pub_fn, inline_fn, "pub inline fn target(value: u32) u32 { return value; }" },
+        .{ .pub_fn, noinline_fn, "pub noinline fn target(value: u32) u32 { return value; }" },
+        .{ .pub_fn, export_fn, "pub export fn target(value: u32) u32 { return value; }" },
+        .{ .pub_fn, bare_extern, "pub extern fn target(value: u32) u32;" },
+        .{ .priv_fn, c_extern, "extern \"c\" fn target(value: u32) u32;" },
+    };
+    for (root_cases) |case| {
+        try expectProto(case[0], "target", case[1], .fn_proto_simple, 1, case[2]);
     }
 
     // Struct members: extern fn as final member must select .container_decl_trailing.
-    const inline_method: zast.FunctionDeclaration = .{
-        .modifier = .@"inline",
-        .parameters = &one_param,
-        .return_type = word_type,
-        .body = return_value,
-    };
-    const noinline_method: zast.FunctionDeclaration = .{
-        .modifier = .@"noinline",
-        .parameters = &one_param,
-        .return_type = word_type,
-        .body = return_value,
-    };
-    const export_method: zast.FunctionDeclaration = .{
-        .modifier = .@"export",
-        .parameters = &one_param,
-        .return_type = word_type,
-        .body = return_value,
-    };
-    const bare_extern: zast.FunctionDeclaration = .{
-        .modifier = .{ .@"extern" = null },
-        .parameters = &one_param,
-        .return_type = word_type,
-    };
-    const c_extern: zast.FunctionDeclaration = .{
-        .modifier = .{ .@"extern" = "\"c\"" },
-        .parameters = &one_param,
-        .return_type = word_type,
-    };
-
-    const struct_cases = [_]struct {
-        name: []const u8,
-        declaration: zast.Container,
-        tag: std.zig.Ast.Node.Tag,
-        extern_members: []const usize = &.{},
-        source: [:0]const u8,
-    }{
+    const StructCase = struct { []const u8, Container, Ast.Node.Tag, []const usize, [:0]const u8 };
+    const struct_cases = [_]StructCase{
         .{
-            .name = "Bridge",
-            .declaration = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
-                .{ .field = .{ .name = "seed", .type_expression = word_type } },
-                .{ .function = .{
-                    .name = "fast",
-                    .declaration = &inline_method,
-                    .visibility = .public,
-                } },
-                .{ .function = .{ .name = "slow", .declaration = &noinline_method } },
-                .{ .function = .{
-                    .name = "entry",
-                    .declaration = &export_method,
-                    .visibility = .public,
-                } },
-                .{ .function = .{
-                    .name = "native",
-                    .declaration = &bare_extern,
-                    .visibility = .public,
-                } },
-                .{ .function = .{
-                    .name = "libc",
-                    .declaration = &c_extern,
-                    .visibility = .public,
-                } },
-            } },
-            .tag = .container_decl_trailing,
-            .extern_members = &.{ 4, 5 },
-            .source =
-            \\pub const Bridge = struct {
-            \\    seed: u32,
-            \\    pub inline fn fast(value: u32) u32 {
-            \\        return value;
-            \\    }
-            \\    noinline fn slow(value: u32) u32 {
-            \\        return value;
-            \\    }
-            \\    pub export fn entry(value: u32) u32 {
-            \\        return value;
-            \\    }
-            \\    pub extern fn native(value: u32) u32;
-            \\    pub extern "c" fn libc(value: u32) u32;
-            \\};
-            ,
+            "Bridge",
+            structOf(&.{
+                dsl.fieldMem("seed", u32_ty, null),
+                fnMem("fast", &inline_fn, .public),
+                fnMem("slow", &noinline_fn, .private),
+                fnMem("entry", &export_fn, .public),
+                fnMem("native", &bare_extern, .public),
+                fnMem("libc", &c_extern, .public),
+            }),
+            .container_decl_trailing,
+            &.{ 4, 5 },
+            "pub const Bridge = struct { seed: u32, " ++
+                "pub inline fn fast(value: u32) u32 { return value; } " ++
+                "noinline fn slow(value: u32) u32 { return value; } " ++
+                "pub export fn entry(value: u32) u32 { return value; } " ++
+                "pub extern fn native(value: u32) u32; " ++
+                "pub extern \"c\" fn libc(value: u32) u32; };",
         },
         .{
-            .name = "BareBridge",
-            .declaration = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
-                .{ .function = .{ .name = "native", .declaration = &bare_extern } },
-            } },
-            .tag = .container_decl_trailing,
-            .extern_members = &.{0},
-            .source =
-            \\pub const BareBridge = struct {
-            \\    extern fn native(value: u32) u32;
-            \\};
-            ,
+            "BareBridge",
+            structOf(&.{fnMem("native", &bare_extern, .private)}),
+            .container_decl_trailing,
+            &.{0},
+            "pub const BareBridge = struct { extern fn native(value: u32) u32; };",
         },
         .{
-            .name = "Mixed",
-            .declaration = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
-                .{ .function = .{ .name = "native", .declaration = &bare_extern } },
-                .{ .function = .{
-                    .name = "fast",
-                    .declaration = &inline_method,
-                    .visibility = .public,
-                } },
-            } },
-            .tag = .container_decl,
-            .extern_members = &.{0},
-            .source =
-            \\pub const Mixed = struct {
-            \\    extern fn native(value: u32) u32;
-            \\    pub inline fn fast(value: u32) u32 {
-            \\        return value;
-            \\    }
-            \\};
-            ,
+            "Mixed",
+            structOf(&.{
+                fnMem("native", &bare_extern, .private),
+                fnMem("fast", &inline_fn, .public),
+            }),
+            .container_decl,
+            &.{0},
+            "pub const Mixed = struct { extern fn native(value: u32) u32; " ++
+                "pub inline fn fast(value: u32) u32 { return value; } };",
         },
     };
-
     for (struct_cases) |case| {
-        var owned = try helpers.emitOwnedDeclaration(
-            allocator,
-            &case.declaration,
-            case.name,
-            .public,
-        );
-        defer owned.deinit(allocator);
-        const struct_node =
-            owned.tree.fullVarDecl(owned.tree.rootDecls()[0]).?.ast.init_node.unwrap().?;
-        try testing.expectEqual(case.tag, owned.tree.nodeTag(struct_node));
-        var member_buf: [2]std.zig.Ast.Node.Index = undefined;
+        errdefer std.debug.print("struct modifier case: {s}\n", .{case[0]});
+        var owned = try helpers.emitOwnedDeclaration(alloc, &case[1], case[0], .public);
+        defer owned.deinit(alloc);
+        const struct_node = helpers.rootInitNode(&owned.tree);
+        try testing.expectEqual(case[2], owned.tree.nodeTag(struct_node));
+        var member_buf: [2]Ast.Node.Index = undefined;
         const container = owned.tree.fullContainerDecl(&member_buf, struct_node).?;
-        for (case.extern_members) |member_index| {
-            try expectProtoLayout(
-                &owned.tree,
-                container.ast.members[member_index],
-                .fn_proto_simple,
-                1,
-            );
+        for (case[3]) |idx| {
+            try expectProtoLayout(&owned.tree, container.ast.members[idx], .fn_proto_simple, 1);
         }
-        try helpers.expectConstructedAst(allocator, &owned.tree, case.source);
+        try helpers.expectConstructedAst(alloc, &owned.tree, case[4]);
     }
 }
 
 test "noalias parameters and inferred vs explicit error union return types match parser" {
-    const allocator = std.testing.allocator;
-    const testing = std.testing;
-    const word_type: zast.Expression = .{ .identifier = "u32" };
-    const elem_type: zast.Expression = .{ .identifier = "T" };
-    const err_set: zast.Expression = .{ .identifier = "Fault" };
-    const const_ptr: zast.Expression = .{
-        .pointer_type = .{ .child_type = &word_type, .is_const = true },
-    };
-    const mut_ptr: zast.Expression = .{ .pointer_type = .{ .child_type = &word_type } };
-    const explicit_err_ret: zast.Expression = .{
-        .error_union_type = .{ .error_set = &err_set, .payload_type = &word_type },
-    };
+    const alloc = testing.allocator;
+    const const_ptr = comptime dsl.singlePtr(u32_ty, true);
+    const mut_ptr = comptime dsl.singlePtr(u32_ty, false);
 
-    const inferred_fn: zast.FunctionDeclaration = .{
-        .modifier = .@"inline",
-        .parameters = &.{
-            .{
-                .name = "T",
-                .qualifier = .@"comptime",
-                .type_spec = .{ .explicit = .{ .identifier = "type" } },
-            },
-            .{
-                .name = "src",
-                .qualifier = .@"noalias",
-                .type_spec = .{ .explicit = const_ptr },
-            },
-            .{ .name = "ctx", .qualifier = .@"noalias", .type_spec = .@"anytype" },
-        },
-        .return_type = elem_type,
-        .inferred_error_set = true,
-        .body = .{ .statements = &.{.{ .return_value = .{ .integer_literal = "0" } }} },
-    };
-    var inferred_owned = try helpers.emitOwnedDeclaration(
-        allocator,
-        &inferred_fn,
+    try expectProto(
+        .pub_fn,
         "combine",
-        .public,
-    );
-    defer inferred_owned.deinit(allocator);
-    const inferred_proto =
-        inferred_owned.tree.nodeData(inferred_owned.tree.rootDecls()[0]).node_and_node[0];
-    try expectProtoLayout(&inferred_owned.tree, inferred_proto, .fn_proto_multi, 2);
-    try helpers.expectConstructedAst(
-        allocator,
-        &inferred_owned.tree,
-        "pub inline fn combine(comptime T: type, noalias src: *const u32, " ++
-            "noalias ctx: anytype) !T {\n    return 0;\n}",
-    );
-
-    const explicit_fn: zast.FunctionDeclaration = .{
-        .parameters = &.{.{
-            .name = "dst",
-            .qualifier = .@"noalias",
-            .type_spec = .{ .explicit = mut_ptr },
-        }},
-        .return_type = explicit_err_ret,
-        .body = .{ .statements = &.{.{ .return_value = .{ .deref = &.{ .identifier = "dst" } } }} },
-    };
-    var explicit_owned = try helpers.emitOwnedDeclaration(
-        allocator,
-        &explicit_fn,
-        "loadWord",
-        .public,
-    );
-    defer explicit_owned.deinit(allocator);
-    const explicit_proto =
-        explicit_owned.tree.nodeData(explicit_owned.tree.rootDecls()[0]).node_and_node[0];
-    try expectProtoLayout(&explicit_owned.tree, explicit_proto, .fn_proto_simple, 1);
-    var param_buffer: [1]std.zig.Ast.Node.Index = undefined;
-    const explicit_full = explicit_owned.tree.fullFnProto(&param_buffer, explicit_proto).?;
-    try testing.expectEqual(
-        std.zig.Ast.Node.Tag.error_union,
-        explicit_owned.tree.nodeTag(explicit_full.ast.return_type.unwrap().?),
-    );
-    try helpers.expectConstructedAst(
-        allocator,
-        &explicit_owned.tree,
-        \\pub fn loadWord(noalias dst: *u32) Fault!u32 {
-        \\    return dst.*;
-        \\}
-        ,
-    );
-
-    // Anonymous function type with unnamed noalias typed and noalias anytype parameters.
-    const anon_sig: zast.FunctionDeclaration = .{
-        .parameters = &.{
-            .{ .qualifier = .@"noalias", .type_spec = .{ .explicit = mut_ptr } },
-            .{ .qualifier = .@"noalias", .type_spec = .@"anytype" },
+        .{
+            .modifier = .@"inline",
+            .parameters = &.{
+                qualParam("T", .@"comptime", type_ty),
+                qualParam("src", .@"noalias", const_ptr),
+                anyParam("ctx", .@"noalias"),
+            },
+            .return_type = dsl.ident("T"),
+            .inferred_error_set = true,
+            .body = .{ .statements = &.{retStmt(dsl.zero)} },
         },
-        .return_type = .{ .identifier = "void" },
-    };
-    var anon_owned = try helpers.emitOwnedDeclaration(
-        allocator,
-        zast.Declaration{ .value = zast.Expression.fromType(&anon_sig) },
-        "Callback",
-        .public,
+        .fn_proto_multi,
+        2,
+        "pub inline fn combine(comptime T: type, noalias src: *const u32, " ++
+            "noalias ctx: anytype) !T { return 0; }",
     );
-    defer anon_owned.deinit(allocator);
-    const anon_proto =
-        anon_owned.tree.fullVarDecl(anon_owned.tree.rootDecls()[0]).?.ast.init_node.unwrap().?;
-    try expectProtoLayout(&anon_owned.tree, anon_proto, .fn_proto_simple, 1);
+
+    const explicit_fn: FnDecl = .{
+        .parameters = &.{qualParam("dst", .@"noalias", mut_ptr)},
+        .return_type = comptime dsl.errUnion(dsl.ident("Fault"), u32_ty),
+        .body = .{ .statements = &.{retStmt(dsl.deref(dsl.ident("dst")))} },
+    };
+    var owned = try helpers.emitOwnedDeclaration(alloc, &explicit_fn, "loadWord", .public);
+    defer owned.deinit(alloc);
+    const proto = owned.tree.nodeData(owned.tree.rootDecls()[0]).node_and_node[0];
+    try expectProtoParams(&owned.tree, proto, .fn_proto_simple, 1, explicit_fn.parameters, false);
+    var param_buffer: [1]Ast.Node.Index = undefined;
+    const ret_node = owned.tree.fullFnProto(&param_buffer, proto).?.ast.return_type.unwrap().?;
+    try testing.expectEqual(Ast.Node.Tag.error_union, owned.tree.nodeTag(ret_node));
     try helpers.expectConstructedAst(
-        allocator,
-        &anon_owned.tree,
+        alloc,
+        &owned.tree,
+        "pub fn loadWord(noalias dst: *u32) Fault!u32 { return dst.*; }",
+    );
+
+    try expectProto(
+        .anon,
+        "Callback",
+        .{
+            .parameters = &.{ qualParam(null, .@"noalias", mut_ptr), anyParam(null, .@"noalias") },
+            .return_type = void_ty,
+        },
+        .fn_proto_simple,
+        1,
         "pub const Callback = fn (noalias *u32, noalias anytype) void;",
     );
 }
 
-test "align and callconv select fn_proto_simple, fn_proto_multi, fn_proto_one, and fn_proto" {
-    const allocator = std.testing.allocator;
-    const word_type: zast.Expression = .{ .identifier = "u32" };
-    const align_16: zast.Expression = .{ .integer_literal = "16" };
-    const callconv_c: zast.Expression = .{ .enum_literal = "c" };
-    const callconv_inline: zast.Expression = .{ .enum_literal = "@\"inline\"" };
+test "clauses and variadic parameters select exact fn_proto variants" {
+    const one = [_]Param{param("first", u32_ty)};
+    const sparse = [_]Param{ param("first", u32_ty), anyParam("extra", .none) };
+    const two = [_]Param{ param("first", u32_ty), param("second", u32_ty) };
+    const three = [_]Param{
+        param("first", u32_ty),
+        param("second", u32_ty),
+        param("third", u32_ty),
+    };
+    const anon_u32 = param(null, u32_ty);
+    const ret_first: Block = .{ .statements = &.{retStmt(dsl.ident("first"))} };
+    const Clause = enum { aligned, c_conv, inl_aligned, inl_err };
+    const sig = struct {
+        fn build(params: []const Param, clause: Clause) FnDecl {
+            return .{
+                .parameters = params,
+                .alignment = if (clause != .c_conv) align_16 else null,
+                .calling_convention = if (clause == .c_conv)
+                    callconv_c
+                else if (clause != .aligned)
+                    callconv_inline
+                else
+                    null,
+                .inferred_error_set = clause == .inl_err,
+            };
+        }
+    }.build;
+    const allOf = struct {
+        fn build(params: []const Param, ret: Expr, body: Block) FnDecl {
+            return .{
+                .parameters = params,
+                .alignment = align_16,
+                .@"addrspace" = space_generic,
+                .@"linksection" = section_hot,
+                .calling_convention = callconv_c,
+                .return_type = ret,
+                .body = body,
+            };
+        }
+    }.build;
+    const step = struct {
+        fn run(decl: FnDecl, tag: Ast.Node.Tag, typed: usize, src: [:0]const u8) !void {
+            try expectProto(.pub_fn, "step", decl, tag, typed, src);
+        }
+    }.run;
+    const all_txt = "align(16) addrspace(.generic) linksection(\".text.hot\") callconv(.c) ";
+    const c_ext: FnDecl.Modifier = .{ .@"extern" = "\"c\"" };
 
-    const params_zero: []const zast.FunctionDeclaration.Parameter = &.{};
-    const params_one = [_]zast.FunctionDeclaration.Parameter{
-        .{ .name = "first", .type_spec = .{ .explicit = word_type } },
-    };
-    const params_one_sparse = [_]zast.FunctionDeclaration.Parameter{
-        .{ .name = "first", .type_spec = .{ .explicit = word_type } },
-        .{ .name = "extra", .type_spec = .@"anytype" },
-    };
-    const params_two = [_]zast.FunctionDeclaration.Parameter{
-        .{ .name = "first", .type_spec = .{ .explicit = word_type } },
-        .{ .name = "second", .type_spec = .{ .explicit = word_type } },
-    };
-    const params_three = [_]zast.FunctionDeclaration.Parameter{
-        .{ .name = "first", .type_spec = .{ .explicit = word_type } },
-        .{ .name = "second", .type_spec = .{ .explicit = word_type } },
-        .{ .name = "third", .type_spec = .{ .explicit = word_type } },
-    };
+    try step(.{}, .fn_proto_simple, 0, "pub fn step() void {}");
+    try step(.{ .parameters = &one }, .fn_proto_simple, 1, "pub fn step(first: u32) void {}");
+    try step(.{ .parameters = &two }, .fn_proto_multi, 2, "pub fn step(first: u32, " ++
+        "second: u32) void {}");
+    try step(sig(&.{}, .aligned), .fn_proto_one, 0, "pub fn step() align(16) void {}");
+    try step(sig(&.{}, .c_conv), .fn_proto_one, 0, "pub fn step() callconv(.c) void {}");
+    try step(sig(&.{}, .inl_err), .fn_proto_one, 0, "pub fn step() align(16) " ++
+        "callconv(.@\"inline\") !void {}");
+    try step(sig(&one, .aligned), .fn_proto_one, 1, "pub fn step(first: u32) align(16) void {}");
+    try step(sig(&one, .c_conv), .fn_proto_one, 1, "pub fn step(first: u32) callconv(.c) void {}");
+    try step(sig(&sparse, .inl_aligned), .fn_proto_one, 1, "pub fn step(first: u32, " ++
+        "extra: anytype) align(16) callconv(.@\"inline\") void {}");
+    try step(sig(&two, .aligned), .fn_proto, 2, "pub fn step(first: u32, second: u32) " ++
+        "align(16) void {}");
+    try step(sig(&two, .c_conv), .fn_proto, 2, "pub fn step(first: u32, second: u32) " ++
+        "callconv(.c) void {}");
+    try step(sig(&three, .inl_err), .fn_proto, 3, "pub fn step(first: u32, second: u32, " ++
+        "third: u32) align(16) callconv(.@\"inline\") !void {}");
 
-    const ProtoLayoutCase = struct {
-        params: []const zast.FunctionDeclaration.Parameter,
-        typed_len: usize,
-        alignment: ?zast.Expression = null,
-        calling_convention: ?zast.Expression = null,
-        inferred_error: bool = false,
-        tag: std.zig.Ast.Node.Tag,
-        source: [:0]const u8,
-    };
-    const cases = [_]ProtoLayoutCase{
-        .{
-            .params = params_zero,
-            .typed_len = 0,
-            .tag = .fn_proto_simple,
-            .source = "pub fn step() void {}",
-        },
-        .{
-            .params = &params_one,
-            .typed_len = 1,
-            .tag = .fn_proto_simple,
-            .source = "pub fn step(first: u32) void {}",
-        },
-        .{
-            .params = &params_two,
-            .typed_len = 2,
-            .tag = .fn_proto_multi,
-            .source = "pub fn step(first: u32, second: u32) void {}",
-        },
-        .{
-            .params = params_zero,
-            .typed_len = 0,
-            .alignment = align_16,
-            .tag = .fn_proto_one,
-            .source = "pub fn step() align(16) void {}",
-        },
-        .{
-            .params = params_zero,
-            .typed_len = 0,
-            .calling_convention = callconv_c,
-            .tag = .fn_proto_one,
-            .source = "pub fn step() callconv(.c) void {}",
-        },
-        .{
-            .params = params_zero,
-            .typed_len = 0,
-            .alignment = align_16,
-            .calling_convention = callconv_inline,
-            .inferred_error = true,
-            .tag = .fn_proto_one,
-            .source = "pub fn step() align(16) callconv(.@\"inline\") !void {}",
-        },
-        .{
-            .params = &params_one,
-            .typed_len = 1,
-            .alignment = align_16,
-            .tag = .fn_proto_one,
-            .source = "pub fn step(first: u32) align(16) void {}",
-        },
-        .{
-            .params = &params_one,
-            .typed_len = 1,
-            .calling_convention = callconv_c,
-            .tag = .fn_proto_one,
-            .source = "pub fn step(first: u32) callconv(.c) void {}",
-        },
-        .{
-            .params = &params_one_sparse,
-            .typed_len = 1,
-            .alignment = align_16,
-            .calling_convention = callconv_inline,
-            .tag = .fn_proto_one,
-            .source = "pub fn step(first: u32, extra: anytype) " ++
-                "align(16) callconv(.@\"inline\") void {}",
-        },
-        .{
-            .params = &params_two,
-            .typed_len = 2,
-            .alignment = align_16,
-            .tag = .fn_proto,
-            .source = "pub fn step(first: u32, second: u32) align(16) void {}",
-        },
-        .{
-            .params = &params_two,
-            .typed_len = 2,
-            .calling_convention = callconv_c,
-            .tag = .fn_proto,
-            .source = "pub fn step(first: u32, second: u32) callconv(.c) void {}",
-        },
-        .{
-            .params = &params_three,
-            .typed_len = 3,
-            .alignment = align_16,
-            .calling_convention = callconv_inline,
-            .inferred_error = true,
-            .tag = .fn_proto,
-            .source = "pub fn step(first: u32, second: u32, third: u32) " ++
-                "align(16) callconv(.@\"inline\") !void {}",
-        },
-    };
+    const run = expectProto;
+    try run(.pub_fn, "zeroFn", allOf(&.{}, void_ty, .{}), .fn_proto_one, 0, "pub fn " ++
+        "zeroFn() " ++ all_txt ++ "void {}");
+    try run(.pub_fn, "oneFn", allOf(&one, u32_ty, ret_first), .fn_proto_one, 1, "pub fn " ++
+        "oneFn(first: u32) " ++ all_txt ++ "u32 { return first; }");
+    try run(.pub_fn, "twoFn", allOf(&two, u32_ty, ret_first), .fn_proto, 2, "pub fn " ++
+        "twoFn(first: u32, second: u32) " ++ all_txt ++ "u32 { return first; }");
+    try run(.priv_fn, "inSpace", .{ .@"addrspace" = space_generic }, .fn_proto_one, 0, "fn " ++
+        "inSpace() addrspace(.generic) void {}");
+    try run(.priv_fn, "hotFn", .{ .@"linksection" = section_hot }, .fn_proto_one, 0, "fn " ++
+        "hotFn() linksection(\".text.hot\") void {}");
+    try run(.priv_fn, "printf", .{
+        .modifier = c_ext,
+        .parameters = &.{param("fmt", c_str_type)},
+        .is_var_args = true,
+        .return_type = dsl.ident("c_int"),
+    }, .fn_proto_simple, 1, "extern \"c\" fn printf(fmt: [*:0]const u8, ...) c_int;");
+    try run(.priv_fn, "variadic", .{
+        .modifier = c_ext,
+        .is_var_args = true,
+    }, .fn_proto_simple, 0, "extern \"c\" fn variadic(...) void;");
+    try run(.anon, "Handler", sig(&.{anon_u32}, .c_conv), .fn_proto_one, 1, "pub const " ++
+        "Handler = fn (u32) callconv(.c) void;");
+    try run(.anon, "Handler", sig(&.{ anon_u32, anon_u32 }, .c_conv), .fn_proto, 2, "pub " ++
+        "const Handler = fn (u32, u32) callconv(.c) void;");
+    try run(.anon_ptr, "PrintfPtr", .{
+        .parameters = &.{param(null, c_str_type)},
+        .is_var_args = true,
+        .calling_convention = callconv_c,
+        .return_type = dsl.ident("c_int"),
+    }, .fn_proto_one, 1, "pub const PrintfPtr = *const fn ([*:0]const u8, ...) " ++
+        "callconv(.c) c_int;");
+}
 
+test "invalid parameter specifications fail pre-write across all function and struct emitters" {
+    var mutated_params = [_]Param{param("value", u32_ty)};
+    const trailing = [_]Param{
+        param("first", u32_ty),
+        param("second", bool_ty),
+        anyParam(null, .none),
+    };
+    const cases = [_]struct { FnDecl, []const u8, []const u8 }{
+        .{
+            .{ .parameters = &mutated_params },
+            "parameters[0]",
+            "member(\"bad\") -> parameters[0]",
+        },
+        .{
+            .{ .parameters = &.{anyParam(null, .none)} },
+            "parameters[0]",
+            "member(\"bad\") -> parameters[0]",
+        },
+        .{
+            .{ .parameters = &.{param(null, u32_ty)} },
+            "parameters[0]",
+            "member(\"bad\") -> parameters[0]",
+        },
+        .{ .{ .parameters = &trailing }, "parameters[2]", "member(\"bad\") -> parameters[2]" },
+    };
+    mutated_params[0].name = null;
     for (cases) |case| {
-        const declaration: zast.FunctionDeclaration = .{
-            .parameters = case.params,
-            .inferred_error_set = case.inferred_error,
-            .alignment = case.alignment,
-            .calling_convention = case.calling_convention,
-        };
-        var owned = try helpers.emitOwnedDeclaration(allocator, &declaration, "step", .public);
-        defer owned.deinit(allocator);
-        const proto_node = owned.tree.nodeData(owned.tree.rootDecls()[0]).node_and_node[0];
-        try expectProtoLayout(&owned.tree, proto_node, case.tag, case.typed_len);
-        try helpers.expectConstructedAst(allocator, &owned.tree, case.source);
-    }
-
-    // Anonymous function types select fn_proto_one and fn_proto for callconv (no align/!T in Zig).
-    const unnamed_one = [_]zast.FunctionDeclaration.Parameter{.{
-        .type_spec = .{ .explicit = word_type },
-    }};
-    const unnamed_two = [_]zast.FunctionDeclaration.Parameter{
-        .{ .type_spec = .{ .explicit = word_type } },
-        .{ .type_spec = .{ .explicit = word_type } },
-    };
-    const type_cases = [_]struct {
-        params: []const zast.FunctionDeclaration.Parameter,
-        tag: std.zig.Ast.Node.Tag,
-        source: [:0]const u8,
-    }{
-        .{
-            .params = &unnamed_one,
-            .tag = .fn_proto_one,
-            .source = "pub const Handler = fn (u32) callconv(.c) void;",
-        },
-        .{
-            .params = &unnamed_two,
-            .tag = .fn_proto,
-            .source = "pub const Handler = fn (u32, u32) callconv(.c) void;",
-        },
-    };
-    for (type_cases) |case| {
-        const signature: zast.FunctionDeclaration = .{
-            .parameters = case.params,
-            .calling_convention = callconv_c,
-        };
-        var owned = try helpers.emitOwnedDeclaration(
-            allocator,
-            zast.Declaration{ .value = zast.Expression.fromType(&signature) },
-            "Handler",
-            .public,
-        );
-        defer owned.deinit(allocator);
-        const proto_node =
-            owned.tree.fullVarDecl(owned.tree.rootDecls()[0]).?.ast.init_node.unwrap().?;
-        try expectProtoLayout(&owned.tree, proto_node, case.tag, case.params.len);
-        try helpers.expectConstructedAst(allocator, &owned.tree, case.source);
+        try expectNamedHeaderRejected(&case[0], error.MissingParameterName, case[1], case[2]);
     }
 }
 
-fn expectNamedHeaderRejected(
-    bad_fn: *const zast.FunctionDeclaration,
-    expected_error: anyerror,
-    expected_slot: []const u8,
-    expected_member_path: []const u8,
-) !void {
-    const allocator = std.testing.allocator;
-    const testing = std.testing;
-    const bad_struct: zast.Container = .{
-        .kind = .{ .@"struct" = .{} },
-        .members = &.{.{ .function = .{ .name = "bad", .declaration = bad_fn } }},
+test "mid-emission parameter mutation fails closed with ParameterCountMismatch" {
+    const alloc = testing.allocator;
+    const MutatingType = struct {
+        target: *Param,
+        replacement: Param,
+        pub fn emitType(self: *const @This(), mem: Allocator, ctx: *AstContext) !Ast.Node.Index {
+            self.target.* = self.replacement;
+            return ctx.emitChild(mem, .node, u32_ty);
+        }
     };
+    const first_param = param("first", u32_ty);
+    const second_bool = param("second", bool_ty);
+    const second_any = anyParam("second", .none);
+    const third_any = anyParam("third", .none);
+    const cases = [_]struct { []const Param, usize, Param }{
+        .{ &.{ first_param, second_any }, 1, second_bool },
+        .{ &.{ first_param, second_bool, third_any }, 2, param("third", bool_ty) },
+        .{ &.{ first_param, second_bool }, 1, second_any },
+        .{ &.{ first_param, param("second", u32_ty), param("third", bool_ty) }, 2, third_any },
+    };
+    for (cases, 0..) |case, idx| {
+        for ([_]bool{ false, true }) |as_type_decl| {
+            errdefer std.debug.print("mutation case #{d} as_type={}\n", .{ idx, as_type_decl });
+            var params_buf: [3]Param = undefined;
+            @memcpy(params_buf[0..case[0].len], case[0]);
+            const mutator: MutatingType = .{
+                .target = &params_buf[case[1]],
+                .replacement = case[2],
+            };
+            params_buf[0].type_spec = .{ .explicit = Expr.fromType(&mutator) };
+            const func_decl: FnDecl = .{ .parameters = params_buf[0..case[0].len] };
 
-    var raw_ctx = try zast.AstContext.init(allocator);
-    defer raw_ctx.deinit(allocator);
-    try testing.expectError(expected_error, raw_ctx.emitDecl(allocator, bad_fn, "bad", .public));
-    try testing.expectError(expected_error, raw_ctx.emitMember(allocator, bad_fn, "bad", .public));
-    try testing.expectError(expected_error, raw_ctx.emitDecl(allocator, bad_struct, "Bad", .public));
-    try testing.expectError(expected_error, raw_ctx.emitType(allocator, bad_struct));
-    try helpers.expectUntouchedContext(&raw_ctx);
-
-    try helpers.expectValidationRejected(
-        bad_fn,
-        expected_error,
-        .invalid_descriptor,
-        expected_slot,
-    );
-    try helpers.expectValidationRejected(
-        &bad_struct,
-        expected_error,
-        .invalid_descriptor,
-        expected_member_path,
-    );
-    try helpers.expectCheckedRejected(bad_fn, "bad", expected_error);
-    try helpers.expectCheckedRejected(&bad_struct, "Bad", expected_error);
+            var checked = try AstContext.init(alloc);
+            defer checked.deinit(alloc);
+            const alias: Decl = .{ .value = Expr.fromType(&func_decl) };
+            const result = if (as_type_decl)
+                checked.emitChecked(alloc, alias, "Mutated", .public)
+            else
+                checked.emitChecked(alloc, &func_decl, "mutated", .public);
+            try testing.expectError(error.ParameterCountMismatch, result);
+            try testing.expectEqual(AstContext.LifecycleState.failed, checked.state);
+            try testing.expectError(error.InvalidLifecycle, checked.finishOwned(alloc));
+        }
+    }
 }
 
-fn expectAstGenClean(allocator: std.mem.Allocator, tree: std.zig.Ast) !void {
-    var zir = try std.zig.AstGen.generate(allocator, tree);
-    defer zir.deinit(allocator);
-    try std.testing.expect(!zir.hasCompileErrors());
-}
+test "modifier, extern body, library, and function_type clause errors report exact diagnostics" {
+    const alloc = testing.allocator;
 
-test "modifier and parameter errors fail pre-write with Validation and Diagnostics parity" {
-    const allocator = std.testing.allocator;
-    const testing = std.testing;
-    const callconv_c: zast.Expression = .{ .enum_literal = "c" };
-
-    // inline + callconv and extern + !T report exact diagnostic slot paths.
+    // 1. inline + callconv and extern + !T report exact diagnostic slot paths.
     try expectNamedHeaderRejected(
         &.{ .modifier = .@"inline", .calling_convention = callconv_c },
         error.InvalidFunctionModifier,
         "calling_convention",
         "member(\"bad\") -> calling_convention",
     );
-    const extern_mods = [_]zast.FunctionDeclaration.Modifier{
-        .{ .@"extern" = null },
-        .{ .@"extern" = "\"c\"" },
-    };
+    const extern_mods = [_]FnDecl.Modifier{ .{ .@"extern" = null }, .{ .@"extern" = "\"c\"" } };
     for (extern_mods) |modifier| {
         try expectNamedHeaderRejected(
             &.{ .modifier = modifier, .inferred_error_set = true },
@@ -1134,23 +1005,20 @@ test "modifier and parameter errors fail pre-write with Validation and Diagnosti
         );
     }
 
-    // 3. extern with non-empty or labeled body -> UnexpectedFunctionBody across emitters & Builder.
-    var builder = zast.Builder.init(allocator);
+    // 2. extern with non-empty or labeled body -> UnexpectedFunctionBody across emitters.
+    var builder = zast.Builder.init(alloc);
     defer builder.deinit();
-    const builder_ret = try builder.stmtReturn(null);
-    for ([_]?[]const u8{ null, "\"c\"" }) |quoted_lib| {
-        try testing.expectError(
-            error.UnexpectedFunctionBody,
-            builder.func(&.{}, null, &.{builder_ret}, .{
-                .modifier = .{ .@"extern" = quoted_lib },
-            }),
-        );
-    }
-    const bad_bodies = [_]zast.Block{
-        .{ .statements = &.{.{ .return_value = null }} },
+    const builder_ret = try (Bld{ .builder = &builder }).retStmt(null);
+    const bad_bodies = [_]Block{
+        .{ .statements = &.{retStmt(null)} },
         .{ .label = "body_blk", .statements = &.{} },
     };
     for (extern_mods) |modifier| {
+        const built_bad = try builder.create(FnDecl, .{
+            .modifier = modifier,
+            .body = .{ .statements = &.{builder_ret} },
+        });
+        try helpers.expectCheckedRejected(built_bad, "bad", error.UnexpectedFunctionBody);
         for (bad_bodies) |bad_body| {
             try expectNamedHeaderRejected(
                 &.{ .modifier = modifier, .body = bad_body },
@@ -1161,434 +1029,401 @@ test "modifier and parameter errors fail pre-write with Validation and Diagnosti
         }
     }
 
-    // 4. Malformed, empty, or NUL-containing extern library names -> InvalidLiteral everywhere.
+    // 3. Malformed, empty, or NUL-containing extern library names -> InvalidLiteral everywhere.
     const bad_quoted_libs = [_][]const u8{
-        "c",
-        "",
-        "\"unterminated",
-        "\"\"",
-        "\"a\\x00\"",
-        "\"\\u{0}\"",
+        "c", "", "\"unterminated", "\"\"", "\"a\\x00\"", "\"\\u{0}\"",
     };
     for (bad_quoted_libs) |bad_lib| {
-        const bad_extern: zast.FunctionDeclaration = .{
-            .modifier = .{ .@"extern" = bad_lib },
-        };
-        const bad_struct: zast.Container = .{
-            .kind = .{ .@"struct" = .{} },
-            .members = &.{.{ .function = .{ .name = "native", .declaration = &bad_extern } }},
-        };
-        try helpers.expectValidationRejected(
+        errdefer std.debug.print("bad extern lib: {s}\n", .{bad_lib});
+        const bad_extern: FnDecl = .{ .modifier = .{ .@"extern" = bad_lib } };
+        const bad_struct = structOf(&.{fnMem("native", &bad_extern, .private)});
+        try helpers.expectRejectedBoth(
+            .{ .function = &bad_extern },
             &bad_extern,
+            "native",
             error.InvalidLiteral,
             .invalid_literal,
             "modifier.extern",
         );
         try helpers.expectValidationRejected(
-            &bad_struct,
+            .{ .container = &bad_struct },
             error.InvalidLiteral,
             .invalid_literal,
             "member(\"native\") -> modifier.extern",
         );
-        try helpers.expectCheckedRejected(&bad_extern, "native", error.InvalidLiteral);
         try testing.expectError(
             error.InvalidLiteral,
-            builder.make(zast.Container.Member, .{
-                .function = .{ .name = "native", .declaration = &bad_extern, .visibility = .public },
-            }),
+            builder.make(Container.Member, fnMem("native", &bad_extern, .public)),
         );
+        try testing.expectError(error.InvalidLiteral, builder.create(FnDecl, bad_extern));
+    }
+
+    // 4. Anonymous function_type rejects doc_comment, modifier, align, addrspace, linksection, !T.
+    const fn_type_cases = [_]struct { []const u8, FnDecl }{
+        .{ "doc_comment", .{ .doc_comment = "not allowed on fn type" } },
+        .{ "modifier", .{ .modifier = .@"inline" } },
+        .{ "alignment", .{ .alignment = align_16 } },
+        .{ "addrspace", .{ .@"addrspace" = space_generic } },
+        .{ "linksection", .{ .@"linksection" = dsl.strLit("\".text\"") } },
+        .{ "inferred_error_set", .{ .inferred_error_set = true } },
+    };
+    for (fn_type_cases) |case| {
+        errdefer std.debug.print("anon function_type rejection slot: {s}\n", .{case[0]});
+        var decl_buf: [48]u8 = undefined;
+        var checked_buf: [80]u8 = undefined;
+        const decl_path = try std.fmt.bufPrint(&decl_buf, "value -> {s}", .{case[0]});
+        const checked_path = try std.fmt.bufPrint(
+            &checked_buf,
+            "declaration(\"BadFnType\") -> value -> {s}",
+            .{case[0]},
+        );
+        const fn_expr: Expr = .{ .function_type = &case[1] };
+        const alias: Decl = .{ .value = fn_expr };
+        try helpers.expectValidationRejected(
+            .{ .expression = &fn_expr },
+            error.InvalidFunctionModifier,
+            .invalid_descriptor,
+            case[0],
+        );
+        try helpers.expectValidationRejected(
+            .{ .declaration = &alias },
+            error.InvalidFunctionModifier,
+            .invalid_descriptor,
+            decl_path,
+        );
+        try helpers.expectCheckedRejectedNamed(
+            alias,
+            "BadFnType",
+            .{},
+            error.InvalidFunctionModifier,
+            .invalid_descriptor,
+            checked_path,
+        );
+        var raw_ctx = try AstContext.init(alloc);
+        defer raw_ctx.deinit(alloc);
         try testing.expectError(
-            error.InvalidLiteral,
-            builder.func(&.{}, null, &.{}, .{
-                .modifier = .{ .@"extern" = bad_lib },
-            }),
+            error.InvalidFunctionModifier,
+            raw_ctx.emitChild(alloc, .type_expr, &case[1]),
         );
+        try helpers.expectUntouchedContext(&raw_ctx);
     }
 }
 
-test "modifier, !T, align, and callconv matrix matches Zig AstGen" {
-    const allocator = std.testing.allocator;
-    const testing = std.testing;
-    const word_type: zast.Expression = .{ .identifier = "u32" };
-    const align_16: zast.Expression = .{ .integer_literal = "16" };
-    const callconv_c: zast.Expression = .{ .enum_literal = "c" };
-    const named_param = [_]zast.FunctionDeclaration.Parameter{
-        .{ .name = "value", .type_spec = .{ .explicit = word_type } },
-    };
-    const unnamed_param = [_]zast.FunctionDeclaration.Parameter{
-        .{ .type_spec = .{ .explicit = word_type } },
-    };
-    const return_value: zast.Block = .{
-        .statements = &.{.{ .return_value = .{ .identifier = "value" } }},
+fn expectRejectedMatrixCase(alloc: Allocator, is_named: bool, decl: *const FnDecl) !void {
+    const err = error.InvalidFunctionModifier;
+    var raw_ctx = try AstContext.init(alloc);
+    defer raw_ctx.deinit(alloc);
+    if (is_named) {
+        const item = .{ .descriptor = decl, .name = "target", .visibility = .public };
+        const unchk = helpers.emitUncheckedDecl(alloc, &raw_ctx, decl, "target", .public);
+        try testing.expectError(err, unchk);
+        try testing.expectError(err, raw_ctx.emitChild(alloc, .member, item));
+    } else {
+        try testing.expectError(err, raw_ctx.emitChild(alloc, .type_expr, decl));
+    }
+    try helpers.expectUntouchedContext(&raw_ctx);
+    const fn_expr = Expr.fromType(decl);
+    const target: zast.Validation.Target = if (is_named)
+        .{ .function = decl }
+    else
+        .{ .expression = &fn_expr };
+    try testing.expectError(err, zast.Validation.validate(alloc, target, .{}, null));
+    if (is_named) {
+        try helpers.expectCheckedRejected(decl, "target", err);
+    } else {
+        try helpers.expectCheckedRejected(Decl{ .value = fn_expr }, "Target", err);
+    }
+}
+
+test "modifier, !T, align, addrspace, linksection, and callconv matrix matches Zig AstGen" {
+    const alloc = testing.allocator;
+    const section_text = dsl.strLit("\".text\"");
+    const unnamed_param = [_]Param{param(null, u32_ty)};
+    const modifiers = [_]struct { FnDecl.Modifier, []const u8 }{
+        .{ .none, "" },
+        .{ .@"inline", "inline " },
+        .{ .@"noinline", "noinline " },
+        .{ .@"export", "export " },
+        .{ .{ .@"extern" = null }, "extern " },
+        .{ .{ .@"extern" = "\"c\"" }, "extern \"c\" " },
     };
 
-    const modifiers = [_]struct {
-        modifier: zast.FunctionDeclaration.Modifier,
-        prefix: []const u8,
-    }{
-        .{ .modifier = .none, .prefix = "" },
-        .{ .modifier = .@"inline", .prefix = "inline " },
-        .{ .modifier = .@"noinline", .prefix = "noinline " },
-        .{ .modifier = .@"export", .prefix = "export " },
-        .{ .modifier = .{ .@"extern" = null }, .prefix = "extern " },
-        .{ .modifier = .{ .@"extern" = "\"c\"" }, .prefix = "extern \"c\" " },
-    };
-
-    var builder = zast.Builder.init(allocator);
+    var builder = zast.Builder.init(alloc);
     defer builder.deinit();
-    const builder_word = try builder.identRaw("u32");
-    const builder_align = try builder.uint(16);
-    const builder_cc = try builder.enumLit("c");
-    const builder_param = try builder.param("value", builder_word, .{});
-    const builder_ret = try builder.stmtReturn(try builder.ident("value"));
-
     var accepted: usize = 0;
     var rejected: usize = 0;
 
-    for ([_]bool{ true, false }) |is_named| {
-        for (modifiers) |entry| {
-            const is_extern = entry.modifier == .@"extern";
-            for ([_]bool{ false, true }) |inferred_err| {
-                for ([_]bool{ false, true }) |has_align| {
-                    for ([_]bool{ false, true }) |has_callconv| {
-                        const align_str = if (has_align) "align(16) " else "";
-                        const cc_str = if (has_callconv) "callconv(.c) " else "";
-                        const bang_str = if (inferred_err) "!" else "";
-                        const oracle_source = if (is_named)
-                            try std.fmt.allocPrintSentinel(
-                                allocator,
-                                "pub {s}fn target(value: u32) {s}{s}{s}u32{s}",
-                                .{
-                                    entry.prefix,
-                                    align_str,
-                                    cc_str,
-                                    bang_str,
-                                    if (is_extern) ";" else " { return value; }",
-                                },
-                                0,
-                            )
-                        else
-                            try std.fmt.allocPrintSentinel(
-                                allocator,
-                                "pub const Target = {s}fn (u32) {s}{s}{s}u32;",
-                                .{ entry.prefix, align_str, cc_str, bang_str },
-                                0,
-                            );
-                        defer allocator.free(oracle_source);
+    for (modifiers) |entry| {
+        const is_extern = entry[0] == .@"extern";
+        for (0..64) |bits| {
+            const is_named = (bits & 1) != 0;
+            const inferred_err = (bits & 2) != 0;
+            const has_align = (bits & 4) != 0;
+            const has_addrspace = (bits & 8) != 0;
+            const has_linksection = (bits & 16) != 0;
+            const has_callconv = (bits & 32) != 0;
 
-                        var parsed = try std.zig.Ast.parse(
-                            allocator,
-                            oracle_source,
-                            .{ .mode = .zig },
-                        );
-                        defer parsed.deinit(allocator);
-                        const zig_accepts = parsed.errors.len == 0 and astgen_blk: {
-                            var zir = try std.zig.AstGen.generate(allocator, parsed);
-                            defer zir.deinit(allocator);
-                            break :astgen_blk !zir.hasCompileErrors();
-                        };
+            const clauses = .{
+                if (has_align) "align(16) " else "",
+                if (has_addrspace) "addrspace(.generic) " else "",
+                if (has_linksection) "linksection(\".text\") " else "",
+                if (has_callconv) "callconv(.c) " else "",
+                if (inferred_err) "!" else "",
+            };
+            const oracle_source = if (is_named)
+                try std.fmt.allocPrintSentinel(
+                    alloc,
+                    "pub {s}fn target(value: u32) {s}{s}{s}{s}{s}u32{s}",
+                    .{entry[1]} ++ clauses ++ .{if (is_extern) ";" else " { return value; }"},
+                    0,
+                )
+            else
+                try std.fmt.allocPrintSentinel(
+                    alloc,
+                    "pub const Target = {s}fn (u32) {s}{s}{s}{s}{s}u32;",
+                    .{entry[1]} ++ clauses,
+                    0,
+                );
+            defer alloc.free(oracle_source);
+            errdefer std.debug.print("AstGen matrix mismatch: {s}\n", .{oracle_source});
 
-                        const declaration: zast.FunctionDeclaration = .{
-                            .modifier = entry.modifier,
-                            .parameters = if (is_named) &named_param else &unnamed_param,
-                            .return_type = word_type,
-                            .inferred_error_set = inferred_err,
-                            .alignment = if (has_align) align_16 else null,
-                            .calling_convention = if (has_callconv) callconv_c else null,
-                            .body = if (is_named and !is_extern) return_value else .{},
-                        };
-                        const builder_opts: zast.Builder.FuncOptions = .{
-                            .modifier = entry.modifier,
-                            .inferred_error_set = inferred_err,
-                            .alignment = if (has_align) builder_align else null,
-                            .calling_convention = if (has_callconv) builder_cc else null,
-                        };
-                        const builder_body: []const zast.Block.Statement =
-                            if (is_extern) &.{} else &.{builder_ret};
+            var parsed = try Ast.parse(alloc, oracle_source, .{ .mode = .zig });
+            defer parsed.deinit(alloc);
+            const zig_accepts = parsed.errors.len == 0 and astgen_blk: {
+                var zir = try std.zig.AstGen.generate(alloc, parsed);
+                defer zir.deinit(alloc);
+                break :astgen_blk !zir.hasCompileErrors();
+            };
 
-                        if (zig_accepts) {
-                            accepted += 1;
-                            var owned = if (is_named)
-                                try helpers.emitOwnedDeclaration(
-                                    allocator,
-                                    &declaration,
-                                    "target",
-                                    .public,
-                                )
-                            else
-                                try helpers.emitOwnedDeclaration(
-                                    allocator,
-                                    zast.Declaration{
-                                        .value = zast.Expression.fromType(&declaration),
-                                    },
-                                    "Target",
-                                    .public,
-                                );
-                            defer owned.deinit(allocator);
-                            try helpers.expectConstructedAst(
-                                allocator,
-                                &owned.tree,
-                                oracle_source,
-                            );
-                            try expectAstGenClean(allocator, owned.tree);
-                            if (is_named) {
-                                _ = try builder.func(
-                                    &.{builder_param},
-                                    builder_word,
-                                    builder_body,
-                                    builder_opts,
-                                );
-                            }
-                        } else {
-                            rejected += 1;
-                            var raw_ctx = try zast.AstContext.init(allocator);
-                            defer raw_ctx.deinit(allocator);
-                            if (is_named) {
-                                try testing.expectError(
-                                    error.InvalidFunctionModifier,
-                                    raw_ctx.emitDecl(allocator, declaration, "target", .public),
-                                );
-                                try testing.expectError(
-                                    error.InvalidFunctionModifier,
-                                    raw_ctx.emitMember(allocator, declaration, "target", .public),
-                                );
-                                try helpers.expectUntouchedContext(&raw_ctx);
-                                try testing.expectError(
-                                    error.InvalidFunctionModifier,
-                                    zast.Validation.validate(allocator, &declaration, .{}, null),
-                                );
-                                try helpers.expectCheckedRejected(
-                                    &declaration,
-                                    "target",
-                                    error.InvalidFunctionModifier,
-                                );
-                                try testing.expectError(
-                                    error.InvalidFunctionModifier,
-                                    builder.func(
-                                        &.{builder_param},
-                                        builder_word,
-                                        builder_body,
-                                        builder_opts,
-                                    ),
-                                );
-                            } else {
-                                try testing.expectError(
-                                    error.InvalidFunctionModifier,
-                                    raw_ctx.emitType(allocator, declaration),
-                                );
-                                try helpers.expectUntouchedContext(&raw_ctx);
-                                var checked = try zast.AstContext.init(allocator);
-                                defer checked.deinit(allocator);
-                                try testing.expectError(
-                                    error.InvalidFunctionModifier,
-                                    checked.emitChecked(
-                                        allocator,
-                                        zast.Declaration{
-                                            .value = zast.Expression.fromType(&declaration),
-                                        },
-                                        "Target",
-                                        .public,
-                                    ),
-                                );
-                                try testing.expectEqual(
-                                    zast.AstContext.LifecycleState.building,
-                                    checked.state,
-                                );
-                                try helpers.expectUntouchedContext(&checked);
-                            }
-                        }
-                    }
+            const decl: FnDecl = .{
+                .modifier = entry[0],
+                .parameters = if (is_named) &value_param else &unnamed_param,
+                .return_type = u32_ty,
+                .inferred_error_set = inferred_err,
+                .alignment = if (has_align) align_16 else null,
+                .@"addrspace" = if (has_addrspace) space_generic else null,
+                .@"linksection" = if (has_linksection) section_text else null,
+                .calling_convention = if (has_callconv) callconv_c else null,
+                .body = if (is_named and !is_extern) return_value_body else .{},
+            };
+
+            if (zig_accepts) {
+                accepted += 1;
+                const alias: Decl = .{ .value = Expr.fromType(&decl) };
+                var owned = if (is_named)
+                    try helpers.emitOwnedDeclaration(alloc, &decl, "target", .public)
+                else
+                    try helpers.emitOwnedDeclaration(alloc, alias, "Target", .public);
+                defer owned.deinit(alloc);
+                try helpers.expectConstructedAst(alloc, &owned.tree, oracle_source);
+                try helpers.expectAstGenCleanTree(alloc, owned.tree);
+                try helpers.expectAstGenClean(alloc, oracle_source);
+                if (is_named) {
+                    _ = builder.reset(.retain_capacity);
+                    _ = try builder.create(FnDecl, decl);
                 }
+            } else {
+                rejected += 1;
+                try expectRejectedMatrixCase(alloc, is_named, &decl);
             }
         }
     }
 
-    try testing.expectEqual(@as(usize, 38), accepted);
-    try testing.expectEqual(@as(usize, 58), rejected);
+    try testing.expectEqual(@as(usize, 146), accepted);
+    try testing.expectEqual(@as(usize, 238), rejected);
 }
 
-test "Builder.func formats extern libraries, noalias, !T, align, and callconv" {
-    const allocator = std.testing.allocator;
-    var builder = zast.Builder.init(allocator);
-    defer builder.deinit();
+test "Builder constructs functions with extern libraries, noalias, !T, align, and callconv" {
+    var bld = zast.Builder.init(testing.allocator);
+    defer bld.deinit();
+    const ops: Bld = .{ .builder = &bld };
 
-    const type_id = try builder.identRaw("type");
-    const elem_type = try builder.ident("T");
-    const word_type = try builder.identRaw("u32");
-    const arr_type = try builder.expr(.array_type, .{
-        .length = try builder.uint(4),
-        .child_type = elem_type,
-    });
-    const src_type = try builder.expr(.pointer_type, .{
-        .kind = .single,
-        .child_type = arr_type,
-        .is_const = true,
-    });
-    const dst_type = try builder.expr(.pointer_type, .{
-        .kind = .single,
-        .child_type = arr_type,
-    });
-
-    const src_first = try builder.index(
-        try builder.deref(try builder.ident("src")),
-        try builder.uint(0),
-    );
-    const inline_fn = try builder.func(&.{
-        try builder.param("T", type_id, .{ .qualifier = .@"comptime" }),
-        try builder.param("src", src_type, .{ .qualifier = .@"noalias" }),
-        try builder.param("dst", dst_type, .{ .qualifier = .@"noalias" }),
-    }, elem_type, &.{
-        try builder.stmtReturn(src_first),
-    }, .{
+    const type_id = try bld.identRaw("type");
+    const elem_id = try bld.ident("T");
+    const word_id = try bld.identRaw("u32");
+    const arr_ty = try ops.arrType(4, elem_id);
+    const src_ty = try ops.ptrType(.{ .child_type = arr_ty, .is_const = true });
+    const dst_ty = try ops.ptrType(.{ .child_type = arr_ty });
+    const src_deref = try ops.deref(try bld.ident("src"));
+    const src_first = try ops.index(src_deref, try bld.uint(0));
+    const inline_fn = try bld.create(FnDecl, .{
         .modifier = .@"inline",
+        .parameters = &.{
+            qualParam("T", .@"comptime", type_id.*),
+            qualParam("src", .@"noalias", src_ty.*),
+            qualParam("dst", .@"noalias", dst_ty.*),
+        },
+        .return_type = elem_id.*,
         .inferred_error_set = true,
-        .alignment = try builder.uint(16),
+        .alignment = (try bld.uint(16)).*,
+        .body = .{ .statements = &.{try ops.retStmt(src_first)} },
     });
-
-    var owned_inline = try helpers.emitOwnedDeclaration(allocator, inline_fn, "readLane", .public);
-    defer owned_inline.deinit(allocator);
-    try helpers.expectConstructedAst(
-        allocator,
-        &owned_inline.tree,
+    try helpers.expectRenderedNamed(
+        inline_fn,
+        "readLane",
+        .public,
         "pub inline fn readLane(comptime T: type, noalias src: *const [4]T, " ++
-            "noalias dst: *[4]T) align(16) !T {\n    return src.*[0];\n}",
+            "noalias dst: *[4]T) align(16) !T { return src.*[0]; }",
     );
 
     // Quoted library name from builder.string(raw) is copied independently of caller stack memory.
     var raw_lib = [_]u8{'c'};
-    const quoted_lib = (try builder.string(&raw_lib)).string_literal;
+    const quoted_lib = (try bld.string(&raw_lib)).string_literal;
     raw_lib[0] = 'z';
-    const extern_fn = try builder.func(&.{
-        try builder.param("count", word_type, .{}),
-        try builder.param("mask", word_type, .{}),
-    }, word_type, &.{}, .{
+    const extern_fn = try bld.create(FnDecl, .{
         .modifier = .{ .@"extern" = quoted_lib },
-        .alignment = try builder.uint(16),
-        .calling_convention = try builder.enumLit("c"),
+        .parameters = &.{ param("count", word_id.*), param("mask", word_id.*) },
+        .return_type = word_id.*,
+        .alignment = (try bld.uint(16)).*,
+        .calling_convention = (try bld.enumLit("c")).*,
     });
-
-    var owned_extern = try helpers.emitOwnedDeclaration(allocator, extern_fn, "cMix", .public);
-    defer owned_extern.deinit(allocator);
-    try expectProtoLayout(&owned_extern.tree, owned_extern.tree.rootDecls()[0], .fn_proto, 2);
-    try helpers.expectConstructedAst(
-        allocator,
-        &owned_extern.tree,
+    try expectProto(
+        .pub_fn,
+        "cMix",
+        extern_fn.*,
+        .fn_proto,
+        2,
         "pub extern \"c\" fn cMix(count: u32, mask: u32) align(16) callconv(.c) u32;",
     );
 
     // Arbitrary raw library names with special characters work cleanly via builder.string(...).
-    const quoted_special = (try builder.string("my\"lib")).string_literal;
-    const special_extern = try builder.func(&.{}, null, &.{}, .{
-        .modifier = .{ .@"extern" = quoted_special },
+    const special_extern = try bld.create(FnDecl, .{
+        .modifier = .{ .@"extern" = (try bld.string("my\"lib")).string_literal },
     });
-    var owned_special = try helpers.emitOwnedDeclaration(
-        allocator,
+    try helpers.expectRenderedNamed(
         special_extern,
         "specialMix",
         .public,
-    );
-    defer owned_special.deinit(allocator);
-    try helpers.expectConstructedAst(
-        allocator,
-        &owned_special.tree,
         "pub extern \"my\\\"lib\" fn specialMix() void;",
     );
 
     // Arena-owned extern FunctionDeclaration also round-trips cleanly through Builder.create.
-    const extern_holder = try builder.create(zast.Container, .{
-        .kind = .{ .@"struct" = .{} },
-        .members = &.{
-            .{ .function = .{ .name = "cMix", .declaration = extern_fn, .visibility = .public } },
-        },
-    });
-    var owned_holder = try helpers.emitOwnedDeclaration(
-        allocator,
+    const holder_spec = structOf(&.{fnMem("cMix", extern_fn, .public)});
+    const extern_holder = try bld.create(Container, holder_spec);
+    try helpers.expectRenderedNamed(
         extern_holder,
         "Native",
         .public,
-    );
-    defer owned_holder.deinit(allocator);
-    try helpers.expectConstructedAst(
-        allocator,
-        &owned_holder.tree,
-        \\pub const Native = struct {
-        \\    pub extern "c" fn cMix(count: u32, mask: u32) align(16) callconv(.c) u32;
-        \\};
-        ,
+        "pub const Native = struct { " ++
+            "pub extern \"c\" fn cMix(count: u32, mask: u32) align(16) callconv(.c) u32; };",
     );
 
-    const bare_extern = try builder.func(&.{}, null, &.{}, .{
+    const bare_extern = try bld.create(FnDecl, .{
         .modifier = .{ .@"extern" = null },
-        .calling_convention = try builder.enumLit("inline"),
+        .calling_convention = (try bld.enumLit("inline")).*,
     });
-    var owned_bare = try helpers.emitOwnedDeclaration(allocator, bare_extern, "barrier", .private);
-    defer owned_bare.deinit(allocator);
-    try expectProtoLayout(&owned_bare.tree, owned_bare.tree.rootDecls()[0], .fn_proto_one, 0);
-    try helpers.expectConstructedAst(
-        allocator,
-        &owned_bare.tree,
+    try expectProto(
+        .priv_fn,
+        "barrier",
+        bare_extern.*,
+        .fn_proto_one,
+        0,
         "extern fn barrier() callconv(.@\"inline\") void;",
     );
 }
 
-fn modifierAllocationScenario(backing_allocator: std.mem.Allocator) !void {
-    var allocator_state = std.testing.FailingAllocator.init(
-        backing_allocator,
-        .{ .resize_fail_index = 0 },
-    );
-    const allocator = allocator_state.allocator();
+test "compiled generic anytype smoke functions execute accurately at runtime" {
+    try testing.expectEqual(@as(u64, 42), generated_smoke.genericCast(u64, @as(u32, 42)));
+    try testing.expectEqual(@as(i64, -7), generated_smoke.genericCast(i64, @as(i16, -7)));
+    try testing.expectEqual(@as(u64, 42), generated_smoke.comptimeAnyAdd(10, @as(u32, 32)));
 
-    var builder = zast.Builder.init(allocator);
-    defer builder.deinit();
-
-    const word_type = try builder.identRaw("u32");
-    const ptr_type = try builder.expr(.pointer_type, .{
-        .kind = .single,
-        .child_type = word_type,
-        .is_const = true,
-    });
-    const inline_fn = try builder.func(&.{
-        try builder.param("src", ptr_type, .{ .qualifier = .@"noalias" }),
-        try builder.param("scale", word_type, .{}),
-    }, word_type, &.{
-        try builder.stmtReturn(try builder.binary(
-            .add_wrap,
-            try builder.deref(try builder.ident("src")),
-            try builder.ident("scale"),
-        )),
-    }, .{
-        .modifier = .@"inline",
-        .inferred_error_set = true,
-        .alignment = try builder.uint(16),
-    });
-    const extern_fn = try builder.func(&.{
-        try builder.param("value", word_type, .{}),
-    }, word_type, &.{}, .{
-        .modifier = .{ .@"extern" = "\"c\"" },
-        .alignment = try builder.uint(16),
-        .calling_convention = try builder.enumLit("c"),
-    });
-
-    const rendered_inline = try helpers.renderNamedDescription(
-        allocator,
-        inline_fn,
-        "step",
-        .public,
-    );
-    defer allocator.free(rendered_inline);
-    const rendered_extern = try helpers.renderNamedDescription(
-        allocator,
-        extern_fn,
-        "nativeStep",
-        .public,
-    );
-    defer allocator.free(rendered_extern);
+    const Reader = struct {
+        values: []const u64,
+        pub fn get(self: @This(), index: usize) u64 {
+            return self.values[index] * 2;
+        }
+    };
+    const reader: Reader = .{ .values = &.{ 1, 3, 5, 7 } };
+    var out = [_]u64{ 0, 0, 0, 0 };
+    generated_smoke.fillFromReader(u64, reader, &out, @as(u64, 5));
+    try testing.expectEqualSlices(u64, &.{ 7, 11, 15, 19 }, &out);
 }
 
-test "Builder.func and modified function emission clean up allocation failures" {
-    try std.testing.checkAllAllocationFailures(
-        std.testing.allocator,
-        modifierAllocationScenario,
-        .{},
+fn functionBlockOomScenario(alloc: Allocator) !void {
+    const parameters = [_]Param{
+        param("value", u32_ty),
+        qualParam("_", .@"comptime", bool_ty),
+        param("_", void_ty),
+    };
+    const decode_call = comptime callExpr(dsl.ident("decode"), &.{
+        dsl.ident("value"),
+        dsl.zero,
+        dsl.one,
+    });
+    const inner: Block = .{ .statements = &.{
+        .{ .declaration = .{
+            .name = "first",
+            .declaration = .{ .kind = .variable, .value = dsl.ident("value") },
+        } },
+        setStmt(dsl.ident("first"), comptime unr(.@"try", decode_call)),
+        constDecl("second", null, dsl.ident("first")),
+        retStmt(dsl.ident("second")),
+    } };
+    const decl: FnDecl = .{
+        .parameters = &parameters,
+        .return_type = u32_ty,
+        .body = .{ .statements = &.{.{ .expression = .{ .block = &inner } }} },
+    };
+    try helpers.renderAndFree(alloc, &decl, "identity", .public);
+    try helpers.renderAndFree(alloc, FunctionType{ .declaration = &decl }, "Callback", .public);
+}
+
+fn genericOomScenario(alloc: Allocator) !void {
+    const simple_any: FnDecl = .{ .parameters = &.{anyParam("value", .@"comptime")} };
+    const multi_mixed: FnDecl = .{
+        .parameters = &.{
+            qualParam("Elem", .@"comptime", type_ty),
+            anyParam("reader", .none),
+            param("out", elem_slice),
+            anyParam("extra", .none),
+        },
+        .return_type = elem_ty,
+    };
+    try helpers.renderAndFree(alloc, &simple_any, "simpleAny", .public);
+    try helpers.renderAndFree(alloc, &multi_mixed, "multiMixed", .public);
+    const alias: Decl = .{ .value = Expr.fromType(&multi_mixed) };
+    try helpers.renderAndFree(alloc, alias, "MultiType", .public);
+}
+
+fn modifierBuilderOomScenario(alloc: Allocator) !void {
+    var bld = zast.Builder.init(alloc);
+    defer bld.deinit();
+    const ops: Bld = .{ .builder = &bld };
+
+    const word_id = try bld.identRaw("u32");
+    const ptr_ty = try ops.ptrType(.{ .child_type = word_id, .is_const = true });
+    const sum_expr = try ops.bin(
+        .add_wrap,
+        try ops.deref(try bld.ident("src")),
+        try bld.ident("scale"),
     );
+    const inline_fn = try bld.create(FnDecl, .{
+        .modifier = .@"inline",
+        .parameters = &.{ qualParam("src", .@"noalias", ptr_ty.*), param("scale", word_id.*) },
+        .return_type = word_id.*,
+        .inferred_error_set = true,
+        .alignment = (try bld.uint(16)).*,
+        .body = .{ .statements = &.{try ops.retStmt(sum_expr)} },
+    });
+    const extern_fn = try bld.create(FnDecl, .{
+        .modifier = .{ .@"extern" = "\"c\"" },
+        .parameters = &.{param("value", word_id.*)},
+        .return_type = word_id.*,
+        .alignment = (try bld.uint(16)).*,
+        .calling_convention = (try bld.enumLit("c")).*,
+    });
+    try helpers.renderAndFree(alloc, inline_fn, "step", .public);
+    try helpers.renderAndFree(alloc, extern_fn, "nativeStep", .public);
+}
+
+test "function and block emission clean up allocation failures" {
+    try helpers.checkAllocationFailures(functionBlockOomScenario, .{});
+}
+
+test "generic anytype emission cleans up on every allocation failure" {
+    try helpers.checkAllocationFailures(genericOomScenario, .{});
+}
+
+test "Builder and modified function emission clean up allocation failures" {
+    try helpers.checkAllocationFailures(modifierBuilderOomScenario, .{});
 }

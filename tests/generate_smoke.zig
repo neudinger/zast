@@ -8,245 +8,118 @@
 
 const std = @import("std");
 const zast = @import("zast");
+const dsl = @import("dsl.zig");
 const Block = zast.Block;
 const ControlFlow = zast.ControlFlow;
-const Expression = zast.Expression;
-const FunctionDeclaration = zast.FunctionDeclaration;
-const Parameter = FunctionDeclaration.Parameter;
+const Expr = zast.Expression;
+const FnDecl = zast.FunctionDeclaration;
+const Param = FnDecl.Parameter;
+const Stmt = Block.Statement;
 
-fn ref(comptime expr: Expression) *const Expression {
-    const Holder = struct {
-        const node = expr;
-    };
-    return &Holder.node;
+const bin = dsl.bin;
+const unr = dsl.unr;
+const index = dsl.index;
+const setStmt = dsl.setStmt;
+const retStmt = dsl.retStmt;
+const blockBody = dsl.blockBody;
+
+fn asType(comptime spec: anytype) Expr {
+    return if (@TypeOf(spec) == Expr) spec else dsl.ident(spec);
 }
 
-fn ident(comptime name: []const u8) *const Expression {
-    return ref(.{ .identifier = name });
-}
-
-fn asType(comptime spec: anytype) Expression {
-    return if (@TypeOf(spec) == Expression) spec else .{ .identifier = spec };
-}
-
-fn bin(
-    comptime operator: zast.BinaryOperator,
-    comptime left: *const Expression,
-    comptime right: *const Expression,
-) *const Expression {
-    return ref(.{ .binary = .{ .operator = operator, .left = left, .right = right } });
-}
-
-fn unr(
-    comptime operator: zast.UnaryOperator,
-    comptime operand: *const Expression,
-) *const Expression {
-    return ref(.{ .unary = .{ .operator = operator, .operand = operand } });
-}
-
-fn idx(comptime base: *const Expression, comptime index: *const Expression) *const Expression {
-    return ref(.{ .array_access = .{ .base = base, .index = index } });
-}
-
-fn slc(
-    comptime base: *const Expression,
-    comptime start: *const Expression,
-    comptime end: ?*const Expression,
-    comptime sentinel: ?*const Expression,
-) *const Expression {
-    return ref(.{ .slice = .{ .base = base, .start = start, .end = end, .sentinel = sentinel } });
-}
-
-fn params(comptime specs: anytype) []const Parameter {
-    const Holder = struct {
+fn params(comptime specs: anytype) []const Param {
+    return &struct {
         const items = items_blk: {
-            var result: [specs.len]Parameter = undefined;
-            for (specs, 0..) |spec, pos| {
-                result[pos] = .{ .name = spec[0], .type_spec = .{ .explicit = asType(spec[1]) } };
-            }
+            var result: [specs.len]Param = undefined;
+            for (specs, 0..) |spec, pos| result[pos] = dsl.param(spec[0], asType(spec[1]));
             break :items_blk result;
         };
-    };
-    return &Holder.items;
+    }.items;
 }
 
-fn fnBody(
-    comptime func_params: anytype,
-    comptime return_type: anytype,
-    comptime statements: []const Block.Statement,
-) FunctionDeclaration {
+fn fnBody(comptime sig: anytype, comptime ret: anytype, comptime stmts: []const Stmt) FnDecl {
     return .{
-        .parameters = if (@TypeOf(func_params) == []const Parameter)
-            func_params
-        else
-            params(func_params),
-        .return_type = asType(return_type),
-        .body = .{ .statements = statements },
+        .parameters = if (@TypeOf(sig) == []const Param) sig else params(sig),
+        .return_type = asType(ret),
+        .body = .{ .statements = stmts },
     };
 }
 
-fn makeFn(
-    comptime func_params: anytype,
-    comptime return_type: anytype,
-    comptime statement: Block.Statement,
-) FunctionDeclaration {
-    return fnBody(func_params, return_type, &.{statement});
+fn retFn(comptime sig: anytype, comptime ret: anytype, comptime val: Expr) FnDecl {
+    return fnBody(sig, ret, &.{retStmt(val)});
 }
 
-fn retFn(
-    comptime func_params: anytype,
-    comptime return_type: anytype,
-    comptime value: *const Expression,
-) FunctionDeclaration {
-    return makeFn(func_params, return_type, .{ .return_value = value.* });
+fn setFn(comptime sig: anytype, comptime target: Expr, comptime val: Expr) FnDecl {
+    return fnBody(sig, "void", &.{setStmt(target, val)});
 }
 
-fn setFn(
-    comptime func_params: anytype,
-    comptime target: *const Expression,
-    comptime value: *const Expression,
-) FunctionDeclaration {
-    return makeFn(func_params, "void", assignStmt(target, value));
+fn varDecl(comptime name: []const u8, comptime typ: []const u8, comptime val: Expr) Stmt {
+    return .{ .declaration = .{ .name = name, .declaration = .{
+        .kind = .variable,
+        .type_expression = dsl.ident(typ),
+        .value = val,
+    } } };
 }
 
-fn declStmt(
-    comptime name: []const u8,
-    comptime mutable: bool,
-    comptime type_spec: anytype,
-    comptime value: *const Expression,
-) Block.Statement {
-    return .{ .declaration = .{
-        .name = name,
-        .declaration = .{
-            .kind = if (mutable) .variable else .constant,
-            .type_expression = if (@TypeOf(type_spec) == @TypeOf(null)) null else asType(type_spec),
-            .value = value.*,
-        },
-    } };
+fn asU64(comptime val: Expr) Expr {
+    return comptime dsl.builtinCall("@as", &.{ u64_ty, val });
 }
 
-fn assignStmt(
-    comptime target: *const Expression,
-    comptime value: *const Expression,
-) Block.Statement {
-    return .{ .assignment = .{ .target = target.*, .value = value.* } };
-}
+const lhs = dsl.ident("left");
+const mid = dsl.ident("middle");
+const rhs = dsl.ident("right");
+const vals = dsl.ident("values");
+const txt = dsl.ident("text");
+const off = dsl.ident("offset");
+const beg = dsl.ident("start");
+const end_id = dsl.ident("end");
+const opt = dsl.ident("maybe");
+const idx_id = dsl.ident("index");
+const sum_id = dsl.ident("total");
+const out_id = dsl.ident("out");
+const val_id = dsl.ident("value");
+const flag_id = dsl.ident("flag");
+const elem_id = dsl.ident("elem");
+const zero = dsl.zero;
+const one = dsl.one;
+const two = dsl.two;
+const four = dsl.four;
+const u64_ty = dsl.u64_ty;
+const brk_body = dsl.stmtBody(dsl.breakStmt(null, null));
+const cnt_body = dsl.stmtBody(dsl.contStmt(null, null));
 
-fn blkBody(comptime statements: []const Block.Statement) ControlFlow.Body {
-    return .{ .block = .{ .statements = statements } };
-}
-
-fn stmtBody(comptime statement: Block.Statement) ControlFlow.Body {
-    const Holder = struct {
-        const item = statement;
-    };
-    return .{ .statement = &Holder.item };
-}
-
-fn ifExpr(
-    comptime cond: *const Expression,
-    comptime then_expr: *const Expression,
-    comptime else_expr: *const Expression,
-) *const Expression {
-    return ref(.{ .@"if" = &.{
-        .condition = cond,
-        .then_expression = then_expr,
-        .else_expression = else_expr,
-    } });
-}
-
-fn builtinCall(comptime name: []const u8, comptime args: []const Expression) *const Expression {
-    return ref(.{ .builtin_call = .{ .name = name, .arguments = args } });
-}
-
-const lhs = ident("left");
-const mid = ident("middle");
-const rhs = ident("right");
-const vals = ident("values");
-const txt = ident("text");
-const off = ident("offset");
-const beg = ident("start");
-const end_id = ident("end");
-const opt = ident("maybe");
-const idx_id = ident("index");
-const sum_id = ident("total");
-const out_id = ident("out");
-const zero = ref(.{ .integer_literal = "0" });
-const one = ref(.{ .integer_literal = "1" });
-const two = ref(.{ .integer_literal = "2" });
-const four = ref(.{ .integer_literal = "4" });
-
-const const_u64s: Expression = .{
-    .pointer_type = .{ .kind = .{ .slice = null }, .child_type = ident("u64"), .is_const = true },
-};
-const mut_u64s: Expression = .{
-    .pointer_type = .{ .kind = .{ .slice = null }, .child_type = ident("u64") },
-};
-const arr_four_u64: Expression = .{ .array_type = .{ .length = four, .child_type = ident("u64") } };
-const ptr_arr_four: Expression = .{ .pointer_type = .{ .child_type = ref(arr_four_u64) } };
-const trace_ty: Expression = .{
-    .pointer_type = .{
-        .kind = .{ .slice = null },
-        .child_type = ref(.{
-            .array_type = .{ .length = two, .child_type = ident("u64") },
-        }),
-    },
-};
-const sent_u8s: Expression = .{
-    .pointer_type = .{ .kind = .{ .slice = zero }, .child_type = ident("u8"), .is_const = true },
-};
-const ptr_u64: Expression = .{ .pointer_type = .{ .child_type = ident("u64") } };
-const opt_u64: Expression = .{ .optional_type = ident("u64") };
-const opt_ptr_u64: Expression = .{ .optional_type = ref(ptr_u64) };
-const smoke_err_set: Expression = .{ .error_set_type = &.{"Empty"} };
-const err_u64: Expression = .{ .error_union_type = .{
-    .error_set = ref(smoke_err_set),
-    .payload_type = ident("u64"),
-} };
+const const_u64s = dsl.sliceType(u64_ty, true, null);
+const mut_u64s = dsl.sliceType(u64_ty, false, null);
+const ptr_arr_four = dsl.singlePtr(dsl.arrType(four, u64_ty, null), false);
+const trace_ty = dsl.sliceType(dsl.arrType(two, u64_ty, null), false, null);
+const sent_u8s = dsl.sliceType(dsl.u8_ty, true, zero);
+const ptr_u64 = dsl.singlePtr(u64_ty, false);
+const opt_u64 = dsl.optType(u64_ty);
+const err_u64 = dsl.errUnion(.{ .error_set_type = &.{"Empty"} }, u64_ty);
 
 const signed_triple = params(.{ .{ "left", "i64" }, .{ "middle", "i64" }, .{ "right", "i64" } });
 const shift_triple = params(.{ .{ "left", "u64" }, .{ "middle", "u64" }, .{ "right", "u6" } });
 const bool_triple = params(.{ .{ "left", "bool" }, .{ "middle", "bool" }, .{ "right", "bool" } });
+const u64_pair = params(.{ .{ "left", "u64" }, .{ "right", "u64" } });
 const vals_off = params(.{ .{ "values", const_u64s }, .{ "offset", "usize" } });
 const vals_beg = params(.{ .{ "values", const_u64s }, .{ "start", "usize" } });
 const vals_rng = params(.{ .{ "values", const_u64s }, .{ "start", "usize" }, .{ "end", "usize" } });
 const txt_beg = params(.{ .{ "text", sent_u8s }, .{ "start", "usize" } });
 const txt_rng = params(.{ .{ "text", sent_u8s }, .{ "start", "usize" }, .{ "end", "usize" } });
 
-const call_open = ref(.{
-    .call = .{ .callee = ident("sliceOpen"), .arguments = &.{ vals.*, one.* } },
-});
-const eq_chain_body = bin(.equal_equal, bin(.equal_equal, lhs, mid), rhs);
-const bit_mix_body = bin(.bit_or, bin(.bit_and, lhs, mid), unr(.bit_not, rhs));
-const unwrap_opt = ref(.{ .unwrap_optional = opt });
-
-const value_if_expr = ifExpr(ident("flag"), lhs, rhs);
-const else_if_value = ifExpr(
-    bin(.less_than, ident("value"), zero),
-    one,
-    ifExpr(bin(.equal_equal, ident("value"), zero), two, ref(.{ .integer_literal = "3" })),
-);
-const values_len = ref(.{ .field_access = .{ .base = vals, .name = "len" } });
-const item_id = ident("item");
-const item_deref = ref(.{ .deref = item_id });
-const cur_elem = idx(vals, idx_id);
+const values_len = dsl.field(vals, "len");
+const item_deref = dsl.deref(dsl.ident("item"));
+const cur_elem = index(vals, idx_id);
 const index_step: ControlFlow.ContinueExpression = .{
-    .assignment = .{ .target = idx_id.*, .value = bin(.add, idx_id, one).* },
+    .assignment = .{ .target = idx_id, .value = bin(.add, idx_id, one) },
 };
 const index_lt_len = bin(.less_than, idx_id, values_len);
-const index_as_u64 = builtinCall("@as", &.{
-    ident("u64").*,
-    builtinCall("@intCast", &.{idx_id.*}).*,
-});
-const err_name_len = builtinCall("@as", &.{
-    ident("u64").*,
-    .{ .field_access = .{
-        .base = builtinCall("@errorName", &.{ident("err").*}),
-        .name = "len",
-    } },
-});
+const index_as_u64 = asU64(dsl.builtinCall("@intCast", &.{idx_id}));
+const err_name_len = asU64(dsl.field(dsl.builtinCall("@errorName", &.{dsl.ident("err")}), "len"));
+const call_open = dsl.callExpr(dsl.ident("sliceOpen"), &.{ vals, one });
+const read_item = dsl.callExpr(dsl.field(dsl.ident("reader"), "get"), &.{idx_id});
 
-const smoke_functions = [_]struct { []const u8, FunctionDeclaration }{
+const smoke_functions = [_]struct { []const u8, FnDecl }{
     // Operator precedence, associativity, bitwise mixing, comparison chaining, and `%`.
     .{ "subRight", retFn(signed_triple, "i64", bin(.sub, lhs, bin(.sub, mid, rhs))) },
     .{ "subLeft", retFn(signed_triple, "i64", bin(.sub, bin(.sub, lhs, mid), rhs)) },
@@ -263,233 +136,163 @@ const smoke_functions = [_]struct { []const u8, FunctionDeclaration }{
     .{ "bitwiseMix", retFn(
         .{ .{ "left", "u32" }, .{ "middle", "u32" }, .{ "right", "u32" } },
         "u32",
-        bit_mix_body,
+        bin(.bit_or, bin(.bit_and, lhs, mid), unr(.bit_not, rhs)),
     ) },
     .{ "nestedEqual", retFn(
         .{ .{ "left", "u32" }, .{ "middle", "u32" }, .{ "right", "bool" } },
         "bool",
-        eq_chain_body,
+        bin(.equal_equal, bin(.equal_equal, lhs, mid), rhs),
     ) },
-    .{ "remainderOp", retFn(
-        .{ .{ "left", "u64" }, .{ "right", "u64" } },
-        "u64",
-        bin(.mod, lhs, rhs),
-    ) },
+    .{ "remainderOp", retFn(u64_pair, "u64", bin(.mod, lhs, rhs)) },
 
     // Indexing, slicing, dereference, optional unwrap, call chaining, and lvalue writes.
-    .{ "readIndexed", retFn(vals_off, "u64", idx(vals, bin(.add, off, one))) },
+    .{ "readIndexed", retFn(vals_off, "u64", index(vals, bin(.add, off, one))) },
     .{ "writeIndexed", setFn(
         .{ .{ "values", mut_u64s }, .{ "offset", "usize" }, .{ "value", "u64" } },
-        idx(vals, off),
-        ident("value"),
+        index(vals, off),
+        val_id,
     ) },
     .{ "copyNested", setFn(
         .{ .{ "trace", trace_ty }, .{ "row", "usize" }, .{ "col", "usize" }, .{ "out", mut_u64s } },
-        idx(ident("out"), zero),
-        idx(idx(ident("trace"), ident("row")), ident("col")),
+        index(out_id, zero),
+        index(index(dsl.ident("trace"), dsl.ident("row")), dsl.ident("col")),
     ) },
-    .{ "sliceClosed", retFn(vals_rng, const_u64s, slc(vals, beg, end_id, null)) },
-    .{ "sliceOpen", retFn(vals_beg, const_u64s, slc(vals, beg, null, null)) },
-    .{ "sliceSentinelClosed", retFn(txt_rng, sent_u8s, slc(txt, beg, end_id, zero)) },
-    .{ "sliceSentinelOpen", retFn(txt_beg, sent_u8s, slc(txt, beg, null, zero)) },
-    .{ "swapDeref", .{
-        .parameters = params(.{ .{ "target", ptr_u64 }, .{ "next", "u64" } }),
-        .return_type = asType("u64"),
-        .body = .{ .statements = &[_]Block.Statement{
-            .{ .declaration = .{
-                .name = "prev",
-                .declaration = .{ .value = .{ .deref = ident("target") } },
-            } },
-            .{ .assignment = .{
-                .target = .{ .deref = ident("target") },
-                .value = ident("next").*,
-            } },
-            .{ .return_value = ident("prev").* },
-        } },
-    } },
-    .{ "unwrapValue", retFn(.{.{ "maybe", opt_u64 }}, "u64", unwrap_opt) },
+    .{ "sliceClosed", retFn(vals_rng, const_u64s, dsl.slice(vals, beg, end_id, null)) },
+    .{ "sliceOpen", retFn(vals_beg, const_u64s, dsl.slice(vals, beg, null, null)) },
+    .{ "sliceSentinelClosed", retFn(txt_rng, sent_u8s, dsl.slice(txt, beg, end_id, zero)) },
+    .{ "sliceSentinelOpen", retFn(txt_beg, sent_u8s, dsl.slice(txt, beg, null, zero)) },
+    .{ "swapDeref", fnBody(.{ .{ "target", ptr_u64 }, .{ "next", "u64" } }, "u64", &.{
+        dsl.constDecl("prev", null, dsl.deref(dsl.ident("target"))),
+        setStmt(dsl.deref(dsl.ident("target")), dsl.ident("next")),
+        retStmt(dsl.ident("prev")),
+    }) },
+    .{ "unwrapValue", retFn(.{.{ "maybe", opt_u64 }}, "u64", dsl.unwrap(opt)) },
     .{ "writeOptionalPtr", setFn(
-        .{ .{ "maybe", opt_ptr_u64 }, .{ "value", "u64" } },
-        ref(.{ .deref = unwrap_opt }),
-        ident("value"),
+        .{ .{ "maybe", dsl.optType(ptr_u64) }, .{ "value", "u64" } },
+        dsl.deref(dsl.unwrap(opt)),
+        val_id,
     ) },
-    .{ "callThenIndex", retFn(vals_off, "u64", idx(call_open, off)) },
+    .{ "callThenIndex", retFn(vals_off, "u64", index(call_open, off)) },
 
     // Control flow: value if, if/else if, captures, for, inline for, while, break, continue.
     .{ "selectPlusOne", retFn(
         .{ .{ "flag", "bool" }, .{ "left", "u64" }, .{ "right", "u64" } },
         "u64",
-        bin(.add, value_if_expr, one),
+        bin(.add, dsl.ifExpr(flag_id, lhs, rhs), one),
     ) },
-    .{ "classifyValue", retFn(.{.{ "value", "i64" }}, "u8", else_if_value) },
-    .{ "classifyBranch", fnBody(.{.{ "value", "i64" }}, "u8", &.{
+    .{ "classifyValue", retFn(
+        .{.{ "value", "i64" }},
+        "u8",
+        dsl.ifExpr(
+            bin(.less_than, val_id, zero),
+            one,
+            dsl.ifExpr(bin(.equal_equal, val_id, zero), two, dsl.intLit("3")),
+        ),
+    ) },
+    .{ "classifyBranch", fnBody(.{.{ "value", "i64" }}, "u8", &.{dsl.ifStmt(
+        bin(.less_than, val_id, zero),
+        dsl.stmtBody(retStmt(one)),
+        dsl.stmtBody(dsl.ifStmt(
+            bin(.equal_equal, val_id, zero),
+            blockBody(&.{retStmt(two)}),
+            blockBody(&.{retStmt(dsl.intLit("3"))}),
+        )),
+    )}) },
+    .{ "optionalFallback", fnBody(.{ .{ "maybe", opt_u64 }, .{ "fallback", "u64" } }, "u64", &.{
         .{ .@"if" = .{
-            .condition = bin(.less_than, ident("value"), zero),
-            .then_body = stmtBody(.{ .return_value = one.* }),
-            .else_branch = .{ .body = stmtBody(.{ .@"if" = .{
-                .condition = bin(.equal_equal, ident("value"), zero),
-                .then_body = blkBody(&.{.{ .return_value = two.* }}),
-                .else_branch = .{
-                    .body = blkBody(&.{.{ .return_value = .{ .integer_literal = "3" } }}),
-                },
-            } }) },
+            .condition = dsl.ref(opt),
+            .payload_capture = dsl.cap("found", false),
+            .then_body = dsl.stmtBody(retStmt(dsl.ident("found"))),
+            .else_branch = .{ .body = dsl.stmtBody(retStmt(dsl.ident("fallback"))) },
         } },
     }) },
-    .{ "optionalFallback", fnBody(
-        .{ .{ "maybe", opt_u64 }, .{ "fallback", "u64" } },
-        "u64",
-        &.{.{ .@"if" = .{
-            .condition = opt,
-            .payload_capture = .{ .name = "found" },
-            .then_body = stmtBody(.{ .return_value = ident("found").* }),
-            .else_branch = .{ .body = stmtBody(.{ .return_value = ident("fallback").* }) },
-        } }},
-    ) },
-    .{ "errorFallback", fnBody(
-        .{ .{ "result", err_u64 }, .{ "fallback", "u64" } },
-        "u64",
-        &.{.{ .@"if" = .{
-            .condition = ident("result"),
-            .payload_capture = .{ .name = "found" },
-            .then_body = blkBody(&.{.{ .return_value = ident("found").* }}),
+    .{ "errorFallback", fnBody(.{ .{ "result", err_u64 }, .{ "fallback", "u64" } }, "u64", &.{
+        .{ .@"if" = .{
+            .condition = dsl.ref(dsl.ident("result")),
+            .payload_capture = dsl.cap("found", false),
+            .then_body = blockBody(&.{retStmt(dsl.ident("found"))}),
             .else_branch = .{
                 .capture = "err",
-                .body = blkBody(&.{
-                    .{ .return_value = bin(.add, ident("fallback"), err_name_len).* },
-                }),
+                .body = blockBody(&.{retStmt(bin(.add, dsl.ident("fallback"), err_name_len))}),
             },
-        } }},
-    ) },
-    .{ "scaleInPlace", fnBody(.{.{ "values", mut_u64s }}, "void", &.{
-        .{ .@"for" = .{
-            .inputs = &.{
-                .{ .expression = vals.* },
-                .{ .range = .{ .start = zero.*, .end = null } },
-            },
-            .captures = &.{ .{ .name = "item", .by_pointer = true }, .{ .name = "index" } },
-            .body = blkBody(&.{assignStmt(item_deref, bin(.add, item_deref, index_as_u64))}),
         } },
     }) },
-    .{ "unrolledSquares", fnBody(.{.{ "out", ptr_arr_four }}, "void", &.{
-        .{ .@"for" = .{
-            .is_inline = true,
-            .inputs = &.{.{ .range = .{ .start = zero.*, .end = four.* } }},
-            .captures = &.{.{ .name = "index" }},
-            .body = blkBody(&.{
-                assignStmt(idx(out_id, idx_id), bin(.mul, index_as_u64, index_as_u64)),
-            }),
-        } },
-    }) },
+    .{ "scaleInPlace", fnBody(.{.{ "values", mut_u64s }}, "void", &.{dsl.forStmt(
+        &.{ .{ .expression = vals }, dsl.rangeInput(zero, null) },
+        &.{ dsl.cap("item", true), dsl.cap("index", false) },
+        blockBody(&.{setStmt(item_deref, bin(.add, item_deref, index_as_u64))}),
+        null,
+    )}) },
+    .{ "unrolledSquares", fnBody(.{.{ "out", ptr_arr_four }}, "void", &.{.{ .@"for" = .{
+        .is_inline = true,
+        .inputs = &.{dsl.rangeInput(zero, four)},
+        .captures = &.{dsl.cap("index", false)},
+        .body = blockBody(&.{
+            setStmt(index(out_id, idx_id), bin(.mul, index_as_u64, index_as_u64)),
+        }),
+    } }}) },
     .{ "sumEvenUntilZero", fnBody(.{.{ "values", const_u64s }}, "u64", &.{
-        declStmt("total", true, "u64", zero),
-        declStmt("index", true, "usize", zero),
+        varDecl("total", "u64", zero),
+        varDecl("index", "usize", zero),
         .{ .@"while" = .{
-            .condition = index_lt_len,
+            .condition = dsl.ref(index_lt_len),
             .continue_expression = &index_step,
-            .body = blkBody(&.{
-                declStmt("elem", false, null, cur_elem),
-                .{ .@"if" = .{
-                    .condition = bin(.equal_equal, ident("elem"), zero),
-                    .then_body = stmtBody(.{ .@"break" = .{} }),
-                } },
-                .{ .@"if" = .{
-                    .condition = bin(.bang_equal, bin(.mod, ident("elem"), two), zero),
-                    .then_body = stmtBody(.{ .@"continue" = .{} }),
-                } },
-                assignStmt(sum_id, bin(.add, sum_id, ident("elem"))),
+            .body = blockBody(&.{
+                dsl.constDecl("elem", null, cur_elem),
+                dsl.ifStmt(bin(.equal_equal, elem_id, zero), brk_body, null),
+                dsl.ifStmt(bin(.bang_equal, bin(.mod, elem_id, two), zero), cnt_body, null),
+                setStmt(sum_id, bin(.add, sum_id, elem_id)),
             }),
         } },
-        .{ .return_value = sum_id.* },
+        retStmt(sum_id),
     }) },
     .{ "findFirstZero", fnBody(.{.{ "values", const_u64s }}, "usize", &.{
-        declStmt("index", true, "usize", zero),
+        varDecl("index", "usize", zero),
         .{ .@"while" = .{
-            .condition = index_lt_len,
+            .condition = dsl.ref(index_lt_len),
             .continue_expression = &index_step,
-            .body = blkBody(&.{.{ .@"if" = .{
-                .condition = bin(.equal_equal, cur_elem, zero),
-                .then_body = stmtBody(.{ .@"break" = .{} }),
-            } }}),
-            .else_branch = .{ .body = blkBody(&.{.{ .return_value = values_len.* }}) },
+            .body = blockBody(&.{dsl.ifStmt(bin(.equal_equal, cur_elem, zero), brk_body, null)}),
+            .else_branch = .{ .body = blockBody(&.{retStmt(values_len)}) },
         } },
-        .{ .return_value = idx_id.* },
+        retStmt(idx_id),
     }) },
     .{ "writeSelected", setFn(
-        .{
-            .{ "flag", "bool" },
-            .{ "left", ptr_u64 },
-            .{ "right", ptr_u64 },
-            .{ "value", "u64" },
-        },
-        ifExpr(ident("flag"), ref(.{ .deref = lhs }), ref(.{ .deref = rhs })),
-        ifExpr(ident("flag"), bin(.add, ident("value"), one), bin(.add, ident("value"), two)),
+        .{ .{ "flag", "bool" }, .{ "left", ptr_u64 }, .{ "right", ptr_u64 }, .{ "value", "u64" } },
+        dsl.ifExpr(flag_id, dsl.deref(lhs), dsl.deref(rhs)),
+        dsl.ifExpr(flag_id, bin(.add, val_id, one), bin(.add, val_id, two)),
     ) },
 
     // Generic function signatures: comptime + anytype, multiple anytype, mixed typed/anytype.
     .{ "genericCast", retFn(
-        @as([]const Parameter, &.{
-            .{
-                .name = "Target",
-                .qualifier = .@"comptime",
-                .type_spec = .{ .explicit = .{ .identifier = "type" } },
-            },
-            .{ .name = "value", .type_spec = .@"anytype" },
+        @as([]const Param, &.{
+            dsl.qualParam("Target", .@"comptime", dsl.type_ty),
+            dsl.anyParam("value", .none),
         }),
         "Target",
-        builtinCall("@as", &.{ ident("Target").*, ident("value").* }),
+        dsl.builtinCall("@as", &.{ dsl.ident("Target"), val_id }),
     ) },
     .{ "comptimeAnyAdd", retFn(
-        @as([]const Parameter, &.{
-            .{ .name = "offset", .qualifier = .@"comptime", .type_spec = .@"anytype" },
-            .{ .name = "value", .type_spec = .@"anytype" },
+        @as([]const Param, &.{
+            dsl.anyParam("offset", .@"comptime"),
+            dsl.anyParam("value", .none),
         }),
         "u64",
-        bin(
-            .add,
-            builtinCall("@as", &.{ ident("u64").*, ident("offset").* }),
-            builtinCall("@as", &.{ ident("u64").*, ident("value").* }),
-        ),
+        bin(.add, asU64(off), asU64(val_id)),
     ) },
     .{ "fillFromReader", fnBody(
-        @as([]const Parameter, &.{
-            .{
-                .name = "Elem",
-                .qualifier = .@"comptime",
-                .type_spec = .{ .explicit = .{ .identifier = "type" } },
-            },
-            .{ .name = "reader", .type_spec = .@"anytype" },
-            .{
-                .name = "out",
-                .type_spec = .{
-                    .explicit = .{
-                        .pointer_type = .{ .kind = .{ .slice = null }, .child_type = ident("Elem") },
-                    },
-                },
-            },
-            .{ .name = "extra", .type_spec = .@"anytype" },
+        @as([]const Param, &.{
+            dsl.qualParam("Elem", .@"comptime", dsl.type_ty),
+            dsl.anyParam("reader", .none),
+            dsl.param("out", dsl.sliceType(dsl.ident("Elem"), false, null)),
+            dsl.anyParam("extra", .none),
         }),
         "void",
-        &.{.{ .@"for" = .{
-            .inputs = &.{
-                .{ .expression = out_id.* },
-                .{ .range = .{ .start = zero.*, .end = null } },
-            },
-            .captures = &.{ .{ .name = "item", .by_pointer = true }, .{ .name = "index" } },
-            .body = blkBody(&.{assignStmt(
-                item_deref,
-                bin(
-                    .add,
-                    ref(.{ .call = .{
-                        .callee = ref(.{ .field_access = .{
-                            .base = ident("reader"),
-                            .name = "at",
-                        } }),
-                        .arguments = &.{idx_id.*},
-                    } }),
-                    ident("extra"),
-                ),
-            )}),
-        } }},
+        &.{dsl.forStmt(
+            &.{ .{ .expression = out_id }, dsl.rangeInput(zero, null) },
+            &.{ dsl.cap("item", true), dsl.cap("index", false) },
+            blockBody(&.{setStmt(item_deref, bin(.add, read_item, dsl.ident("extra")))}),
+            null,
+        )},
     ) },
 };
 

@@ -4,23 +4,41 @@
 //! `comptime_int`), arbitrary-width decimal and hexadecimal bigint strings, escaped Zig
 //! string and character literals, and zero-allocation `bool` / `null` / `undefined` values.
 //!
+//! ## Constructors and validators
+//!
+//! - `uint(allocator, base, value)` formats unsigned integers and nonnegative `comptime_int`
+//!   values in `.decimal` (`42`) or lowercase `.hex` (`0x2a`).
+//! - `int(allocator, value)` formats any signed, unsigned, or `comptime_int` integer, wrapping
+//!   negative magnitudes structurally in `.unary = .{ .operator = .negation, ... }`.
+//! - `bigUint(allocator, base, digits)` validates and formats arbitrary-width decimal or hex
+//!   digit strings without allocating on invalid input.
+//! - `string` and `char` escape arbitrary bytes and Unicode scalar values via Zig `0.17.0`'s
+//!   `std.zig.fmtString` and `std.zig.fmtChar`.
+//! - `validate(kind, spelling)` verifies single-token `.number`, `.integer`, `.string`, and
+//!   `.char` spellings with zero heap allocation.
+//!
 //! ## Ownership and errors
 //!
-//! Allocating helpers (`uint`, `uintHex`, `int`, `bigUintDecimal`, `bigUintHex`, `string`,
-//! `char`) allocate token spellings — and, for negative integers in `int`, the inner
-//! magnitude `Expression` node — using `allocator`. Supply a parent arena allocator (such as
-//! `Builder.allocator()` or a caller-managed `std.heap.ArenaAllocator`) so descriptor
-//! allocations are released together after emission.
+//! Allocating helpers (`uint`, `int`, `bigUint`, `string`, `char`) allocate token spellings —
+//! and, for negative integers in `int`, the inner magnitude `Expression` node — using
+//! `allocator`. Supply a parent arena allocator (such as `Builder.allocator()` or a
+//! caller-managed `std.heap.ArenaAllocator`) so descriptor allocations are released together
+//! after emission. Individual spellings do not need per-expression `deinit` when arena-owned;
+//! if allocated from a general-purpose allocator, free `.integer_literal`/`.string_literal`/
+//! `.char_literal` (and, for negative `int`, the `.unary.operand` node too).
 //!
-//! `boolean`, `null_value`, `undefined_value`, and all `validate*` functions allocate nothing.
+//! `boolean`, `null_value`, `undefined_value`, and `validate` allocate nothing.
 //! Non-allocation validation errors use `errors.LiteralError` (aliased here as `Error`).
+//! All constructors and validators follow Zig `0.17.0`'s exact tokenizer and literal grammar
+//! (`std.zig.parseNumberLiteral`, `std.zig.parseCharLiteral`, `std.zig.fmtString`, and
+//! `std.zig.fmtChar`).
 //!
 //! ## Example
 //!
 //! Inside a function with `std`, an arena `allocator`, and `const Literal = zast.Literal;`:
 //!
 //! ```zig
-//! const prime = try Literal.uintHex(allocator, @as(u64, 0xffffffff00000001));
+//! const prime = try Literal.uint(allocator, .hex, @as(u64, 0xffffffff00000001));
 //! const min_i64 = try Literal.int(allocator, std.math.minInt(i64));
 //! const label = try Literal.string(allocator, "line1\nline2");
 //! // prime -> 0xffffffff00000001
@@ -38,36 +56,35 @@ const LitError = Allocator.Error || Error;
 /// Literal formatting and validation error set (`errors.LiteralError`).
 pub const Error = errors.LiteralError;
 
-/// Format a nonnegative integer (`u8`..`u256`, `usize`, or nonnegative `comptime_int`)
-/// as a decimal `.integer_literal` expression.
-///
-/// Rejects signed integer types and negative `comptime_int` values at compile time.
-pub fn uint(allocator: Allocator, value: anytype) Allocator.Error!Expression {
-    return formatUnsigned(allocator, "{d}", value);
-}
+/// Radix selector for `uint` and `bigUint`: `.decimal` (`42`) or lowercase `0x`-prefixed
+/// `.hex` (`0x2a`).
+pub const Base = enum { decimal, hex };
+
+/// Single-token literal grammar selector for `validate`:
+/// - `.number`: any valid Zig integer or float literal (`std.zig.parseNumberLiteral`).
+/// - `.integer`: any valid nonnegative Zig integer literal (decimal, hex, octal, or binary).
+/// - `.string`: double-quoted Zig string literal (`"..."`).
+/// - `.char`: single-quoted Zig character literal (`'a'`, `'\n'`, `'\u{1f600}'`).
+pub const Kind = enum { number, integer, string, char };
 
 /// Format a nonnegative integer (`u8`..`u256`, `usize`, or nonnegative `comptime_int`)
-/// as a lowercase hexadecimal `0x...` `.integer_literal` expression.
+/// as a decimal (`.decimal`) or lowercase `0x...` hexadecimal (`.hex`) `.integer_literal`.
 ///
 /// Rejects signed integer types and negative `comptime_int` values at compile time.
-pub fn uintHex(allocator: Allocator, value: anytype) Allocator.Error!Expression {
-    return formatUnsigned(allocator, "0x{x}", value);
-}
-
-fn formatUnsigned(
-    allocator: Allocator,
-    comptime fmt: []const u8,
-    value: anytype,
-) Allocator.Error!Expression {
+/// The caller owns the allocated digit slice in `allocator` (typically an arena).
+///
+/// ### Errors
+///
+/// Returns `error.OutOfMemory` on allocation failure.
+pub fn uint(allocator: Allocator, comptime base: Base, value: anytype) Allocator.Error!Expression {
     const ValueType = @TypeOf(value);
     const valid = switch (@typeInfo(ValueType)) {
         .comptime_int => value >= 0,
         .int => |info| info.signedness == .unsigned,
         else => false,
     };
-    if (!valid) @compileError(
-        "Literal.uint/uintHex expects a nonnegative integer, found " ++ @typeName(ValueType),
-    );
+    if (!valid) @compileError("expected nonnegative integer, found " ++ @typeName(ValueType));
+    const fmt = if (base == .hex) "0x{x}" else "{d}";
     return .{ .integer_literal = try std.fmt.allocPrint(allocator, fmt, .{value}) };
 }
 
@@ -82,50 +99,40 @@ pub fn int(allocator: Allocator, value: anytype) Allocator.Error!Expression {
     const is_signed = switch (@typeInfo(ValueType)) {
         .comptime_int => value < 0,
         .int => |info| info.signedness == .signed,
-        else => @compileError("Literal.int expects an integer or comptime_int, found " ++
-            @typeName(ValueType)),
+        else => @compileError("expected integer, found " ++ @typeName(ValueType)),
     };
-    if (!is_signed or value >= 0) return uint(allocator, if (is_signed) @abs(value) else value);
-    const mag_val = if (@typeInfo(ValueType) == .comptime_int) -value else @abs(value);
-    const magnitude = try uint(allocator, mag_val);
+    const mag = if (!is_signed) value else if (ValueType == comptime_int) -value else @abs(value);
+    const magnitude = try uint(allocator, .decimal, mag);
+    if (!is_signed or value >= 0) return magnitude;
     errdefer allocator.free(magnitude.integer_literal);
     const operand = try allocator.create(Expression);
     operand.* = magnitude;
     return .{ .unary = .{ .operator = .negation, .operand = operand } };
 }
 
-/// Validate and copy an arbitrary-width nonnegative base-10 integer spelling (`digits`)
+/// Validate and format an arbitrary-width nonnegative integer string (`digits`) in `base`
 /// into `allocator` as `.integer_literal`.
 ///
-/// Accepts Zig decimal integer syntax (including legal `_` digit separators) and rejects
-/// leading zeros (`"01"`), signs (`"-1"`), base prefixes (`"0x10"`), floats (`"1.0"`),
-/// whitespace, and invalid digits before allocating.
+/// - `.decimal`: accepts Zig decimal integer syntax (including legal `_` separators) and
+///   rejects leading zeros (`"01"`), signs (`"-1"`), base prefixes (`"0x10"`), floats,
+///   whitespace, and invalid digits before allocating.
+/// - `.hex`: accepts bare hex digits (`"ffffffff00000001"`) or a single lowercase `"0x"`
+///   prefix (`"0xffffffff00000001"`) with optional legal `_` separators, always emitting a
+///   `0x`-prefixed `.integer_literal`. Rejects empty input, uppercase `"0X"`, double prefixes,
+///   signs, floats, and non-hex bytes before allocating.
 ///
 /// ### Errors
 ///
-/// Returns `error.InvalidLiteral` for invalid decimal spellings or `error.OutOfMemory`.
-pub fn bigUintDecimal(allocator: Allocator, digits: []const u8) LitError!Expression {
-    if (digits.len >= 2 and digits[0] == '0') return error.InvalidLiteral;
-    try validateIntegerLiteral(digits);
-    return .{ .integer_literal = try allocator.dupe(u8, digits) };
-}
-
-/// Validate and format an arbitrary-width nonnegative hexadecimal integer (`hex_digits`)
-/// into `allocator` as a `0x`-prefixed `.integer_literal`.
-///
-/// Accepts either bare hex digits (`"ffffffff00000001"`) or a single lowercase `"0x"`
-/// prefix (`"0xffffffff00000001"`), with optional legal `_` separators between hex digits.
-/// Rejects empty input, uppercase `"0X"`, double prefixes, signs, floats, and non-hex bytes
-/// before allocating.
-///
-/// ### Errors
-///
-/// Returns `error.InvalidLiteral` for invalid hexadecimal spellings or `error.OutOfMemory`.
-pub fn bigUintHex(allocator: Allocator, hex_digits: []const u8) LitError!Expression {
-    const body = if (std.mem.startsWith(u8, hex_digits, "0x")) hex_digits[2..] else hex_digits;
-    if (body.len == 0 or !std.ascii.isHex(body[0]) or !std.ascii.isHex(body[body.len - 1])) {
-        return error.InvalidLiteral;
+/// Returns `error.InvalidLiteral` for invalid spellings or `error.OutOfMemory`.
+pub fn bigUint(allocator: Allocator, base: Base, digits: []const u8) LitError!Expression {
+    if (base == .decimal) {
+        if (digits.len >= 2 and digits[0] == '0') return error.InvalidLiteral;
+        try validate(.integer, digits);
+        return .{ .integer_literal = try allocator.dupe(u8, digits) };
     }
+    const body = if (std.mem.startsWith(u8, digits, "0x")) digits[2..] else digits;
+    if (body.len == 0 or !std.ascii.isHex(body[0]) or !std.ascii.isHex(body[body.len - 1]))
+        return error.InvalidLiteral;
     for (body[1..], body[0 .. body.len - 1]) |byte, prev| {
         if (!std.ascii.isHex(byte) and (byte != '_' or prev == '_')) return error.InvalidLiteral;
     }
@@ -147,7 +154,7 @@ pub fn string(allocator: Allocator, raw_bytes: []const u8) Allocator.Error!Expre
 ///
 /// Returns `error.InvalidLiteral` when `codepoint > 0x10ffff` (outside Unicode codepoint
 /// range accepted by Zig `0.17.0`), or `error.OutOfMemory`.
-pub fn char(allocator: Allocator, codepoint: u21) (Allocator.Error || Error)!Expression {
+pub fn char(allocator: Allocator, codepoint: u21) LitError!Expression {
     if (codepoint > 0x10ffff) return error.InvalidLiteral;
     const fmt = std.zig.fmtChar(codepoint);
     return .{ .char_literal = try std.fmt.allocPrint(allocator, "'{f}'", .{fmt}) };
@@ -164,60 +171,33 @@ pub const null_value: Expression = .{ .identifier = "null" };
 /// Zero-allocation `undefined` expression.
 pub const undefined_value: Expression = .{ .identifier = "undefined" };
 
-/// Verify that `spelling` is a single valid Zig integer or float literal consuming all bytes.
+/// Verify that `spelling` is a single valid Zig literal of `kind` consuming all bytes.
 ///
-/// Uses Zig `0.17.0`'s `std.zig.parseNumberLiteral`. Rejects signs, whitespace, leading zeros,
-/// invalid base prefixes, bad underscores, and trailing tokens. Allocates nothing.
+/// - `.number`: any legal Zig integer or float literal via `std.zig.parseNumberLiteral`.
+/// - `.integer`: any legal nonnegative Zig integer literal (decimal, hex, octal, or binary),
+///   rejecting floats, signs, whitespace, leading zeros, and bad underscores.
+/// - `.string`: double-quoted Zig string literal validated via `token_check.checkQuoted`.
+/// - `.char`: single-quoted Zig character literal validated via `std.zig.parseCharLiteral`.
 ///
-/// ### Errors
-///
-/// Returns `error.InvalidLiteral` when `spelling` is not a legal Zig number literal.
-pub fn validateNumberLiteral(spelling: []const u8) Error!void {
-    return validateNumber(spelling, true);
-}
-
-/// Verify that `spelling` is a single valid nonnegative Zig integer literal (decimal, hex,
-/// octal, or binary) consuming all bytes. Rejects floats and all invalid spellings.
 /// Allocates nothing.
 ///
 /// ### Errors
 ///
-/// Returns `error.InvalidLiteral` when `spelling` is not a legal Zig integer literal.
-pub fn validateIntegerLiteral(spelling: []const u8) Error!void {
-    return validateNumber(spelling, false);
-}
-
-fn validateNumber(spelling: []const u8, allow_float: bool) Error!void {
-    if (spelling.len == 0 or !std.ascii.isDigit(spelling[0])) return error.InvalidLiteral;
-    switch (std.zig.parseNumberLiteral(spelling)) {
-        .int, .big_int => {},
-        .float => if (!allow_float) return error.InvalidLiteral,
-        .failure => return error.InvalidLiteral,
-    }
-}
-
-/// Verify that `spelling` is a single valid double-quoted Zig string literal consuming all bytes.
-///
-/// Checks Zig `0.17.0` tokenizer rules and every escape sequence via `token_check`.
-/// Allocates nothing.
-///
-/// ### Errors
-///
-/// Returns `error.InvalidLiteral` when `spelling` is not a legal Zig string literal.
-pub fn validateStringLiteral(spelling: []const u8) Error!void {
-    if (!token_check.validateQuotedString(spelling, false)) return error.InvalidLiteral;
-}
-
-/// Verify that `spelling` is a single valid single-quoted Zig char literal consuming all bytes.
-///
-/// Checks Zig `0.17.0` tokenizer rules and `std.zig.parseCharLiteral`. Allocates nothing.
-///
-/// ### Errors
-///
-/// Returns `error.InvalidLiteral` when `spelling` is not a legal Zig character literal.
-pub fn validateCharLiteral(spelling: []const u8) Error!void {
-    if (spelling.len < 3 or spelling[0] != '\'' or spelling[spelling.len - 1] != '\'' or
-        spelling[1] == '\'' or spelling[1] <= 0x1f or spelling[1] == 0x7f or
-        !std.unicode.utf8ValidateSlice(spelling) or
-        std.zig.parseCharLiteral(spelling) != .success) return error.InvalidLiteral;
+/// Returns `error.InvalidLiteral` when `spelling` is not a legal Zig literal of `kind`.
+pub fn validate(kind: Kind, spelling: []const u8) Error!void {
+    const valid = switch (kind) {
+        .number, .integer => spelling.len != 0 and std.ascii.isDigit(spelling[0]) and
+            switch (std.zig.parseNumberLiteral(spelling)) {
+                .int, .big_int => true,
+                .float => kind == .number,
+                .failure => false,
+            },
+        .string => token_check.checkQuoted(spelling, false, .validate),
+        .char => spelling.len >= 3 and spelling[0] == '\'' and
+            spelling[spelling.len - 1] == '\'' and spelling[1] != '\'' and
+            token_check.isLineTextByte(spelling[1]) and
+            std.unicode.utf8ValidateSlice(spelling) and
+            std.zig.parseCharLiteral(spelling) == .success,
+    };
+    if (!valid) return error.InvalidLiteral;
 }

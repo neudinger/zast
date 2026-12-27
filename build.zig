@@ -2,6 +2,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const manifest = @import("build.zig.zon");
+const compile_fail = @import("tests/compile_fail.zig");
 const Build = std.Build;
 const Module = Build.Module;
 
@@ -14,239 +15,272 @@ comptime {
     }
 }
 
+const doc_files = [_][]const u8{
+    "AstContext.zig", "Block.zig",               "Builder.zig",     "ChildNodes.zig",
+    "Container.zig",  "ControlFlow.zig",         "Declaration.zig", "Expression.zig",
+    "Field.zig",      "FunctionDeclaration.zig", "Identifier.zig",  "Literal.zig",
+    "Validation.zig", "errors.zig",              "root.zig",
+};
+
+const simple_example_slugs = [_][]const u8{
+    "declarations",             "comments",               "struct",             "enum",
+    "union",                    "function",               "function-types",     "blocks",
+    "rich-functions",           "initializers",           "type-composition",   "calls",
+    "compound-types",           "checked-lifecycle",      "operators",          "access",
+    "control-flow",             "generics",               "function-modifiers", "builder",
+    "identifiers-and-literals", "extended-control-flow",  "switch-and-labels",  "validation",
+    "computational-evaluator",  "doc-comments-and-tests", "qualifiers-and-abi",
+};
+
+const ExampleOpts = struct {
+    path: ?[]const u8 = null,
+    exec_name: ?[]const u8 = null,
+    description: ?[]const u8 = null,
+    run_alias: ?[]const u8 = null,
+};
+
+const TestSteps = struct { compile: *Build.Step, run: *Build.Step };
+
 fn module(builder: *Build, source: Build.LazyPath, options: Module.CreateOptions) *Module {
     var configuration = options;
     configuration.root_source_file = source;
     return builder.createModule(configuration);
 }
 
-fn generateHostSource(
+fn addExample(
     builder: *Build,
-    name: []const u8,
-    source: Build.LazyPath,
-    host_options: Module.CreateOptions,
-    basename: []const u8,
-) Build.LazyPath {
-    const executable = builder.addExecutable(.{
-        .name = name,
-        .root_module = module(builder, source, host_options),
+    slug: []const u8,
+    base_options: Module.CreateOptions,
+    install_examples: *Build.Step,
+    extra: ExampleOpts,
+) *Module {
+    const source = builder.path(extra.path orelse path_blk: {
+        const stem = builder.allocator.dupe(u8, slug) catch @panic("OOM");
+        std.mem.replaceScalar(u8, stem, '-', '_');
+        break :path_blk builder.fmt("examples/{s}.zig", .{stem});
     });
-    return builder.addRunArtifact(executable).captureStdOut(.{ .basename = basename });
+    const example_mod = module(builder, source, base_options);
+    const executable = builder.addExecutable(.{
+        .name = extra.exec_name orelse builder.fmt("zast-{s}", .{slug}),
+        .root_module = example_mod,
+    });
+    install_examples.dependOn(&builder.addInstallArtifact(executable, .{}).step);
+    const run = builder.addRunArtifact(executable);
+    const desc = extra.description orelse builder.fmt("Run the {s} example", .{slug});
+    builder.step(builder.fmt("run-{s}", .{slug}), desc).dependOn(&run.step);
+    if (extra.run_alias) |alias| {
+        // Preserve the JSON playground's default executable install and `run` alias.
+        builder.installArtifact(executable);
+        builder.step(alias, "Run the JSON schema playground").dependOn(&run.step);
+    }
+    return example_mod;
+}
+
+fn hostRun(
+    builder: *Build,
+    slug: []const u8,
+    rel_path: []const u8,
+    host_options: Module.CreateOptions,
+) *Build.Step.Run {
+    return builder.addRunArtifact(builder.addExecutable(.{
+        .name = builder.fmt("zast-{s}", .{slug}),
+        .root_module = module(builder, builder.path(rel_path), host_options),
+    }));
+}
+
+fn capture(run: *Build.Step.Run, basename: []const u8) Build.LazyPath {
+    return run.captureStdOut(.{ .basename = basename });
 }
 
 fn addTest(
     builder: *Build,
     source: Build.LazyPath,
     base_options: Module.CreateOptions,
-    imports: []const Module.Import,
-) *Build.Step.Compile {
-    var test_options = base_options;
-    test_options.imports = imports;
-    return builder.addTest(.{ .root_module = module(builder, source, test_options) });
+    extra_imports: []const struct { []const u8, *Module },
+) TestSteps {
+    const test_mod = module(builder, source, base_options);
+    for (extra_imports) |entry| test_mod.addImport(entry[0], entry[1]);
+    const compiled = builder.addTest(.{ .root_module = test_mod });
+    return .{ .compile = &compiled.step, .run = &builder.addRunArtifact(compiled).step };
 }
 
 pub fn build(builder: *Build) void {
+    const target = builder.standardTargetOptions(.{});
     const options: Module.CreateOptions = .{
         .root_source_file = builder.path("src/root.zig"),
-        .target = builder.standardTargetOptions(.{}),
+        .target = target,
         .optimize = builder.standardOptimizeOption(.{}),
     };
     const zast = builder.addModule("zast", options);
     // Reflection belongs to the JSON examples, not the public library.
     const reflection_source = builder.path("examples/json_schema/reflection.zig");
     const reflection = module(builder, reflection_source, options);
-    var example_options = options;
-    example_options.imports = &.{.{ .name = "zast", .module = zast }};
-    const flatbuf_source = builder.path("examples/flatbuf_json/main.zig");
-    const flatbuf_json = module(builder, flatbuf_source, example_options);
-    flatbuf_json.addImport("reflection", reflection);
-    const flatbuf = builder.addExecutable(.{
-        .name = "zast-flatbuf-json",
-        .root_module = flatbuf_json,
-    });
-    builder.installArtifact(flatbuf);
+    var zast_opts = options;
+    zast_opts.imports = &.{.{ .name = "zast", .module = zast }};
+    var json_opts = options;
+    json_opts.imports = &.{ zast_opts.imports[0], .{ .name = "reflection", .module = reflection } };
 
-    const documentation = builder.addLibrary(.{ .name = "zast", .root_module = zast });
-    const docs = builder.addInstallDirectory(.{
-        .source_dir = documentation.getEmittedDocs(),
-        .install_dir = .prefix,
-        .install_subdir = "docs",
-    });
+    const docs = docs_blk: {
+        const library = builder.addLibrary(.{ .name = "zast", .root_module = zast });
+        const install = builder.addInstallDirectory(.{
+            .source_dir = library.getEmittedDocs(),
+            .install_dir = .prefix,
+            .install_subdir = "docs",
+        });
+        break :docs_blk .{ .compile = &library.step, .install = &install.step };
+    };
+
+    const examples = examples_blk: {
+        const install_desc = "Install all runnable example executables";
+        const install_all = builder.step("install-examples", install_desc);
+        var eval_mod: *Module = undefined;
+        for (simple_example_slugs) |slug| {
+            const mod = addExample(builder, slug, zast_opts, install_all, .{});
+            if (std.mem.eql(u8, slug, "computational-evaluator")) eval_mod = mod;
+        }
+        _ = addExample(builder, "json-schema", json_opts, install_all, .{
+            .path = "examples/json_schema/main.zig",
+            .exec_name = "zast",
+            .run_alias = "run",
+        });
+        break :examples_blk .{
+            .evaluator = eval_mod,
+            .flatbuf = addExample(builder, "flatbuf-json", json_opts, install_all, .{
+                .path = "examples/flatbuf_json/main.zig",
+                .description = "Run the small FlatBuffers schema JSON example",
+            }),
+        };
+    };
 
     // Only the generators execute on the host; tests compile their stdout for the target.
-    var host_options = options;
-    host_options.target = builder.graph.host;
-    const host_zast = builder.createModule(host_options);
-    const host_reflection = module(builder, reflection_source, host_options);
-    var host_flatbuf_options = host_options;
-    host_flatbuf_options.imports = &.{
-        .{ .name = "zast", .module = host_zast },
-        .{ .name = "reflection", .module = host_reflection },
-    };
-    host_options.imports = &.{.{ .name = "zast", .module = host_zast }};
-    const reading_source = generateHostSource(
-        builder,
-        "zast-flatbuf-json",
-        flatbuf_source,
-        host_flatbuf_options,
-        "reading.zig",
-    );
-    const smoke_source = generateHostSource(
-        builder,
-        "zast-test-smoke",
-        builder.path("tests/generate_smoke.zig"),
-        host_options,
-        "test_smoke.zig",
-    );
-    const evaluator_path = builder.path("examples/computational_evaluator.zig");
-    const evaluator_source = generateHostSource(
-        builder,
-        "zast-computational-evaluator",
-        evaluator_path,
-        host_options,
-        "computational_evaluator_generated.zig",
-    );
     const stress_path = builder.path("tests/test_stress.zig");
-    const bench_exe = builder.addExecutable(.{
-        .name = "zast-bench",
-        .root_module = module(builder, stress_path, host_options),
-    });
-    const emit_kernel = builder.addRunArtifact(bench_exe);
-    emit_kernel.addArg("--emit-kernel");
-    const stress_source = emit_kernel.captureStdOut(.{ .basename = "stress_kernel_generated.zig" });
+    const generators = generators_blk: {
+        var host = options;
+        host.target = builder.graph.host;
+        const host_zast = builder.createModule(host);
+        var flatbuf = host;
+        flatbuf.imports = &.{
+            .{ .name = "zast", .module = host_zast },
+            .{ .name = "reflection", .module = module(builder, reflection_source, host) },
+        };
+        host.imports = &.{.{ .name = "zast", .module = host_zast }};
 
-    const doc_tests_source = doc_tests_blk: {
-        const extractor_path = builder.path("tests/extract_doc_tests.zig");
-        const extractor = builder.addExecutable(.{
-            .name = "zast-extract-doc-tests",
-            .root_module = module(builder, extractor_path, host_options),
+        const bench_exe = builder.addExecutable(.{
+            .name = "zast-bench",
+            .root_module = module(builder, stress_path, host),
         });
-        const extract = builder.addRunArtifact(extractor);
+        const emit_kernel = builder.addRunArtifact(bench_exe);
+        emit_kernel.addArg("--emit-kernel");
+        const bench_run = builder.addRunArtifact(bench_exe);
+        bench_run.addPassthruArgs();
+
+        const extract = hostRun(builder, "extract-doc-tests", "tests/extract_doc_tests.zig", host);
         extract.addFileArg(builder.path("docs/examples.md"));
-        inline for (.{
-            "src/AstContext.zig",
-            "src/Block.zig",
-            "src/Builder.zig",
-            "src/ChildNodes.zig",
-            "src/Container.zig",
-            "src/ControlFlow.zig",
-            "src/Declaration.zig",
-            "src/Diagnostics.zig",
-            "src/Expression.zig",
-            "src/Field.zig",
-            "src/FunctionDeclaration.zig",
-            "src/Identifier.zig",
-            "src/Literal.zig",
-            "src/Validation.zig",
-            "src/errors.zig",
-            "src/root.zig",
-        }) |doc_path| extract.addFileArg(builder.path(doc_path));
-        break :doc_tests_blk extract.captureStdOut(.{ .basename = "doc_examples_tests.zig" });
+        for (doc_files) |name| extract.addFileArg(builder.path(builder.fmt("src/{s}", .{name})));
+        const reading = hostRun(builder, "flatbuf-json", "examples/flatbuf_json/main.zig", flatbuf);
+        const smoke = hostRun(builder, "test-smoke", "tests/generate_smoke.zig", host);
+        const eval_src = "examples/computational_evaluator.zig";
+        const evaluator = hostRun(builder, "computational-evaluator", eval_src, host);
+        break :generators_blk .{
+            .reading = capture(reading, "reading.zig"),
+            .smoke = capture(smoke, "test_smoke.zig"),
+            .evaluator = capture(evaluator, "computational_evaluator_generated.zig"),
+            .stress = capture(emit_kernel, "stress_kernel_generated.zig"),
+            .doc_tests = capture(extract, "doc_examples_tests.zig"),
+            .host = [_]*Build.Step{
+                &reading.step, &smoke.step, &evaluator.step, &emit_kernel.step, &extract.step,
+            },
+            .bench_run = &bench_run.step,
+        };
     };
 
-    const evaluator_module = module(builder, evaluator_path, example_options);
-    const generated_evaluator = module(builder, evaluator_source, options);
-    const tests = addTest(builder, builder.path("tests/test_all.zig"), options, &.{
-        .{ .name = "zast", .module = zast },
-        .{ .name = "reflection", .module = reflection },
-        .{ .name = "flatbuf_json", .module = flatbuf_json },
-        .{ .name = "computational_evaluator", .module = evaluator_module },
-        .{ .name = "generated_reading", .module = module(builder, reading_source, options) },
-        .{ .name = "generated_smoke", .module = module(builder, smoke_source, options) },
-        .{ .name = "generated_evaluator", .module = generated_evaluator },
-    });
-    const generated_tests = addTest(
-        builder,
-        builder.path("tests/test_generated_evaluator.zig"),
-        options,
+    const tests = tests_blk: {
+        const gen_eval = module(builder, generators.evaluator, options);
+        const eval_test = builder.path("tests/test_generated_evaluator.zig");
+        const fail_files = builder.addWriteFiles();
+        const fail_desc = "Verify compile-time rejection diagnostics";
+        const fail_step = builder.step("test-compile-fail", fail_desc);
+        for (compile_fail.cases) |case| {
+            const source = fail_files.add(builder.fmt("{s}.zig", .{case.name}), case.source);
+            const rejected = builder.addObject(.{
+                .name = builder.fmt("compile-fail-{s}", .{case.name}),
+                .root_module = module(builder, source, zast_opts),
+            });
+            rejected.expect_errors = .{ .contains = case.expected };
+            fail_step.dependOn(&rejected.step);
+        }
+
+        break :tests_blk .{
+            .main = addTest(builder, builder.path("tests/test_all.zig"), zast_opts, &.{
+                .{ "reflection", reflection },
+                .{ "flatbuf_json", examples.flatbuf },
+                .{ "computational_evaluator", examples.evaluator },
+                .{ "generated_reading", module(builder, generators.reading, options) },
+                .{ "generated_smoke", module(builder, generators.smoke, options) },
+                .{ "generated_evaluator", gen_eval },
+            }),
+            .generated = addTest(builder, eval_test, zast_opts, &.{
+                .{ "computational_evaluator", examples.evaluator },
+                .{ "generated_evaluator", gen_eval },
+            }),
+            .stress = addTest(builder, stress_path, zast_opts, &.{
+                .{ "generated_stress", module(builder, generators.stress, options) },
+            }),
+            .docs = addTest(builder, generators.doc_tests, zast_opts, &.{}),
+            .compile_fail = fail_step,
+        };
+    };
+
+    // Zig 0.17's test runner needs a hosted OS; freestanding checks library, compile-fail, & host.
+    const check_steps: []const *Build.Step = if (target.result.os.tag == .freestanding)
         &.{
-            .{ .name = "zast", .module = zast },
-            .{ .name = "computational_evaluator", .module = evaluator_module },
-            .{ .name = "generated_evaluator", .module = generated_evaluator },
-        },
-    );
-    const stress_tests = addTest(builder, stress_path, options, &.{
-        .{ .name = "zast", .module = zast },
-        .{ .name = "generated_stress", .module = module(builder, stress_source, options) },
-    });
-    const doc_tests = addTest(builder, doc_tests_source, options, &.{
-        .{ .name = "zast", .module = zast },
-    });
+            docs.compile,       tests.compile_fail, generators.host[0], generators.host[1],
+            generators.host[2], generators.host[3], generators.host[4],
+        }
+    else
+        &.{
+            docs.compile,         tests.main.compile, tests.generated.compile,
+            tests.stress.compile, tests.docs.compile, tests.compile_fail,
+        };
 
     inline for (.{
-        .{ "declarations", "examples/declarations.zig" },
-        .{ "comments", "examples/comments.zig" },
-        .{ "struct", "examples/struct.zig" },
-        .{ "enum", "examples/enum.zig" },
-        .{ "union", "examples/union.zig" },
-        .{ "function", "examples/function.zig" },
-        .{ "function-types", "examples/function_types.zig" },
-        .{ "blocks", "examples/blocks.zig" },
-        .{ "rich-functions", "examples/rich_functions.zig" },
-        .{ "calls", "examples/calls.zig" },
-        .{ "initializers", "examples/initializers.zig" },
-        .{ "type-composition", "examples/type_composition.zig" },
-        .{ "compound-types", "examples/compound_types.zig" },
-        .{ "checked-lifecycle", "examples/checked_lifecycle.zig" },
-        .{ "operators", "examples/operators.zig" },
-        .{ "access", "examples/access.zig" },
-        .{ "control-flow", "examples/control_flow.zig" },
-        .{ "generics", "examples/generics.zig" },
-        .{ "identifiers-and-literals", "examples/identifiers_and_literals.zig" },
-        .{ "builder", "examples/builder.zig" },
-        .{ "validation", "examples/validation.zig" },
-        .{ "extended-control-flow", "examples/extended_control_flow.zig" },
-        .{ "switch-and-labels", "examples/switch_and_labels.zig" },
-        .{ "function-modifiers", "examples/function_modifiers.zig" },
-        .{ "doc-comments-and-tests", "examples/doc_comments_and_tests.zig" },
-        .{ "qualifiers-and-abi", "examples/qualifiers_and_abi.zig" },
-        .{ "computational-evaluator", "examples/computational_evaluator.zig" },
-        .{ "json-schema", "examples/json_schema/main.zig" },
-    }) |example| {
-        const example_module = module(builder, builder.path(example[1]), example_options);
-        const is_schema = comptime std.mem.eql(u8, example[0], "json-schema");
-        if (is_schema) example_module.addImport("reflection", reflection);
-        // Preserve the JSON playground's existing executable path.
-        const executable = builder.addExecutable(.{
-            .name = if (is_schema) "zast" else "zast-" ++ example[0],
-            .root_module = example_module,
-        });
-        builder.installArtifact(executable);
-        const run = builder.addRunArtifact(executable);
-        const command = builder.step("run-" ++ example[0], "Run the " ++ example[0] ++ " example");
-        command.dependOn(&run.step);
-        if (is_schema) builder.step("run", "Run the JSON schema playground").dependOn(&run.step);
+        .{
+            .tag = .check,
+            .description = "Compile the test suites without running them",
+            .prerequisites = check_steps,
+        },
+        .{
+            .tag = .docs,
+            .description = "Generate API documentation",
+            .prerequisites = [_]*Build.Step{docs.install},
+        },
+        .{
+            .tag = .@"test-docs",
+            .description = "Run extracted docs/examples.md and src/*.zig doc tests",
+            .prerequisites = [_]*Build.Step{tests.docs.run},
+        },
+        .{
+            .tag = .@"test-generated",
+            .description = "Test the generated computational evaluator",
+            .prerequisites = [_]*Build.Step{tests.generated.run},
+        },
+        .{
+            .tag = .@"test-stress",
+            .description = "Run the stress, determinism, and property test suite",
+            .prerequisites = [_]*Build.Step{tests.stress.run},
+        },
+        .{
+            .tag = .bench,
+            .description = "Run the code-generation benchmark suite",
+            .prerequisites = [_]*Build.Step{generators.bench_run},
+        },
+        .{
+            .tag = .@"test",
+            .description = "Test the generator",
+            .prerequisites = [_]*Build.Step{ tests.main.run, tests.compile_fail },
+        },
+    }) |command| {
+        const command_step = builder.step(@tagName(command.tag), command.description);
+        for (command.prerequisites) |prerequisite| command_step.dependOn(prerequisite);
     }
-
-    const bench_run = builder.addRunArtifact(bench_exe);
-    bench_run.addPassthruArgs();
-    const check_step = builder.step("check", "Compile the test suites without running them");
-    for ([_]*Build.Step{ &tests.step, &stress_tests.step, &doc_tests.step }) |step| {
-        check_step.dependOn(step);
-    }
-    inline for (.{
-        .{ .docs, "Generate API documentation", &docs.step },
-        .{
-            .@"run-flatbuf-json",
-            "Run the small FlatBuffers schema JSON example",
-            &builder.addRunArtifact(flatbuf).step,
-        },
-        .{
-            .@"test-docs",
-            "Compile and run documentation examples from docs/examples.md and src/*.zig",
-            &builder.addRunArtifact(doc_tests).step,
-        },
-        .{
-            .@"test-generated",
-            "Test the generated computational evaluator",
-            &builder.addRunArtifact(generated_tests).step,
-        },
-        .{
-            .@"test-stress",
-            "Run the stress, determinism, and property test suite",
-            &builder.addRunArtifact(stress_tests).step,
-        },
-        .{ .bench, "Run the code-generation benchmark suite", &bench_run.step },
-        .{ .@"test", "Test the generator", &builder.addRunArtifact(tests).step },
-    }) |command| builder.step(@tagName(command[0]), command[1]).dependOn(command[2]);
 }

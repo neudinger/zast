@@ -7,22 +7,24 @@
 //!
 //! ## Escaping vs. validating
 //!
-//! - `escape` turns an arbitrary non-empty, NUL-free user name into a legal declaration or
-//!   variable identifier using `std.zig.fmtId` (escaping keywords, primitives, `_`, hyphens,
-//!   and leading digits as `@"..."`).
-//! - `escapeCapture` behaves like `escape` while preserving bare `_` for discard captures
-//!   (`|_|`) and unused parameters (`_: T`).
-//! - `validate` checks that an already-formatted spelling is a single valid Zig `.identifier`
-//!   token (including unescaped primitives such as `u32`, `type`, `true`, `null`, `undefined`,
-//!   and `_`, plus valid `@"..."` spellings), rejecting keywords (`const`, `anytype`, `comptime`)
-//!   and multi-token injections (`"a; b"`).
-//! - `validateBuiltin` checks a single `.builtin` token (`@import`, `@Vector`, `@intCast`).
+//! - `escape` turns an arbitrary non-empty, NUL-free user name into a legal Zig identifier
+//!   using `std.zig.fmtIdFlags`. Pass `.{}` for declarations and variable bindings (escaping
+//!   keywords, primitives, `_`, hyphens, and leading digits as `@"..."`), or
+//!   `.{ .allow_underscore = true }` to preserve bare `_` for discard captures (`|_|`) and
+//!   unused parameters (`_: T`).
+//! - `validateRaw` checks raw unescaped name bytes (non-empty and free of NUL).
+//! - `validate(.identifier, spelling)` checks that an already-formatted spelling is a single
+//!   valid Zig `.identifier` token (including unescaped primitives such as `u32`, `type`,
+//!   `true`, `null`, `undefined`, and `_`, plus valid `@"..."` spellings), rejecting keywords
+//!   (`const`, `anytype`, `comptime`) and multi-token injections (`"a; b"`).
+//! - `validate(.builtin, spelling)` checks a single `.builtin` token (`@import`, `@Vector`,
+//!   `@intCast`).
 //!
 //! ## Ownership and errors
 //!
-//! `validate` and `validateBuiltin` allocate nothing. `escape` and `escapeCapture` return a
-//! slice owned by the caller (free with the supplied allocator or parent arena). `NameScope`
-//! uses unmanaged storage initialized to `.empty`, owns copies of its reserved and generated
+//! `validate` and `validateRaw` allocate nothing. `escape` and `decode` return a slice owned
+//! by the caller (free with the supplied allocator or parent arena). `NameScope` uses
+//! unmanaged storage initialized to `.empty`, owns copies of its reserved and generated
 //! spellings, and releases all memory in `deinit(allocator)`. All non-allocation errors come
 //! from `errors.IdentifierError` (aliased here as `Error`) and `errors.IndexError`.
 //!
@@ -31,9 +33,9 @@
 //! Inside a function with `std`, `allocator`, and `const Identifier = @import("zast").Identifier;`:
 //!
 //! ```zig
-//! const escaped = try Identifier.escape(allocator, "const");
+//! const escaped = try Identifier.escape(allocator, "const", .{});
 //! defer allocator.free(escaped);
-//! try Identifier.validate(escaped);
+//! try Identifier.validate(.identifier, escaped);
 //!
 //! var scope: Identifier.NameScope = .empty;
 //! defer scope.deinit(allocator);
@@ -46,93 +48,81 @@ const std = @import("std");
 const errors = @import("errors.zig");
 const token_check = @import("token_check.zig");
 const Allocator = std.mem.Allocator;
+const FormatFlags = std.zig.FormatId.Flags;
 const IdError = Allocator.Error || Error;
+const FreshError = IdError || errors.IndexError;
 
 /// Identifier escaping and validation error set (`errors.IdentifierError`).
 pub const Error = errors.IdentifierError;
 
-/// Format `raw_name` as a safe Zig declaration or binding identifier using `std.zig.fmtId`.
+/// Token kind validated by `validate`: `.identifier` for plain or `@"..."`-quoted Zig
+/// identifiers, and `.builtin` for compiler `@builtin` tokens.
+pub const Kind = enum { identifier, builtin };
+
+/// Format `raw_name` as a safe Zig identifier using `std.zig.fmtIdFlags`.
 ///
-/// Ordinary identifiers pass through unchanged. Keywords (`const`, `error`, `anytype`),
-/// primitives (`type`, `u32`, `true`, `null`), bare `_`, leading digits, and punctuation are
-/// escaped with `@"..."`. The caller owns the returned slice and frees it with `allocator`.
+/// Ordinary identifiers pass through unchanged. With `flags = .{}`, keywords (`const`,
+/// `error`, `anytype`), primitives (`type`, `u32`, `true`, `null`), bare `_`, leading digits,
+/// and punctuation are escaped with `@"..."`. Pass `.{ .allow_underscore = true }` to keep
+/// bare `"_"` unescaped for discard captures (`|_|`) and unused parameters (`_: T`).
+/// The caller owns the returned slice and frees it with `allocator`.
 ///
 /// ### Errors
 ///
 /// Returns `error.EmptyIdentifier` when `raw_name` is empty, `error.InvalidIdentifier` when
 /// `raw_name` contains a NUL byte (`0x00`), or `error.OutOfMemory` on allocation failure.
-pub fn escape(allocator: Allocator, raw_name: []const u8) (Allocator.Error || Error)![]u8 {
-    return escapeWithFlags(allocator, raw_name, .{});
-}
-
-/// Format `raw_name` as a safe capture or parameter identifier, preserving bare `_`.
-///
-/// Identical to `escape` except `"_"` remains `"_"` instead of `@"_"` so discard captures
-/// (`|_|`) and unused parameters (`_: T`) stay idiomatic. The caller owns the returned slice.
-///
-/// ### Errors
-///
-/// Returns `error.EmptyIdentifier` when `raw_name` is empty, `error.InvalidIdentifier` when
-/// `raw_name` contains a NUL byte (`0x00`), or `error.OutOfMemory` on allocation failure.
-pub fn escapeCapture(allocator: Allocator, raw_name: []const u8) (Allocator.Error || Error)![]u8 {
-    return escapeWithFlags(allocator, raw_name, .{ .allow_underscore = true });
-}
-
-fn validateRaw(raw_name: []const u8) Error!void {
-    if (raw_name.len == 0) return error.EmptyIdentifier;
-    if (std.mem.findScalar(u8, raw_name, 0) != null) return error.InvalidIdentifier;
-}
-
-fn escapeWithFlags(
-    allocator: Allocator,
-    raw_name: []const u8,
-    flags: std.zig.FormatId.Flags,
-) (Allocator.Error || Error)![]u8 {
+pub fn escape(allocator: Allocator, raw_name: []const u8, flags: FormatFlags) IdError![]u8 {
     try validateRaw(raw_name);
     return std.fmt.allocPrint(allocator, "{f}", .{std.zig.fmtIdFlags(raw_name, flags)});
 }
 
-/// Verify that `spelling` is a single valid Zig `.identifier` token consuming all bytes.
+/// Reject an empty raw name or one containing an embedded NUL byte (`0x00`).
 ///
-/// Accepts plain identifiers (including primitives such as `u32`, `type`, `true`, `false`,
-/// `null`, `undefined`, and `_`) and valid quoted `@"..."` identifiers whose decoded contents
-/// are non-empty and contain no NUL bytes. Rejects leading/trailing whitespace, keywords
-/// (`const`, `anytype`, `comptime`), multi-token input, `@""`, and `@"\x00"` / `@"\u{0}"`.
+/// Allocates nothing. Useful before escaping raw user names or unquoted `extern` library
+/// names (shared internally with `descriptor_check.externLibrary`).
+///
+/// ### Errors
+///
+/// Returns `error.EmptyIdentifier` when `raw_name` is empty, or `error.InvalidIdentifier`
+/// when `raw_name` contains a NUL byte.
+pub fn validateRaw(raw_name: []const u8) Error!void {
+    if (raw_name.len == 0) return error.EmptyIdentifier;
+    if (std.mem.findScalar(u8, raw_name, 0) != null) return error.InvalidIdentifier;
+}
+
+fn isQuotedId(spelling: []const u8) bool {
+    return spelling.len >= 4 and spelling[0] == '@' and spelling[1] == '"';
+}
+
+/// Verify that `spelling` is a single valid Zig token of `kind` consuming all bytes.
+///
+/// - `.identifier`: accepts plain identifiers (including primitives such as `u32`, `type`,
+///   `true`, `false`, `null`, `undefined`, and `_`) and valid quoted `@"..."` identifiers
+///   whose decoded contents are non-empty and contain no NUL bytes. Rejects leading/trailing
+///   whitespace, keywords (`const`, `anytype`, `comptime`), multi-token input, `@""`, and
+///   `@"\x00"` / `@"\u{0}"`.
+/// - `.builtin`: matches Zig `0.17.0`'s tokenizer grammar (`@` followed by
+///   `[a-zA-Z_][a-zA-Z0-9_]*`, permitting keywords after `@` such as `@export`).
+///
 /// Allocates nothing.
 ///
 /// ### Errors
 ///
 /// Returns `error.EmptyIdentifier` when `spelling` is empty, or `error.InvalidIdentifier`
-/// when `spelling` is not a single legal Zig identifier token.
-pub fn validate(spelling: []const u8) Error!void {
+/// when `spelling` is not a single legal token of `kind`.
+pub fn validate(kind: Kind, spelling: []const u8) Error!void {
     if (spelling.len == 0) return error.EmptyIdentifier;
-    if (std.zig.isValidId(spelling)) return;
-    if (spelling.len >= 4 and spelling[0] == '@' and spelling[1] == '"') {
-        if (token_check.validateQuotedString(spelling[1..], true)) return;
-    }
-    return error.InvalidIdentifier;
+    const valid = switch (kind) {
+        .identifier => std.zig.isValidId(spelling) or
+            (isQuotedId(spelling) and token_check.checkQuoted(spelling[1..], true, .validate)),
+        .builtin => spelling.len >= 2 and spelling[0] == '@' and
+            (std.zig.isValidId(spelling[1..]) or
+                std.zig.Token.getKeyword(spelling[1..]) != null),
+    };
+    if (!valid) return error.InvalidIdentifier;
 }
 
-/// Verify that `spelling` is a single valid Zig `.builtin` token (for example `@Vector`).
-///
-/// Matches Zig `0.17.0`'s tokenizer grammar: `@` followed by `[a-zA-Z_][a-zA-Z0-9_]*` with
-/// no surrounding whitespace or arguments (permits keywords after `@`, such as `@export`).
-/// Allocates nothing.
-///
-/// ### Errors
-///
-/// Returns `error.EmptyIdentifier` when `spelling` is empty, or `error.InvalidIdentifier`
-/// when `spelling` is not a single `.builtin` token.
-pub fn validateBuiltin(spelling: []const u8) Error!void {
-    if (spelling.len == 0) return error.EmptyIdentifier;
-    if (spelling.len < 2 or spelling[0] != '@') return error.InvalidIdentifier;
-    const tail = spelling[1..];
-    if (!std.zig.isValidId(tail) and std.zig.Token.getKeyword(tail) == null) {
-        return error.InvalidIdentifier;
-    }
-}
-
-/// Validate `spelling` and return its decoded raw identifier bytes owned by `allocator`.
+/// Validate `spelling` as `.identifier` and return its decoded raw bytes owned by `allocator`.
 ///
 /// Plain identifiers copy verbatim (`"tmp_0"` → `"tmp_0"`); quoted identifiers unescape
 /// their `@"..."` contents (`"@\"tmp_0\""` and `"@\"\\x74mp_0\""` both → `"tmp_0"`).
@@ -140,16 +130,13 @@ pub fn validateBuiltin(spelling: []const u8) Error!void {
 /// ### Errors
 ///
 /// Returns `error.EmptyIdentifier`, `error.InvalidIdentifier`, or `error.OutOfMemory`.
-pub fn decode(allocator: Allocator, spelling: []const u8) (Allocator.Error || Error)![]u8 {
-    try validate(spelling);
-    if (spelling[0] == '@') {
-        const quoted = spelling[1..];
-        return std.zig.string_literal.parseAlloc(allocator, quoted) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidLiteral => return error.InvalidIdentifier,
-        };
-    }
-    return allocator.dupe(u8, spelling);
+pub fn decode(allocator: Allocator, spelling: []const u8) IdError![]u8 {
+    try validate(.identifier, spelling);
+    if (spelling[0] != '@') return allocator.dupe(u8, spelling);
+    return std.zig.string_literal.parseAlloc(allocator, spelling[1..]) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidLiteral => return error.InvalidIdentifier,
+    };
 }
 
 /// Deterministic, collision-free fresh-name allocator for one lexical scope.
@@ -164,6 +151,8 @@ pub fn decode(allocator: Allocator, spelling: []const u8) (Allocator.Error || Er
 /// scopes. Initialize with `.empty`, pass the same allocator to every mutating call, and
 /// release all owned spellings and map storage with `deinit(allocator)`.
 pub const NameScope = struct {
+    const Self = @This();
+
     /// Map from decoded raw identifier bytes to stored spelling (both owned by the scope;
     /// when raw bytes equal the stored spelling, both share one allocation).
     reserved: std.StringHashMapUnmanaged([]u8) = .empty,
@@ -174,7 +163,7 @@ pub const NameScope = struct {
     pub const empty: NameScope = .{};
 
     /// Release all reserved identifiers, spellings, prefix keys, and hash-map buffers.
-    pub fn deinit(self: *NameScope, allocator: Allocator) void {
+    pub fn deinit(self: *Self, allocator: Allocator) void {
         var iter = self.reserved.iterator();
         while (iter.next()) |entry| {
             if (entry.value_ptr.*.ptr != entry.key_ptr.*.ptr) allocator.free(entry.value_ptr.*);
@@ -193,11 +182,10 @@ pub const NameScope = struct {
     /// `contains("@\"tmp_0\"")`, and `contains("@\"\\x74mp_0\"")` agree); all other inputs
     /// (including raw names starting with `@`, such as `"@path"`) match directly against
     /// reserved raw names.
-    pub fn contains(self: *const NameScope, spelling: []const u8) bool {
-        if (spelling.len == 0) return false;
-        if (spelling.len >= 4 and spelling[0] == '@' and spelling[1] == '"') {
+    pub fn contains(self: *const Self, spelling: []const u8) bool {
+        if (isQuotedId(spelling)) {
             var hasher = std.hash.Wyhash.init(0);
-            if (token_check.checkQuotedString(spelling[1..], true, &hasher, null)) {
+            if (token_check.checkQuoted(spelling[1..], true, .{ .hash = &hasher })) {
                 const adapter: QuotedIdAdapter = .{ .digest = hasher.final() };
                 return self.reserved.containsAdapted(spelling[1..], adapter);
             }
@@ -211,7 +199,7 @@ pub const NameScope = struct {
             return self.digest;
         }
         pub fn eql(_: QuotedIdAdapter, quoted: []const u8, stored: []const u8) bool {
-            return token_check.checkQuotedString(quoted, true, null, stored);
+            return token_check.checkQuoted(quoted, true, .{ .equals = stored });
         }
     };
 
@@ -223,14 +211,10 @@ pub const NameScope = struct {
     /// ### Errors
     ///
     /// Returns `error.EmptyIdentifier`, `error.InvalidIdentifier`, or `error.OutOfMemory`.
-    pub fn reserve(
-        self: *NameScope,
-        allocator: Allocator,
-        raw_name: []const u8,
-    ) IdError![]const u8 {
+    pub fn reserve(self: *Self, allocator: Allocator, raw_name: []const u8) IdError![]const u8 {
         try validateRaw(raw_name);
-        if (self.reserved.get(raw_name)) |existing| return existing;
-        return self.insertDecodedOwned(allocator, try allocator.dupe(u8, raw_name));
+        return self.reserved.get(raw_name) orelse
+            self.insertDecodedOwned(allocator, try allocator.dupe(u8, raw_name));
     }
 
     /// Validate an already-formatted `spelling` via `Identifier.validate` and reserve its
@@ -244,11 +228,7 @@ pub const NameScope = struct {
     /// ### Errors
     ///
     /// Returns `error.EmptyIdentifier`, `error.InvalidIdentifier`, or `error.OutOfMemory`.
-    pub fn reserveRaw(
-        self: *NameScope,
-        allocator: Allocator,
-        spelling: []const u8,
-    ) IdError![]const u8 {
+    pub fn reserveRaw(self: *Self, allocator: Allocator, spelling: []const u8) IdError![]const u8 {
         const decoded = try decode(allocator, spelling);
         if (self.reserved.get(decoded)) |existing| {
             allocator.free(decoded);
@@ -268,63 +248,41 @@ pub const NameScope = struct {
     /// Returns `error.EmptyIdentifier` for an empty prefix, `error.InvalidIdentifier` when
     /// `raw_prefix` contains a NUL byte, `error.IndexOverflow` if the prefix counter would
     /// overflow `usize`, or `error.OutOfMemory`.
-    pub fn fresh(
-        self: *NameScope,
-        allocator: Allocator,
-        raw_prefix: []const u8,
-    ) (Allocator.Error || Error || errors.IndexError)![]const u8 {
+    pub fn fresh(self: *Self, allocator: Allocator, raw_prefix: []const u8) FreshError![]const u8 {
         try validateRaw(raw_prefix);
-
         // Pre-reserve map capacity so counter and reserved updates commit cleanly on OOM.
         try self.reserved.ensureUnusedCapacity(allocator, 1);
-        const existing_counter = self.counters.getPtr(raw_prefix);
-        if (existing_counter == null) try self.counters.ensureUnusedCapacity(allocator, 1);
+        const existing = self.counters.getPtr(raw_prefix);
+        if (existing == null) try self.counters.ensureUnusedCapacity(allocator, 1);
 
-        var counter: usize = if (existing_counter) |ptr| ptr.* else 0;
+        const prefix_key = if (existing == null) try allocator.dupe(u8, raw_prefix) else undefined;
+        errdefer if (existing == null) allocator.free(prefix_key);
+
+        var counter: usize = if (existing) |ptr| ptr.* else 0;
         while (true) {
-            const raw_candidate = try std.fmt.allocPrint(
-                allocator,
-                "{s}_{d}",
-                .{ raw_prefix, counter },
-            );
-            const next_counter = std.math.add(usize, counter, 1) catch {
-                allocator.free(raw_candidate);
-                return error.IndexOverflow;
-            };
-            if (self.reserved.contains(raw_candidate)) {
-                allocator.free(raw_candidate);
-                counter = next_counter;
+            const next = std.math.add(usize, counter, 1) catch return error.IndexOverflow;
+            const raw = try std.fmt.allocPrint(allocator, "{s}_{d}", .{ raw_prefix, counter });
+            if (self.reserved.contains(raw)) {
+                allocator.free(raw);
+                counter = next;
                 continue;
             }
-            errdefer allocator.free(raw_candidate);
-            const escaped = try escapeOwnedOrReuse(allocator, raw_candidate);
-            errdefer if (escaped.ptr != raw_candidate.ptr) allocator.free(escaped);
-            if (existing_counter) |ptr| {
-                ptr.* = next_counter;
-            } else {
-                const owned = try allocator.dupe(u8, raw_prefix);
-                self.counters.putAssumeCapacityNoClobber(owned, next_counter);
-            }
-            self.reserved.putAssumeCapacityNoClobber(raw_candidate, escaped);
-            return escaped;
+            const stored = try self.insertDecodedOwned(allocator, raw);
+            if (existing) |ptr|
+                ptr.* = next
+            else
+                self.counters.putAssumeCapacityNoClobber(prefix_key, next);
+            return stored;
         }
     }
 
-    fn insertDecodedOwned(
-        self: *NameScope,
-        allocator: Allocator,
-        owned_raw: []u8,
-    ) IdError![]const u8 {
+    fn insertDecodedOwned(self: *Self, allocator: Allocator, owned_raw: []u8) IdError![]const u8 {
         errdefer allocator.free(owned_raw);
-        const stored = try escapeOwnedOrReuse(allocator, owned_raw);
+        const plain = std.zig.isValidId(owned_raw) and !std.zig.isPrimitive(owned_raw) and
+            !std.zig.isUnderscore(owned_raw);
+        const stored = if (plain) owned_raw else try escape(allocator, owned_raw, .{});
         errdefer if (stored.ptr != owned_raw.ptr) allocator.free(stored);
         try self.reserved.putNoClobber(allocator, owned_raw, stored);
         return stored;
     }
 };
-
-fn escapeOwnedOrReuse(allocator: Allocator, owned_raw: []u8) IdError![]u8 {
-    if (std.zig.isValidId(owned_raw) and !std.zig.isPrimitive(owned_raw) and
-        !std.zig.isUnderscore(owned_raw)) return owned_raw;
-    return escape(allocator, owned_raw);
-}

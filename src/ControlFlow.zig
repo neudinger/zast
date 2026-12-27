@@ -1,11 +1,11 @@
 //! Borrowed control-flow descriptions for `if`, `for`, `inline for`, `while`,
-//! `inline while`, and `switch` statements (with optional labels on loops and
+//! `inline while`, and `switch` constructs (with optional labels on loops and
 //! `switch`), plus value-producing `if` and `switch` expressions.
 //!
 //! Statement forms attach through `Block.Statement` (`.@"if"`, `.@"for"`,
-//! `.@"while"`, `.@"switch"`). Value-producing forms attach through
-//! `Expression.@"if"` (`IfExpression`) and `Expression.@"switch"` (`Switch`).
-//! Emit any construct directly via `AstContext.emitNode`.
+//! `.@"while"`, and `.expression` for `Switch`). Value-producing forms attach
+//! through `Expression.@"if"` (`IfExpression`) and `Expression.@"switch"` (`Switch`).
+//! Emit any construct directly via `AstContext.emitChild` with `.node`.
 //!
 //! ## Ownership and errors
 //!
@@ -13,7 +13,7 @@
 //! emission ends; no descriptor here stores an allocator or needs `deinit`.
 //! Keep borrowed inputs alive and acyclic until emission returns.
 //!
-//! Structural preconditions (`ControlFlowError`: empty `for` inputs, capture
+//! Structural preconditions (`DescriptorError`: empty `for` inputs, capture
 //! count mismatch, empty `switch` prong items, or forbidden branch
 //! statements) are checked before a construct writes its own syntax. Allocation
 //! and child emission errors propagate and may leave partial output in the
@@ -37,7 +37,9 @@
 //! const limit: Expression = .{ .integer_literal = "8" };
 //! const idx: Expression = .{ .identifier = "index" };
 //! const out: Expression = .{ .identifier = "out" };
-//! const slot: Expression = .{ .array_access = .{ .base = &out, .index = &idx } };
+//! const slot: Expression = .{
+//!     .postfix = .{ .base = &out, .operation = .{ .index = &idx } },
+//! };
 //! const loop_body = [_]Block.Statement{
 //!     .{ .assignment = .{ .target = slot, .value = idx } },
 //! };
@@ -48,7 +50,7 @@
 //!     .body = .{ .block = .{ .statements = &loop_body } },
 //! };
 //! const statements = [_]Block.Statement{.{ .@"for" = loop }};
-//! const body_node = try context.emitNode(allocator, Block{ .statements = &statements });
+//! const body_node = try context.emitChild(allocator, .node, Block{ .statements = &statements });
 //! // Attach body_node to a FunctionDeclaration.
 //! ```
 //!
@@ -77,10 +79,10 @@ const Emitter = AstContext.Emitter;
 const NodeIndex = Ast.Node.Index;
 const NodeTag = Ast.Node.Tag;
 const OptNode = Ast.Node.OptionalIndex;
-const Token = std.zig.Token;
+const TokenTag = std.zig.Token.Tag;
 
-/// Control-flow descriptor validation error set (`errors.ControlFlowError`).
-pub const Error = errors.ControlFlowError;
+/// Control-flow descriptor validation error set (`errors.DescriptorError`).
+pub const Error = errors.DescriptorError;
 
 /// A single capture binding inside `|...|`, such as `item` or `*item`.
 ///
@@ -105,17 +107,17 @@ pub const Capture = struct {
 ///
 /// Local `.declaration`, `.@"defer"`, and `.@"errdefer"` statements are rejected
 /// in all branches (forbidden by Zig; wrap them in `.block`). Unbraced `.@"if"`,
-/// `.@"for"`, `.@"while"`, `.@"switch"`, and `.@"comptime"` statements are
-/// permitted in `else` branches (`ElseBranch.body` and `For.else_body`,
-/// supporting `else if` / `else switch` chains), while `zast` deliberately
-/// rejects them directly in `then_body`, loop `body`, `comptime`/`defer`/
-/// `errdefer`, or `switch` prong bodies (wrap them in `.block`, or use an
-/// expression such as `Expression.@"switch"`).
+/// `.@"for"`, `.@"while"`, and `.@"comptime"` statements are permitted in `else`
+/// branches (`ElseBranch.body` and `For.else_body`, supporting `else if` chains),
+/// while `zast` deliberately rejects them directly in `then_body`, loop `body`,
+/// `comptime`/`defer`/`errdefer`, or `switch` prong bodies (wrap them in `.block`,
+/// or use an expression such as `Expression.@"switch"`).
 pub const Body = union(enum) {
     /// A braced `{ ... }` statement block; never terminated by a trailing `;`.
     block: Block,
-    /// A single borrowed statement (expression, assignment, `return`, `break`,
-    /// `continue`, nested block, or—in `else` branches only—nested control flow).
+    /// A single borrowed statement (expression—including `return`, `break`,
+    /// `continue`, nested `block`, or `switch`—assignment, or—in `else` branches
+    /// only—nested control flow).
     statement: *const Block.Statement,
 };
 
@@ -124,7 +126,8 @@ pub const ElseBranch = struct {
     /// Optional error capture identifier `|name|` after `else` (never by pointer).
     capture: ?[]const u8 = null,
     /// Fallback branch; permits nested control-flow statements (`else if`,
-    /// `else for`, `else while`, `else switch`) but not local declarations.
+    /// `else for`, `else while`, `else switch` via `.expression`) but not local
+    /// declarations.
     body: Body,
 };
 
@@ -180,23 +183,37 @@ pub const If = struct {
     else_branch: ?ElseBranch = null,
 };
 
+/// Generic operand representing either a single expression or a range.
+///
+/// Instantiated with `open_end = true` for `ForInput` (optional upper bound for
+/// `start..[end]` ranges) and `open_end = false` for `SwitchCaseItem` (required
+/// inclusive upper bound for `start...end` ranges).
+pub fn RangeItem(comptime open_end: bool) type {
+    return union(enum) {
+        /// A single value expression (slice/array/tuple in `for`, or match value in `switch`).
+        expression: Expression,
+        /// A range (`start..[end]` for `for`, or inclusive `start...end` for `switch`).
+        range: if (open_end) struct {
+            /// Inclusive lower bound before `..`, emitted at `Precedence.lowest`.
+            start: Expression,
+            /// Optional exclusive upper bound after `..`; `null` emits `start..`.
+            /// Dot-leading bounds are grouped automatically so `..` and `.` never
+            /// render as `...`.
+            end: ?Expression = null,
+        } else struct {
+            /// Inclusive lower bound before `...`.
+            start: Expression,
+            /// Inclusive upper bound after `...`.
+            end: Expression,
+        },
+    };
+}
+
 /// One operand inside a `for (...)` input list: an expression or a `start..[end]` range.
 ///
 /// Ranges (`0..8`, `0..`) are dedicated `for`-loop input syntax (`.for_range`),
 /// not general Zig value expressions.
-pub const ForInput = union(enum) {
-    /// A slice, array, or tuple expression iterated by the loop.
-    expression: Expression,
-    /// A bounded (`start..end`) or open (`start..`) integer range.
-    range: struct {
-        /// Inclusive lower bound before `..`, emitted at `Precedence.lowest`.
-        start: Expression,
-        /// Optional exclusive upper bound after `..`; `null` emits `start..`.
-        /// Dot-leading bounds are grouped automatically so `..` and `.` never
-        /// render as `...`.
-        end: ?Expression = null,
-    },
-};
+pub const ForInput = RangeItem(true);
 
 /// Statement-position `[label:] [inline] for (inputs...) |captures...| body [else else_body]`.
 ///
@@ -242,17 +259,7 @@ pub const While = struct {
 };
 
 /// One item in a `switch` prong header: a value expression or inclusive `start...end` range.
-pub const SwitchCaseItem = union(enum) {
-    /// A single match expression such as `0` or `.add`.
-    expression: Expression,
-    /// An inclusive range `start...end` (`.switch_range` with `.ellipsis3`).
-    range: struct {
-        /// Inclusive lower bound before `...`.
-        start: Expression,
-        /// Inclusive upper bound after `...`.
-        end: Expression,
-    },
-};
+pub const SwitchCaseItem = RangeItem(false);
 
 /// One prong inside a `switch` (`[inline] items... => [|[*]val|] body` or `[inline] else => ...`).
 ///
@@ -286,14 +293,14 @@ pub const Switch = struct {
 };
 
 /// Emit any control-flow descriptor (`IfExpression`, `If`, `For`, `While`, `Switch`,
-/// or internal `ContinueExpression`, `ForInput`, `SwitchCaseItem`, `SwitchProng`)
+/// `ContinueExpression`, `ForInput`, `SwitchCaseItem`, or `SwitchProng`)
 /// and return its node index.
 ///
 /// ### Errors
 ///
-/// Validates structural preconditions (`ControlFlowError`) before writing syntax.
+/// Validates structural preconditions (`DescriptorError`) before writing syntax.
 /// Allocation, context, and child validation errors propagate and may leave partial output.
-pub fn emit(item: anytype, out: Emitter) errors.EmitError!Ast.Node.Index {
+pub fn emit(item: anytype, out: Emitter) errors.EmitError!NodeIndex {
     return switch (@TypeOf(item)) {
         IfExpression, If, While => emitConditional(item, out),
         For => emitFor(item, out),
@@ -302,26 +309,21 @@ pub fn emit(item: anytype, out: Emitter) errors.EmitError!Ast.Node.Index {
             .expression => |expr| expr_mod.emit(expr, out),
             .assignment => |assign| assign.emit(out),
         },
-        ForInput => emitRangeItem(item, out, .ellipsis2, .for_range, true),
-        SwitchCaseItem => emitRangeItem(item, out, .ellipsis3, .switch_range, false),
+        ForInput, SwitchCaseItem => emitRangeItem(item, out),
         SwitchProng => emitSwitchProng(item, out),
         else => @compileError("unsupported ControlFlow.emit type: " ++ @typeName(@TypeOf(item))),
     };
 }
 
 /// Package-internal helper shared with `Block` for emitting a `Body` under `mode`.
-pub fn emitBody(
-    body: Body,
-    out: Emitter,
-    mode: Block.StatementMode,
-) errors.EmitError!Ast.Node.Index {
+pub fn emitBody(body: Body, out: Emitter, mode: Block.StatementMode) errors.EmitError!NodeIndex {
     return switch (body) {
         .block => |block| block.emit(out),
-        .statement => |stmt| stmt.emitWithMode(out, mode),
+        .statement => |stmt| stmt.emit(out, mode),
     };
 }
 
-fn emitFor(self: For, out: Emitter) errors.EmitError!Ast.Node.Index {
+fn emitFor(self: For, out: Emitter) errors.EmitError!NodeIndex {
     const fast = descriptor_check.fast_sink;
     try descriptor_check.forHeader(self.inputs.len, self.captures.len, fast);
     try descriptor_check.controlBranches("for", "body", self.body, self.else_body, fast);
@@ -351,7 +353,7 @@ fn emitFor(self: For, out: Emitter) errors.EmitError!Ast.Node.Index {
     } });
 }
 
-fn emitSwitchProng(prong: SwitchProng, out: Emitter) errors.EmitError!Ast.Node.Index {
+fn emitSwitchProng(prong: SwitchProng, out: Emitter) errors.EmitError!NodeIndex {
     const count = if (prong.items) |items| items.len else 0;
     var nodes = try ChildNodes.init(out, count, 1);
     if (prong.is_inline) try out.syntax(.keyword_inline);
@@ -362,18 +364,13 @@ fn emitSwitchProng(prong: SwitchProng, out: Emitter) errors.EmitError!Ast.Node.I
     const arrow = try out.token(.equal_angle_bracket_right, null);
     try out.optCapture(prong.capture);
     const target = try emitBody(prong.body, out, .unterminated);
-    if (!nodes.uses_extra) {
-        const tag: NodeTag = if (prong.is_inline) .switch_case_inline_one else .switch_case_one;
-        const first = nodes.inline_nodes[0];
-        return out.addNode(tag, arrow, .{ .opt_node_and_node = .{ first, target } });
-    }
-    const range = try nodes.appendRange(out);
-    const tag: NodeTag = if (prong.is_inline) .switch_case_inline else .switch_case;
-    return out.addNode(tag, arrow, .{ .extra_and_node = .{ range, target } });
+    const inline_tag: NodeTag = if (prong.is_inline) .switch_case_inline_one else .switch_case_one;
+    const extra_tag: NodeTag = if (prong.is_inline) .switch_case_inline else .switch_case;
+    return nodes.finish(out, arrow, inline_tag, extra_tag, .{ .trailing = target });
 }
 
-fn emitSwitch(self: Switch, out: Emitter) errors.EmitError!Ast.Node.Index {
-    for (self.prongs) |prong| try descriptor_check.switchProng(prong, descriptor_check.fast_sink);
+fn emitSwitch(self: Switch, out: Emitter) errors.EmitError!NodeIndex {
+    try descriptor_check.switchProngs(self.prongs, descriptor_check.fast_sink);
     var nodes = try ChildNodes.init(out, self.prongs.len, 0);
     const label_tok = try out.optLabel(self.label);
     const tok, const cond = try emitConditionHeader(out, .keyword_switch, self.condition.*, null);
@@ -383,100 +380,72 @@ fn emitSwitch(self: Switch, out: Emitter) errors.EmitError!Ast.Node.Index {
     if (trailing) try out.syntax(.comma);
     try out.syntax(.r_brace);
     const range_idx = try nodes.appendRange(out);
-    const tag: Ast.Node.Tag = if (trailing) .switch_comma else .@"switch";
+    const tag: NodeTag = if (trailing) .switch_comma else .@"switch";
     return out.addNode(tag, label_tok orelse tok, .{ .node_and_extra = .{ cond, range_idx } });
 }
 
 fn emitConditional(stmt: anytype, out: Emitter) errors.EmitError!NodeIndex {
     const is_expr = @TypeOf(stmt) == IfExpression;
     const is_while = @TypeOf(stmt) == While;
-    const else_body: ?Body = if (!is_expr and stmt.else_branch != null)
-        stmt.else_branch.?.body
-    else
-        null;
-    const else_cap: ?[]const u8 = if (is_expr)
-        stmt.else_capture
-    else if (stmt.else_branch) |branch|
-        branch.capture
+    const branch: ?ElseBranch = if (is_expr) null else stmt.else_branch;
+    const else_body: ?Body = if (branch) |else_item| else_item.body else null;
+    const else_cap: ?[]const u8 = if (is_expr) stmt.else_capture else if (branch) |else_item|
+        else_item.capture
     else
         null;
     if (!is_expr) {
         const body = if (is_while) stmt.body else stmt.then_body;
-        try descriptor_check.controlBranches(
-            if (is_while) "while" else "if",
-            if (is_while) "body" else "then_body",
-            body,
-            else_body,
-            descriptor_check.fast_sink,
-        );
-        if (is_while) try emitLoopPrefix(out, stmt.label, stmt.is_inline);
+        const fast = descriptor_check.fast_sink;
+        if (is_while) {
+            try descriptor_check.controlBranches("while", "body", body, else_body, fast);
+            try emitLoopPrefix(out, stmt.label, stmt.is_inline);
+        } else try descriptor_check.controlBranches("if", "then_body", body, else_body, fast);
     }
-    const kw_tag: Token.Tag = if (is_while) .keyword_while else .keyword_if;
     const keyword, const cond = try emitConditionHeader(
         out,
-        kw_tag,
+        if (is_while) .keyword_while else .keyword_if,
         stmt.condition.*,
         stmt.payload_capture,
     );
-    if (is_expr) {
-        const then_node = try expr_mod.emitAtPrecedence(stmt.then_expression.*, out, .bool_or);
-        try emitElseHeader(out, else_cap);
-        const else_node = try expr_mod.emit(stmt.else_expression.*, out);
-        const extra: Ast.Node.If = .{ .then_expr = then_node, .else_expr = else_node };
-        return out.addNodeWithExtra(.@"if", keyword, cond, extra, .node_and_extra);
-    }
     const cont: OptNode = if (is_while and stmt.continue_expression != null) cont_blk: {
-        try out.syntax(.colon);
-        try out.syntax(.l_paren);
+        try out.syntaxList(&.{ .colon, .l_paren });
         const node = try emit(stmt.continue_expression.?.*, out);
         try out.syntax(.r_paren);
         break :cont_blk node.toOptional();
     } else .none;
-    const body = if (is_while) stmt.body else stmt.then_body;
-    const body_node, const else_node = try emitBranches(out, body, else_body, else_cap);
-    if (else_node) |fallback| {
-        if (is_while) {
-            const extra: Ast.Node.While = .{
-                .cont_expr = cont,
-                .then_expr = body_node,
-                .else_expr = fallback,
-            };
-            return out.addNodeWithExtra(.@"while", keyword, cond, extra, .node_and_extra);
-        }
-        const extra: Ast.Node.If = .{ .then_expr = body_node, .else_expr = fallback };
-        return out.addNodeWithExtra(.@"if", keyword, cond, extra, .node_and_extra);
+    const then_node, const else_node: ?NodeIndex = if (is_expr) expr_blk: {
+        const then_expr = try expr_mod.emitAtPrecedence(stmt.then_expression.*, out, .bool_or);
+        try out.syntax(.keyword_else);
+        try out.optCapture(else_cap);
+        break :expr_blk .{ then_expr, try expr_mod.emit(stmt.else_expression.*, out) };
+    } else try emitBranches(out, if (is_while) stmt.body else stmt.then_body, else_body, else_cap);
+    const else_opt: OptNode = .fromOptional(else_node);
+    if (else_opt == .none and cont == .none) {
+        const tag: NodeTag = if (is_while) .while_simple else .if_simple;
+        return out.addNode(tag, keyword, .{ .node_and_node = .{ cond, then_node } });
     }
-    if (is_while and cont != .none) {
-        const extra: Ast.Node.WhileCont = .{ .cont_expr = cont.unwrap().?, .then_expr = body_node };
-        return out.addNodeWithExtra(.while_cont, keyword, cond, extra, .node_and_extra);
-    }
-    const tag: NodeTag = if (is_while) .while_simple else .if_simple;
-    return out.addNode(tag, keyword, .{ .node_and_node = .{ cond, body_node } });
+    const words: [3]u32 = @bitCast([3]OptNode{ cont, then_node.toOptional(), else_opt });
+    const slice = words[@intFromBool(!is_while)..if (else_opt != .none) 3 else 2];
+    const tag: NodeTag = if (!is_while) .@"if" else if (else_opt != .none)
+        .@"while"
+    else
+        .while_cont;
+    return out.addNode(tag, keyword, .{ .node_and_extra = .{ cond, try out.addExtra(slice) } });
 }
 
-fn emitRangeItem(
-    item: anytype,
-    out: Emitter,
-    comptime dot_tag: Token.Tag,
-    comptime range_tag: NodeTag,
-    comptime open_end: bool,
-) errors.EmitError!NodeIndex {
-    return switch (item) {
-        .expression => |expr| expr_mod.emit(expr, out),
-        .range => |range| {
-            const start = try expr_mod.emit(range.start, out);
-            const dots = try out.token(dot_tag, null);
-            if (open_end) {
-                const end: OptNode = if (range.end) |bound|
-                    (try expr_mod.emitRangeBound(bound, out)).toOptional()
-                else
-                    .none;
-                return out.addNode(range_tag, dots, .{ .node_and_opt_node = .{ start, end } });
-            }
-            const end = try expr_mod.emit(range.end, out);
-            return out.addNode(range_tag, dots, .{ .node_and_node = .{ start, end } });
-        },
+fn emitRangeItem(item: anytype, out: Emitter) errors.EmitError!NodeIndex {
+    const is_for = @TypeOf(item) == ForInput;
+    const range = switch (item) {
+        .expression => |expr| return expr_mod.emit(expr, out),
+        .range => |rng| rng,
     };
+    const start = try expr_mod.emit(range.start, out);
+    const dots = try out.token(if (is_for) .ellipsis2 else .ellipsis3, null);
+    if (!is_for) return out.addNode(.switch_range, dots, .{
+        .node_and_node = .{ start, try expr_mod.emit(range.end, out) },
+    });
+    const end = try expr_mod.emitRangeBound(range.end, out);
+    return out.addNode(.for_range, dots, .{ .node_and_opt_node = .{ start, end } });
 }
 
 fn emitLoopPrefix(out: Emitter, label: ?[]const u8, is_inline: bool) errors.EmitError!void {
@@ -489,31 +458,25 @@ fn emitBranches(
     body: Body,
     else_body: ?Body,
     else_cap: ?[]const u8,
-) errors.EmitError!struct { Ast.Node.Index, ?Ast.Node.Index } {
+) errors.EmitError!struct { NodeIndex, ?NodeIndex } {
     const mode: Block.StatementMode = if (else_body != null) .unterminated else .single_branch;
     const body_node = try emitBody(body, out, mode);
-    if (else_body) |fallback| {
-        try emitElseHeader(out, else_cap);
-        return .{ body_node, try emitBody(fallback, out, .block_statement) };
-    }
-    return .{ body_node, null };
+    const fallback = else_body orelse return .{ body_node, null };
+    try out.syntax(.keyword_else);
+    try out.optCapture(else_cap);
+    return .{ body_node, try emitBody(fallback, out, .block_statement) };
 }
 
 fn emitConditionHeader(
     out: Emitter,
-    keyword: Token.Tag,
+    keyword: TokenTag,
     condition: Expression,
     payload_capture: ?Capture,
-) errors.EmitError!struct { Ast.TokenIndex, Ast.Node.Index } {
+) errors.EmitError!struct { Ast.TokenIndex, NodeIndex } {
     const tok = try out.token(keyword, null);
     try out.syntax(.l_paren);
     const cond = try expr_mod.emit(condition, out);
     try out.syntax(.r_paren);
     try out.optCapture(payload_capture);
     return .{ tok, cond };
-}
-
-fn emitElseHeader(out: Emitter, else_cap: ?[]const u8) errors.EmitError!void {
-    try out.syntax(.keyword_else);
-    try out.optCapture(else_cap);
 }

@@ -4,7 +4,7 @@
 //!
 //! Built-in descriptors (`Declaration`, `Container`, `FunctionDeclaration`) and
 //! custom root emitters providing `emit(allocator, context, name, visibility)`
-//! are emitted via `AstContext.emitChecked` / `AstContext.emitDecl`, which
+//! are emitted via `AstContext.emitChecked` / `AstContext.emitRoot`, which
 //! appends a complete named declaration and registers its node in the context.
 //! Verification helpers independently parse expected and actual Zig source,
 //! reject syntax errors, and compare normalized ASTs alongside formatted text.
@@ -44,12 +44,22 @@ const zast = @import("zast");
 const ast_compare = @import("ast_compare.zig");
 const Ast = std.zig.Ast;
 const Token = std.zig.Token;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+const AstContext = zast.AstContext;
+const OwnedAst = AstContext.OwnedAst;
+const Vis = zast.Declaration.Visibility;
+const Target = zast.Validation.Target;
+const ValOpts = zast.Validation.Options;
+const Diag = zast.Diagnostics.Diagnostic;
+const Code = zast.Diagnostics.Code;
+const Expr = zast.Expression;
 
 /// Independently parsed `std.zig.Ast` paired with its owned sentinel-terminated source buffer.
 ///
 /// Reuses `zast.AstContext.OwnedAst`, forwarding its `tree` and `source` fields and its
 /// `deinit(allocator)` and `renderAlloc(allocator)` methods. Checks syntax only.
-pub const ParsedAst = zast.AstContext.OwnedAst;
+pub const ParsedAst = OwnedAst;
 
 /// Serialize a valid `.zig`-mode `std.zig.Ast` into a canonical structural S-expression.
 ///
@@ -63,27 +73,68 @@ pub const writeCanonicalAst = ast_compare.writeCanonicalAst;
 /// returns `error.AstMismatch`, `error.UnsupportedNodeTag`, `error.DepthLimitExceeded`, or OOM.
 pub const compareNormalizedAst = ast_compare.compareNormalizedAst;
 
+/// Return `true` if any node in `tree` has `expected_tag`.
+pub fn hasNodeTag(tree: *const Ast, expected_tag: Ast.Node.Tag) bool {
+    return std.mem.findScalar(Ast.Node.Tag, tree.nodes.items(.tag), expected_tag) != null;
+}
+
+/// Return the initializer expression node of the first root variable declaration in `tree`.
+pub fn rootInitNode(tree: *const Ast) Ast.Node.Index {
+    return tree.fullVarDecl(tree.rootDecls()[0]).?.ast.init_node.unwrap().?;
+}
+
+/// Assert that `node`'s main token slice in `tree` equals `expected`.
+pub fn expectIdent(tree: *const Ast, node: Ast.Node.Index, expected: []const u8) !void {
+    try testing.expectEqualStrings(expected, tree.tokenSlice(tree.nodeMainToken(node)));
+}
+
+/// Assert that an optional node is `.none` when `expected == null`, or matches `expected`.
+pub fn expectOptIdent(tree: *const Ast, node: Ast.Node.OptionalIndex, expected: ?[]const u8) !void {
+    if (expected) |name| {
+        try expectIdent(tree, node.unwrap().?, name);
+    } else try testing.expectEqual(Ast.Node.OptionalIndex.none, node);
+}
+
 /// Render a description as a public declaration named `Generated`.
 ///
 /// Follows `renderNamedDescription`'s emission contract and ownership rules.
-pub fn renderDescription(allocator: std.mem.Allocator, description: anytype) ![]u8 {
+pub fn renderDescription(allocator: Allocator, description: anytype) ![]u8 {
     return renderNamedDescription(allocator, description, "Generated", .public);
+}
+
+/// Emit a root declaration with preflight validation disabled (`.validation = null`).
+pub fn emitUncheckedDecl(
+    alloc: Allocator,
+    ctx: *AstContext,
+    desc: anytype,
+    name: []const u8,
+    vis: Vis,
+) !void {
+    const item = .{ .descriptor = desc, .name = name, .visibility = vis };
+    try ctx.emitRoot(alloc, .decl, item, .{ .validation = null });
+}
+
+fn emitOwned(alloc: Allocator, desc: anytype, name: []const u8, vis: Vis, checked: bool) !OwnedAst {
+    var ctx = try AstContext.init(alloc);
+    defer ctx.deinit(alloc);
+    if (checked)
+        try ctx.emitChecked(alloc, desc, name, vis)
+    else
+        try emitUncheckedDecl(alloc, &ctx, desc, name, vis);
+    return ctx.finishOwned(alloc);
+}
+
+/// Emit an unchecked named declaration into a fresh context and return its `OwnedAst`.
+pub fn emitUncheckedOwned(alloc: Allocator, desc: anytype, name: []const u8, vis: Vis) !OwnedAst {
+    return emitOwned(alloc, desc, name, vis, false);
 }
 
 /// Emit a named declaration via `emitChecked` and finalize into an `OwnedAst`.
 ///
 /// Uses `AstContext.init`, `emitChecked`, and `finishOwned`. Callers release the
 /// returned `OwnedAst` with `deinit(allocator)`.
-pub fn emitOwnedDeclaration(
-    allocator: std.mem.Allocator,
-    description: anytype,
-    name: []const u8,
-    visibility: zast.Declaration.Visibility,
-) !zast.AstContext.OwnedAst {
-    var context = try zast.AstContext.init(allocator);
-    defer context.deinit(allocator);
-    try context.emitChecked(allocator, description, name, visibility);
-    return context.finishOwned(allocator);
+pub fn emitOwnedDeclaration(alloc: Allocator, desc: anytype, name: []const u8, vis: Vis) !OwnedAst {
+    return emitOwned(alloc, desc, name, vis, true);
 }
 
 /// Emit named declarations into a fresh context, finalize its root, and render.
@@ -98,174 +149,282 @@ pub fn emitOwnedDeclaration(
 /// Uses `AstContext.init`, `emitChecked`, and `finishOwned`. The returned source belongs
 /// to the caller and must be freed with `allocator`. Allocation and emission errors
 /// propagate; temporary AST buffers are cleaned up on both success and failure.
-pub fn renderNamedDescription(
-    allocator: std.mem.Allocator,
-    description: anytype,
-    name: []const u8,
-    visibility: zast.Declaration.Visibility,
-) ![]u8 {
-    var owned = try emitOwnedDeclaration(allocator, description, name, visibility);
+pub fn renderNamedDescription(alloc: Allocator, desc: anytype, name: []const u8, vis: Vis) ![]u8 {
+    var owned = try emitOwnedDeclaration(alloc, desc, name, vis);
+    defer owned.deinit(alloc);
+    return owned.renderAlloc(alloc);
+}
+
+/// Finalize `context`, render its AST, assert non-empty output, and free temporary buffers.
+pub fn finishAndRender(allocator: Allocator, context: *AstContext) !void {
+    var owned = try context.finishOwned(allocator);
     defer owned.deinit(allocator);
-    return owned.renderAlloc(allocator);
+    const rendered = try owned.renderAlloc(allocator);
+    defer allocator.free(rendered);
+    try testing.expect(rendered.len > 0);
+}
+
+/// Emit, render, assert non-empty output, and free a named declaration (for OOM sweeps).
+pub fn renderAndFree(alloc: Allocator, desc: anytype, name: []const u8, vis: Vis) !void {
+    const rendered = try renderNamedDescription(alloc, desc, name, vis);
+    defer alloc.free(rendered);
+    try testing.expect(rendered.len > 0);
+}
+
+/// Emit `description` as public declaration `Generated`, verifying token/AST and format parity.
+pub fn expectRendered(description: anytype, expected_source: [:0]const u8) !void {
+    try expectRenderedNamed(description, "Generated", .public, expected_source);
+}
+
+/// Emit `description` as a named declaration, verifying raw token/AST parity and formatting.
+pub fn expectRenderedNamed(desc: anytype, name: []const u8, vis: Vis, want: [:0]const u8) !void {
+    var owned = try emitOwnedDeclaration(testing.allocator, desc, name, vis);
+    defer owned.deinit(testing.allocator);
+    try expectConstructedAst(testing.allocator, &owned.tree, want);
 }
 
 /// Copy `rendered` into a zero-terminated slice, parse as Zig, and reject syntax errors.
 ///
 /// Returns `error.ParseFailed` on parser errors or OOM. Caller frees the returned `ParsedAst`.
-pub fn parseActual(allocator: std.mem.Allocator, rendered: []const u8) !ParsedAst {
-    const sentinel_source = try allocator.dupeSentinel(u8, rendered, 0);
-    errdefer allocator.free(sentinel_source);
-    var parsed_tree = try Ast.parse(allocator, sentinel_source, .{ .mode = .zig });
+pub fn parseActual(allocator: Allocator, rendered: []const u8) !ParsedAst {
+    const sentinel = try allocator.dupeSentinel(u8, rendered, 0);
+    errdefer allocator.free(sentinel);
+    var parsed_tree = try Ast.parse(allocator, sentinel, .{ .mode = .zig });
     errdefer parsed_tree.deinit(allocator);
     if (parsed_tree.errors.len != 0) return error.ParseFailed;
-    return .{ .tree = parsed_tree, .source = sentinel_source };
+    return .{ .tree = parsed_tree, .source = sentinel };
 }
 
 /// Parse expected and actual Zig, compare normalized ASTs, and assert formatted equality.
 ///
 /// Canonicalizes `expected_source` (parse + render + re-parse) before comparison; returns
 /// `error.ExpectedParseFailed`, `error.ParseFailed`, `compareNormalizedAst` errors, or test diff.
-pub fn expectFormattedSource(
-    allocator: std.mem.Allocator,
-    expected_source: [:0]const u8,
-    rendered: []const u8,
-) !void {
-    const expected_rendered = expected_blk: {
-        var expected_tree = try Ast.parse(allocator, expected_source, .{ .mode = .zig });
-        defer expected_tree.deinit(allocator);
-        if (expected_tree.errors.len != 0) return error.ExpectedParseFailed;
-        break :expected_blk try expected_tree.renderAlloc(allocator);
+pub fn expectFormattedSource(alloc: Allocator, expected: [:0]const u8, rendered: []const u8) !void {
+    const exp_rendered = exp_blk: {
+        var exp_tree = try Ast.parse(alloc, expected, .{ .mode = .zig });
+        defer exp_tree.deinit(alloc);
+        if (exp_tree.errors.len != 0) return error.ExpectedParseFailed;
+        break :exp_blk try exp_tree.renderAlloc(alloc);
     };
-    defer allocator.free(expected_rendered);
-
-    var canonical_expected = parseActual(allocator, expected_rendered) catch |failure| {
-        return if (failure == error.ParseFailed) error.ExpectedParseFailed else failure;
-    };
-    defer canonical_expected.deinit(allocator);
-
-    var actual_parsed = try parseActual(allocator, rendered);
-    defer actual_parsed.deinit(allocator);
-
-    try compareNormalizedAst(allocator, &canonical_expected.tree, &actual_parsed.tree);
-    try std.testing.expectEqualStrings(expected_rendered, rendered);
+    defer alloc.free(exp_rendered);
+    var canonical = parseActual(alloc, exp_rendered) catch |err|
+        return if (err == error.ParseFailed) error.ExpectedParseFailed else err;
+    defer canonical.deinit(alloc);
+    var actual = try parseActual(alloc, rendered);
+    defer actual.deinit(alloc);
+    try compareNormalizedAst(alloc, &canonical.tree, &actual.tree);
+    try testing.expectEqualStrings(exp_rendered, rendered);
 }
 
 /// Re-parse a constructed AST's raw source and check token tags, token starts, and structure.
 ///
 /// Returns `error.ParseFailed`, `error.TokenTagMismatch`, `error.TokenStartMismatch`, or compare
 /// errors.
-pub fn verifyConstructedAst(allocator: std.mem.Allocator, constructed_tree: *const Ast) !void {
-    var parsed_raw = try Ast.parse(allocator, constructed_tree.source, .{ .mode = .zig });
-    defer parsed_raw.deinit(allocator);
-    if (parsed_raw.errors.len != 0) return error.ParseFailed;
-
-    const raw_tags = parsed_raw.tokens.items(.tag);
-    if (!std.mem.eql(Token.Tag, raw_tags, constructed_tree.tokens.items(.tag))) {
+pub fn verifyConstructedAst(allocator: Allocator, tree: *const Ast) !void {
+    var raw = try Ast.parse(allocator, tree.source, .{ .mode = .zig });
+    defer raw.deinit(allocator);
+    if (raw.errors.len != 0) return error.ParseFailed;
+    if (!std.mem.eql(Token.Tag, raw.tokens.items(.tag), tree.tokens.items(.tag)))
         return error.TokenTagMismatch;
-    }
-    const raw_starts = parsed_raw.tokens.items(.start);
-    if (!std.mem.eql(Ast.ByteOffset, raw_starts, constructed_tree.tokens.items(.start))) {
+    if (!std.mem.eql(Ast.ByteOffset, raw.tokens.items(.start), tree.tokens.items(.start)))
         return error.TokenStartMismatch;
-    }
-    try compareNormalizedAst(allocator, &parsed_raw, constructed_tree);
+    try compareNormalizedAst(allocator, &raw, tree);
 }
 
 /// Verify raw token/AST parity with `verifyConstructedAst` and format against `expected_source`.
-pub fn expectConstructedAst(
-    allocator: std.mem.Allocator,
-    constructed_tree: *const Ast,
-    expected_source: [:0]const u8,
-) !void {
-    try verifyConstructedAst(allocator, constructed_tree);
-    const rendered = try constructed_tree.renderAlloc(allocator);
-    defer allocator.free(rendered);
-    try expectFormattedSource(allocator, expected_source, rendered);
+pub fn expectConstructedAst(alloc: Allocator, tree: *const Ast, expected: [:0]const u8) !void {
+    try verifyConstructedAst(alloc, tree);
+    const rendered = try tree.renderAlloc(alloc);
+    defer alloc.free(rendered);
+    try expectFormattedSource(alloc, expected, rendered);
 }
 
 /// Parse two Zig snippets independently and compare their normalized AST structure.
 ///
 /// Returns `error.ParseFailed` on syntax errors, `compareNormalizedAst` errors, or OOM.
-pub fn compareNormalizedSource(
-    allocator: std.mem.Allocator,
-    expected_source: []const u8,
-    actual_source: []const u8,
-) !void {
-    var expected_parsed = try parseActual(allocator, expected_source);
-    defer expected_parsed.deinit(allocator);
+pub fn compareNormalizedSource(alloc: Allocator, expected: []const u8, actual: []const u8) !void {
+    var exp_ast = try parseActual(alloc, expected);
+    defer exp_ast.deinit(alloc);
+    var act_ast = try parseActual(alloc, actual);
+    defer act_ast.deinit(alloc);
+    try compareNormalizedAst(alloc, &exp_ast.tree, &act_ast.tree);
+}
 
-    var actual_parsed = try parseActual(allocator, actual_source);
-    defer actual_parsed.deinit(allocator);
+/// Assert that a parsed or constructed `tree` lowers through Zig `AstGen` without compile errors.
+pub fn expectAstGenCleanTree(allocator: Allocator, tree: Ast) !void {
+    var zir = try std.zig.AstGen.generate(allocator, tree);
+    defer zir.deinit(allocator);
+    try testing.expect(!zir.hasCompileErrors());
+}
 
-    try compareNormalizedAst(allocator, &expected_parsed.tree, &actual_parsed.tree);
+/// Assert that `source` parses cleanly and lowers through Zig `AstGen` without compile errors.
+pub fn expectAstGenClean(allocator: Allocator, source: [:0]const u8) !void {
+    var tree = try Ast.parse(allocator, source, .{ .mode = .zig });
+    defer tree.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), tree.errors.len);
+    try expectAstGenCleanTree(allocator, tree);
+}
+
+/// Sweep `scenario(allocator, args...)` across every allocation failure with resizing disabled.
+pub fn checkAllocationFailures(comptime scenario: anytype, args: anytype) !void {
+    const Runner = struct {
+        fn run(backing: Allocator, forwarded: @TypeOf(args)) !void {
+            var failing = testing.FailingAllocator.init(backing, .{ .resize_fail_index = 0 });
+            try @call(.auto, scenario, .{failing.allocator()} ++ forwarded);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Runner.run, .{args});
 }
 
 /// Assert that `context` still holds only its reserved `.root` node with zero written
 /// tokens, source bytes, extra-data words, or root declarations.
-pub fn expectUntouchedContext(context: *const zast.AstContext) !void {
-    try std.testing.expectEqual(@as(usize, 1), context.nodes.len);
-    try std.testing.expectEqual(@as(usize, 0), context.tokens.len);
-    try std.testing.expectEqual(@as(usize, 0), context.source.items.len);
-    try std.testing.expectEqual(@as(usize, 0), context.extra_data.items.len);
-    try std.testing.expectEqual(@as(usize, 0), context.declarations.items.len);
+pub fn expectUntouchedContext(context: *const AstContext) !void {
+    try testing.expectEqual(@as(usize, 1), context.nodes.len);
+    try testing.expectEqual(@as(usize, 0), context.tokens.len);
+    try testing.expectEqual(@as(usize, 0), context.source.items.len);
+    try testing.expectEqual(@as(usize, 0), context.extra_data.items.len);
+    try testing.expectEqual(@as(usize, 0), context.declarations.items.len);
 }
 
-/// Assert that `Validation.validate` rejects `target` with `expected_error`, diagnostic
-/// `expected_code`, a non-empty detail string, and formatted path `expected_path`.
-pub fn expectValidationRejected(
-    target: anytype,
-    expected_error: anyerror,
-    expected_code: zast.Diagnostics.Code,
-    expected_path: []const u8,
+fn expectDiagnostic(maybe_diag: ?Diag, code: Code, path: []const u8) !void {
+    const info = maybe_diag orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(code, info.code);
+    try testing.expect(info.detail.len > 0);
+    try testing.expectEqualStrings(path, info.path);
+}
+
+fn expectRootReject(
+    comptime kind: anytype,
+    item: anytype,
+    opts: AstContext.EmitOptions,
+    err: anyerror,
 ) !void {
-    const allocator = std.testing.allocator;
-    var diag: ?zast.Diagnostics.Diagnostic = null;
-    defer if (diag) |*item| item.deinit(allocator);
-    try std.testing.expectError(
-        expected_error,
-        zast.Validation.validate(allocator, target, .{}, &diag),
-    );
-    const info = diag orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(expected_code, info.code);
-    try std.testing.expect(info.detail.len > 0);
-    try std.testing.expectEqualStrings(expected_path, info.path);
+    const alloc = testing.allocator;
+    var ctx = try AstContext.init(alloc);
+    defer ctx.deinit(alloc);
+    try testing.expectError(err, ctx.emitRoot(alloc, kind, item, opts));
+    try testing.expectEqual(AstContext.LifecycleState.building, ctx.state);
+    try expectUntouchedContext(&ctx);
+}
+
+/// Assert that `Validation.validate` rejects `target` with `options`, `expected_error`,
+/// diagnostic `expected_code`, a non-empty detail string, and formatted path `expected_path`.
+pub fn expectValidationRejectedOpts(
+    target: Target,
+    opts: ValOpts,
+    err: anyerror,
+    code: Code,
+    path: []const u8,
+) !void {
+    var diag: ?Diag = null;
+    defer if (diag) |*item| item.deinit(testing.allocator);
+    try testing.expectError(err, zast.Validation.validate(testing.allocator, target, opts, &diag));
+    try expectDiagnostic(diag, code, path);
+}
+
+/// Assert that `Validation.validate` rejects `target` with default options, `expected_error`,
+/// diagnostic `expected_code`, a non-empty detail string, and formatted path `expected_path`.
+pub fn expectValidationRejected(target: Target, err: anyerror, code: Code, path: []const u8) !void {
+    return expectValidationRejectedOpts(target, .{}, err, code, path);
+}
+
+/// Assert that checked `AstContext.emitRoot(.decl, ...)` rejects `description` with `options`,
+/// `expected_error`, diagnostic `expected_code`, and `expected_path`, leaving the context
+/// untouched and in `.building`.
+pub fn expectCheckedRejectedNamed(
+    desc: anytype,
+    name: []const u8,
+    opts: ValOpts,
+    err: anyerror,
+    code: Code,
+    path: []const u8,
+) !void {
+    var diag: ?Diag = null;
+    defer if (diag) |*item| item.deinit(testing.allocator);
+    const item = .{ .descriptor = desc, .name = name, .visibility = Vis.public };
+    try expectRootReject(.decl, item, .{ .validation = opts, .diagnostic = &diag }, err);
+    try expectDiagnostic(diag, code, path);
 }
 
 /// Assert that `AstContext.emitChecked` rejects `description` with `expected_error`,
 /// leaving a fresh context untouched and still in `.building`.
-pub fn expectCheckedRejected(
-    description: anytype,
-    name: []const u8,
-    expected_error: anyerror,
-) !void {
-    const allocator = std.testing.allocator;
-    var context = try zast.AstContext.init(allocator);
-    defer context.deinit(allocator);
-    try std.testing.expectError(
-        expected_error,
-        context.emitChecked(allocator, description, name, .public),
-    );
-    try std.testing.expectEqual(zast.AstContext.LifecycleState.building, context.state);
-    try expectUntouchedContext(&context);
+pub fn expectCheckedRejected(desc: anytype, name: []const u8, err: anyerror) !void {
+    const item = .{ .descriptor = desc, .name = name, .visibility = Vis.public };
+    try expectRootReject(.decl, item, .{}, err);
 }
 
-/// Independently parsed expected declaration for one generated `Expression`.
-pub const ExpressionCase = struct {
-    /// Borrowed expression and children, valid until `expect` returns.
-    expression: zast.Expression,
-    /// Expected public declaration named `Generated`; printed on failure.
-    source: [:0]const u8,
+/// Assert that both `Validation.validate` and `AstContext.emitChecked` reject `target`/`desc`.
+pub fn expectRejectedBoth(
+    target: Target,
+    desc: anytype,
+    name: []const u8,
+    err: anyerror,
+    code: Code,
+    path: []const u8,
+) !void {
+    try expectValidationRejected(target, err, code, path);
+    try expectCheckedRejected(desc, name, err);
+}
 
-    /// Render and compare one case, releasing all temporary allocations.
-    pub fn expect(case: ExpressionCase, allocator: std.mem.Allocator) !void {
-        errdefer std.debug.print(
-            "Expression case ({s}): {s}\n",
-            .{ @tagName(case.expression), case.source },
-        );
-        const rendered = try renderDescription(
-            allocator,
-            zast.Declaration{ .value = case.expression },
-        );
-        defer allocator.free(rendered);
-        try expectFormattedSource(allocator, case.source, rendered);
-    }
-};
+/// Assert that `Validation.validate` and checked `emitRoot(.@"test", ...)` reject `test_decl`.
+pub fn expectCheckedTestRejected(
+    test_decl: zast.Declaration.Test,
+    err: anyerror,
+    code: Code,
+    path: []const u8,
+) !void {
+    try expectValidationRejected(.{ .@"test" = &test_decl }, err, code, path);
+    try expectRootReject(.@"test", test_decl, .{}, err);
+}
+
+/// Root emitter wrapping `emitChild(.type_expr, ...)` for an anonymous type descriptor.
+pub fn AnonTypeEmitter(comptime Descriptor: type) type {
+    return struct {
+        declaration: *const Descriptor,
+
+        pub fn emit(
+            desc: @This(),
+            alloc: Allocator,
+            ctx: *AstContext,
+            name: []const u8,
+            vis: Vis,
+        ) !void {
+            const out = ctx.emitter(alloc);
+            if (vis == .public) try out.syntax(.keyword_pub);
+            const decl_tok = try out.token(.keyword_const, null);
+            _ = try out.token(.identifier, name);
+            try out.syntax(.equal);
+            const type_node = try ctx.emitChild(alloc, .type_expr, desc.declaration);
+            try testing.expectEqual(@as(usize, 0), ctx.declarations.items.len);
+            try out.syntax(.semicolon);
+            const decl_node = try out.addNode(.simple_var_decl, decl_tok, .{
+                .opt_node_and_opt_node = .{ .none, type_node.toOptional() },
+            });
+            try out.addDeclaration(decl_node);
+        }
+    };
+}
+
+/// Expression and expected right-hand-side text pair for `expectExprCases`.
+pub const ExprPair = struct { Expr, []const u8 };
+
+/// Emit `expr` as `pub const Generated = <expr>;` and compare against `expected_expr`.
+pub fn expectExpr(alloc: Allocator, expr: Expr, expected_expr: []const u8) !void {
+    const src = try std.fmt.allocPrintSentinel(
+        alloc,
+        "pub const Generated = {s};",
+        .{expected_expr},
+        0,
+    );
+    defer alloc.free(src);
+    errdefer std.debug.print("Expression case ({s}): {s}\n", .{ @tagName(expr), src });
+    const decl: zast.Declaration = .{ .value = expr };
+    var owned = try emitOwnedDeclaration(alloc, decl, "Generated", .public);
+    defer owned.deinit(alloc);
+    try expectConstructedAst(alloc, &owned.tree, src);
+}
+
+/// Verify a list of `{ expr, expected_rhs }` pairs via `expectExpr`.
+pub fn expectExprCases(allocator: Allocator, cases: []const ExprPair) !void {
+    for (cases) |case| try expectExpr(allocator, case[0], case[1]);
+}

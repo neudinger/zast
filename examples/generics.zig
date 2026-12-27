@@ -19,72 +19,56 @@
 
 const std = @import("std");
 const zast = @import("zast");
-const printDeclaration = @import("support.zig").printDeclaration;
+const support = @import("support.zig");
+const ast = support.ast;
 
 pub fn main(init: std.process.Init) !void {
-    const item_type: zast.Expression = .{ .identifier = "Item" };
-    const source: zast.Expression = .{ .identifier = "source" };
-    const source_len: zast.Expression = .{ .call = .{
-        .callee = &.{ .field_access = .{ .base = &source, .name = "len" } },
-    } };
-    const zero: zast.Expression = .{ .integer_literal = "0" };
-    const is_empty: zast.Expression = .{ .binary = .{
-        .operator = .equal_equal,
-        .left = &source_len,
-        .right = &zero,
-    } };
-    const return_fallback: zast.Block.Statement = .{
-        .return_value = .{ .identifier = "fallback" },
-    };
+    const item_type = ast.ident("Item");
+    const source = ast.ident("source");
+    const zero = ast.int("0");
     const read_first: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{
-                .name = "Item",
-                .qualifier = .@"comptime",
-                .type_spec = .{ .explicit = .{ .identifier = "type" } },
-            },
+            ast.qualParam("Item", .@"comptime", ast.ident("type")),
             .{ .name = "source", .type_spec = .@"anytype" },
-            .{ .name = "fallback", .type_spec = .{ .explicit = item_type } },
+            ast.param("fallback", item_type),
         },
         .return_type = item_type,
         .body = .{ .statements = &.{
-            .{ .@"if" = .{
-                .condition = &is_empty,
-                .then_body = .{ .statement = &return_fallback },
-            } },
-            .{ .return_value = .{ .call = .{
-                .callee = &.{ .field_access = .{ .base = &source, .name = "get" } },
-                .arguments = &.{zero},
-            } } },
+            ast.ifStmt(
+                ast.ref(ast.bin(.equal_equal, ast.methodCall(source, "len", &.{}), zero)),
+                .{ .statement = ast.ref(ast.ret(ast.ident("fallback"))) },
+                null,
+            ),
+            ast.ret(ast.methodCall(source, "get", &.{zero})),
         } },
     };
-
-    const writer: zast.Expression = .{ .identifier = "writer" };
     const forward_all: zast.FunctionDeclaration = .{
         .parameters = &.{
             .{ .name = "writer", .type_spec = .@"anytype" },
             .{ .name = "items", .type_spec = .@"anytype" },
         },
-        .body = .{ .statements = &.{.{ .expression = .{ .call = .{
-            .callee = &.{ .field_access = .{ .base = &writer, .name = "write" } },
-            .arguments = &.{.{ .identifier = "items" }},
-        } } }} },
+        .body = .{ .statements = &.{
+            .{ .expression = ast.methodCall(ast.ident("writer"), "write", &.{ast.ident("items")}) },
+        } },
     };
-
-    const target: zast.Expression = .{ .identifier = "target" };
     const copy_tagged: zast.FunctionDeclaration = .{
         .parameters = &.{
             .{ .name = "label", .qualifier = .@"comptime", .type_spec = .@"anytype" },
             .{ .name = "target", .qualifier = .@"noalias", .type_spec = .@"anytype" },
             .{ .name = "source", .type_spec = .@"anytype" },
         },
-        .body = .{ .statements = &.{.{ .expression = .{ .call = .{
-            .callee = &.{ .field_access = .{ .base = &target, .name = "writeTagged" } },
-            .arguments = &.{ .{ .identifier = "label" }, source },
-        } } }} },
+        .body = .{ .statements = &.{
+            .{ .expression = ast.methodCall(
+                ast.ident("target"),
+                "writeTagged",
+                &.{ ast.ident("label"), source },
+            ) },
+        } },
     };
 
-    try printDeclaration(init, &read_first, "readFirst", .public);
-    try printDeclaration(init, &forward_all, "forwardAll", .public);
-    try printDeclaration(init, &copy_tagged, "copyTagged", .public);
+    try support.printDeclarations(init, .{
+        .{ &read_first, "readFirst", .public },
+        .{ &forward_all, "forwardAll", .public },
+        .{ &copy_tagged, "copyTagged", .public },
+    });
 }

@@ -30,7 +30,7 @@
 
 const std = @import("std");
 const zast = @import("zast");
-const printDeclaration = @import("support.zig").printDeclaration;
+const printDeclarations = @import("support.zig").printDeclarations;
 
 pub fn main(init: std.process.Init) !void {
     const members = [_]zast.Container.Member{
@@ -38,36 +38,29 @@ pub fn main(init: std.process.Init) !void {
         .{ .field = .{ .name = "number", .type_expression = .{ .identifier = "u32" } } },
         .{ .field = .{ .name = "boolean", .type_expression = .{ .identifier = "bool" } } },
     };
-    const declaration: zast.Container = .{
-        .kind = .{ .@"union" = .inferred },
-        .members = &members,
-    };
-    try printDeclaration(init, &declaration, "Payload", .public);
-
-    // Untagged fields require explicit payload types; omit the implicit void case.
-    const raw: zast.Container = .{
-        .kind = .{ .@"union" = .untagged },
-        .members = members[1..],
-    };
-    try printDeclaration(init, &raw, "RawPayload", .public);
-
     const tags = [_]zast.Container.Member{
         .{ .field = .{ .name = "none" } },
         .{ .field = .{ .name = "number" } },
         .{ .field = .{ .name = "boolean" } },
     };
-    const kind: zast.Container = .{ .kind = .{ .@"enum" = .{} }, .members = &tags };
-    try printDeclaration(init, &kind, "Kind", .public);
-
-    const named: zast.Container = .{
-        .kind = .{ .@"union" = .{ .enum_type = .{ .identifier = "Kind" } } },
-        .members = &members,
-    };
-    try printDeclaration(init, &named, "NamedPayload", .public);
-
-    const sized: zast.Container = .{
-        .kind = .{ .@"union" = .{ .backing_type = .{ .identifier = "u8" } } },
-        .members = &members,
-    };
-    try printDeclaration(init, &sized, "SizedPayload", .public);
+    // Untagged fields require explicit payload types; omit the implicit void case.
+    try printDeclarations(init, .{
+        .{ zast.Container{
+            .kind = .{ .@"union" = .inferred },
+            .members = &members,
+        }, "Payload", .public },
+        .{ zast.Container{
+            .kind = .{ .@"union" = .untagged },
+            .members = members[1..],
+        }, "RawPayload", .public },
+        .{ zast.Container{ .kind = .{ .@"enum" = .{} }, .members = &tags }, "Kind", .public },
+        .{ zast.Container{
+            .kind = .{ .@"union" = .{ .enum_type = .{ .identifier = "Kind" } } },
+            .members = &members,
+        }, "NamedPayload", .public },
+        .{ zast.Container{
+            .kind = .{ .@"union" = .{ .backing_type = .{ .identifier = "u8" } } },
+            .members = &members,
+        }, "SizedPayload", .public },
+    });
 }

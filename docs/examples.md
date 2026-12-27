@@ -18,10 +18,10 @@ the [complete runner](#complete-runner). The runner supplies:
 - `context: *zast.AstContext`, with its root node already reserved.
 
 Descriptions provide values and types; `AstContext.emitChecked` (or
-`emitCheckedWithOptions`, unchecked `emitDecl`, `emitNode`, `emitType`,
-`emitMember`, `emitContainerDoc`, `emitTest`, and `emitCheckedTest`) adds
-declarations and tests to the file. The runner calls `finishOwned` and
-`renderAlloc` once after generation.
+`AstContext.emitRoot` for `.decl`, `.@"test"`, and `.doc`, and
+`AstContext.emitChild` for `.node`, `.type_expr`, and `.member`) adds
+declarations, tests, and doc comments to the file. The runner calls
+`finishOwned` and `renderAlloc` once after generation.
 
 ## Complete runner
 
@@ -81,7 +81,7 @@ const declaration: zast.Declaration = .{
     .type_expression = .{ .identifier = "u32" },
     .value = .{ .integer_literal = "42" },
 };
-try context.emitDecl(allocator, declaration, "answer", .public);
+try context.emitChecked(allocator, declaration, "answer", .public);
 ```
 
 **Rendered Zig**
@@ -102,7 +102,7 @@ expressions. Set `.kind = .variable` to emit `var` instead of `const`.
 
 ```zig
 const byte_type: zast.Expression = .{ .identifier = "u8" };
-const text_type: zast.Expression = .{ .pointer_type = .{
+const text_type: zast.Expression = .{ .pointer_type = &.{
     .kind = .{ .slice = null },
     .child_type = &byte_type,
     .is_const = true,
@@ -110,7 +110,7 @@ const text_type: zast.Expression = .{ .pointer_type = .{
 const optional_text: zast.Declaration = .{
     .value = .{ .optional_type = &text_type },
 };
-try context.emitDecl(allocator, optional_text, "OptionalText", .public);
+try context.emitChecked(allocator, optional_text, "OptionalText", .public);
 ```
 
 **Rendered Zig**
@@ -126,7 +126,7 @@ sentinels, qualifiers, and error unions compose in the same way; see
 ## 3. An enum
 
 [View illustration](../README.md#3-an-enum) · [Complete runner](#complete-runner) ·
-[Runnable example](../examples/enum.zig) · [Related tests](../tests/test_enum_declaration.zig)
+[Runnable example](../examples/enum.zig) · [Related tests](../tests/test_container.zig)
 
 ### Inferred enum
 
@@ -142,7 +142,7 @@ const status: zast.Container = .{
         .{ .field = .{ .name = "ok" } },
     },
 };
-try context.emitDecl(
+try context.emitChecked(
     allocator, status, "Status", .public,
 );
 ```
@@ -174,7 +174,7 @@ const declaration: zast.Container = .{
         .{ .field = .{ .name = "warning", .value = .{ .integer_literal = "2" } } },
     },
 };
-try context.emitDecl(allocator, declaration, "Status", .public);
+try context.emitChecked(allocator, declaration, "Status", .public);
 ```
 
 **Rendered Zig**
@@ -194,7 +194,7 @@ type, set `non_exhaustive` to false, and omit explicit field values.
 ## 4. A tagged union
 
 [View illustration](../README.md#4-a-tagged-union) · [Complete runner](#complete-runner) ·
-[Runnable example](../examples/union.zig) · [Related tests](../tests/test_union_declaration.zig)
+[Runnable example](../examples/union.zig) · [Related tests](../tests/test_container.zig)
 
 **zast**
 
@@ -207,7 +207,7 @@ const declaration: zast.Container = .{
         .{ .field = .{ .name = "boolean", .type_expression = .{ .identifier = "bool" } } },
     },
 };
-try context.emitDecl(allocator, declaration, "Payload", .public);
+try context.emitChecked(allocator, declaration, "Payload", .public);
 ```
 
 **Rendered Zig**
@@ -238,10 +238,10 @@ const declaration: zast.FunctionDeclaration = .{
     }},
     .return_type = .{ .identifier = "u32" },
     .body = .{ .statements = &.{
-        .{ .return_value = .{ .identifier = "value" } },
+        .{ .expression = .{ .@"return" = &.{ .identifier = "value" } } },
     } },
 };
-try context.emitDecl(allocator, declaration, "identity", .public);
+try context.emitChecked(allocator, declaration, "identity", .public);
 ```
 
 **Rendered Zig**
@@ -252,13 +252,14 @@ pub fn identity(value: u32) u32 {
 }
 ```
 
-Parameters describe the signature. `Block.Statement` describes the function
-body: returns, declarations, assignments, calls, and nested blocks.
+Parameters describe the signature. `Block.Statement` models the 9 true Zig
+statement forms; `return`, `break`, `continue`, nested blocks, and `switch`
+are `Expression` variants embedded via `Block.Statement.expression`.
 
 ## 6. Reuse a function inside a struct
 
 [View illustration](../README.md#6-reuse-a-function-inside-a-struct) · [Complete runner](#complete-runner) ·
-[Runnable example](../examples/struct.zig) · [Related tests](../tests/test_struct_declaration.zig)
+[Runnable example](../examples/struct.zig) · [Related tests](../tests/test_container.zig)
 
 **zast**
 
@@ -268,16 +269,16 @@ const receiver: zast.Expression = .{ .identifier = "self" };
 const getter: zast.FunctionDeclaration = .{
     .parameters = &.{.{
         .name = "self",
-        .type_spec = .{ .explicit = .{ .pointer_type = .{
+        .type_spec = .{ .explicit = .{ .pointer_type = &.{
             .child_type = &self_type,
             .is_const = true,
         } } },
     }},
     .return_type = .{ .identifier = "u32" },
-    .body = .{ .statements = &.{.{ .return_value = .{ .field_access = .{
+    .body = .{ .statements = &.{.{ .expression = .{ .@"return" = &.{ .postfix = .{
         .base = &receiver,
-        .name = "value",
-    } } }} },
+        .operation = .{ .field = "value" },
+    } } } }} },
 };
 const declaration: zast.Container = .{
     .kind = .{ .@"struct" = .{} },
@@ -294,7 +295,7 @@ const declaration: zast.Container = .{
         } },
     },
 };
-try context.emitDecl(allocator, declaration, "Reading", .public);
+try context.emitChecked(allocator, declaration, "Reading", .public);
 ```
 
 **Rendered Zig**
@@ -335,7 +336,7 @@ const declaration: zast.Container = .{
         .value = .{ .enum_literal = "unknown" },
     } }},
 };
-try context.emitDecl(allocator, declaration, "Response", .public);
+try context.emitChecked(allocator, declaration, "Response", .public);
 ```
 
 **Rendered Zig**
@@ -359,7 +360,7 @@ another type expression.
 ## 8. A builtin call
 
 [View illustration](../README.md#8-a-builtin-call) · [Complete runner](#complete-runner) ·
-[Runnable example](../examples/calls.zig) · [Related tests](../tests/test_call_expression.zig)
+[Runnable example](../examples/calls.zig) · [Related tests](../tests/test_expression.zig)
 
 **zast**
 
@@ -370,7 +371,7 @@ const declaration: zast.Declaration = .{
         .arguments = &.{.{ .identifier = "u32" }},
     } },
 };
-try context.emitDecl(allocator, declaration, "scalar_size", .public);
+try context.emitChecked(allocator, declaration, "scalar_size", .public);
 ```
 
 **Rendered Zig**
@@ -386,21 +387,21 @@ expression; [calls.zig](../examples/calls.zig) also composes imports and member 
 ## 9. A value initializer
 
 [View illustration](../README.md#9-a-value-initializer) · [Complete runner](#complete-runner) ·
-[Runnable example](../examples/initializers.zig) · [Related tests](../tests/test_initializer_expression.zig)
+[Runnable example](../examples/initializers.zig) · [Related tests](../tests/test_expression.zig)
 
 **zast**
 
 ```zig
 const declaration: zast.Declaration = .{
-    .value = .{ .struct_init = .{
-        .fields = &.{
+    .value = .{ .initializer = &.{
+        .entries = .{ .fields = &.{
             .{ .name = "required", .value = .{ .identifier = "true" } },
             .{ .name = "status", .value = .{ .enum_literal = "unknown" } },
-        },
+        } },
         .trailing_comma = true,
     } },
 };
-try context.emitDecl(allocator, declaration, "options", .public);
+try context.emitChecked(allocator, declaration, "options", .public);
 ```
 
 **Rendered Zig**
@@ -412,7 +413,8 @@ pub const options = .{
 };
 ```
 
-`struct_init` describes a value. Set its `type_expression` to generate a typed
+`.initializer` describes struct and array values (via `.entries = .{ .fields = ... }`
+or `.{ .elements = ... }`). Set its `type_expression` to generate a typed
 initializer such as `Options{ ... }`. See [initializers.zig](../examples/initializers.zig)
 for empty, nested, and positional initializers.
 
@@ -424,18 +426,17 @@ for empty, nested, and positional initializers.
 **zast**
 
 ```zig
+const out = context.emitter(allocator);
 try context.source.appendSlice(
     allocator,
     "// Generated by zast.\n",
 );
-_ = try context.token(
-    allocator,
+_ = try out.token(
     .container_doc_comment,
     "//! Documented declarations.",
 );
 try context.source.append(allocator, '\n');
-_ = try context.token(
-    allocator,
+_ = try out.token(
     .doc_comment,
     "/// The default answer.",
 );
@@ -459,7 +460,7 @@ pub const answer: u32 = 42;
 An ordinary comment uses source bytes; file and declaration documentation also
 use tokens. Every comment ends with a newline. For validated first-class `//!`
 and `///` doc comments attached directly to descriptors
-(`AstContext.emitContainerDoc`, `Container.doc_comment`, `Declaration.doc_comment`,
+(`AstContext.emitRoot(.doc, ...)`, `Container.doc_comment`, `Declaration.doc_comment`,
 `Field.doc_comment`, `FunctionDeclaration.doc_comment`), see
 [section 28](#28-doc-comments-tests-and-literal-expressions).
 
@@ -478,12 +479,12 @@ const signature: zast.FunctionDeclaration = .{
 };
 const prototype: zast.Expression = .{ .function_type = &signature };
 const callback: zast.Declaration = .{
-    .value = .{ .pointer_type = .{
+    .value = .{ .pointer_type = &.{
         .child_type = &prototype,
         .is_const = true,
     } },
 };
-try context.emitDecl(allocator, callback, "Callback", .public);
+try context.emitChecked(allocator, callback, "Callback", .public);
 ```
 
 **Rendered Zig**
@@ -519,11 +520,11 @@ const inner: zast.Block = .{ .statements = &.{
 } };
 const function: zast.FunctionDeclaration = .{
     .body = .{ .statements = &.{
-        .{ .block = &inner },
-        .{ .return_value = null },
+        .{ .expression = .{ .block = &inner } },
+        .{ .expression = .{ .@"return" = null } },
     } },
 };
-try context.emitDecl(allocator, function, "noop", .public);
+try context.emitChecked(allocator, function, "noop", .public);
 ```
 
 **Rendered Zig**
@@ -538,9 +539,9 @@ pub fn noop() void {
 }
 ```
 
-`Block.Statement.block` nests a borrowed block. Assignment to `_` discards a
-value, and a null `return_value` emits a bare `return;`. The default function
-return type is `void`.
+`Block.Statement.expression` embeds `.block` (a borrowed `Block`) and
+`.@"return" = null` (a bare `return;`). Assignment to `_` discards a value. The
+default function return type is `void`.
 
 ## 13. Comptime parameters and error propagation
 
@@ -586,10 +587,10 @@ const function: zast.FunctionDeclaration = .{
             .target = .{ .identifier = "result" },
             .value = .{ .unary = .{ .operator = .@"try", .operand = &value } },
         } },
-        .{ .return_value = .{ .identifier = "result" } },
+        .{ .expression = .{ .@"return" = &.{ .identifier = "result" } } },
     } },
 };
-try context.emitDecl(allocator, function, "forward", .public);
+try context.emitChecked(allocator, function, "forward", .public);
 ```
 
 **Rendered Zig**
@@ -610,7 +611,7 @@ standalone function.
 ## 14. JSON schema playground
 
 [View illustration](../README.md#14-json-schema-playground) ·
-[Runnable example](../examples/json_schema/main.zig) · [Struct tests](../tests/test_struct_declaration.zig) · [Enum tests](../tests/test_enum_declaration.zig)
+[Runnable example](../examples/json_schema/main.zig) · [Container tests](../tests/test_container.zig)
 
 **JSON object excerpt**
 
@@ -713,16 +714,16 @@ test {
 
 Run with `zig build run-checked-lifecycle`. Demonstrates `AstContext.init`,
 pure bounds helpers (`checkedEnd`, `checkedSourceEnd`, `max_*` constants),
-`addDeclaration` root protection, untouched `.building` state after preflight
-rejection, fail-closed `.failed` poisoning on mid-emission error, direct
-`emitDecl`/`emitMember`/`emitNode` entry points, single-owner `OwnedAst`
+`Emitter.addDeclaration` root protection, untouched `.building` state after
+preflight rejection, fail-closed `.failed` poisoning on mid-emission error,
+direct `emitRoot`/`emitChild` entry points, single-owner `OwnedAst`
 finalization via `finishOwned` (`.finalized`), and typed `IndexError` /
 `ContextError` / `Error` handling.
 
 ## 17. Operators and precedence
 
 [README summary](../README.md#17-operators-and-precedence) ·
-[Runnable example](../examples/operators.zig) · [Related tests](../tests/test_operator_expression.zig)
+[Runnable example](../examples/operators.zig) · [Related tests](../tests/test_expression.zig)
 
 **Rendered Zig**
 
@@ -745,7 +746,7 @@ groups merged error-set annotations inside type positions
 ## 18. Indexing, slicing, and dereference
 
 [README summary](../README.md#18-indexing-slicing-and-dereference) ·
-[Runnable example](../examples/access.zig) · [Related tests](../tests/test_access_expression.zig)
+[Runnable example](../examples/access.zig) · [Related tests](../tests/test_expression.zig)
 
 **Rendered Zig**
 
@@ -762,11 +763,11 @@ pub fn inspect(items: [:0]const u8, maybe_out: ?*u8) []const u8 {
 }
 ```
 
-Run with `zig build run-access`. Demonstrates `.array_access`, all four `.slice`
-layouts (bounded, open, bounded sentinel, and open sentinel), `.unwrap_optional`,
-and `.deref` chained into a writable assignment target (bare slices cannot be
-assigned directly). Calling `inspect` requires `items.len >= 2`,
-`items[2] == 0`, and `maybe_out != null`.
+Run with `zig build run-access`. Demonstrates unified `.postfix` operations
+(`.index`, all four `.slice` layouts — bounded, open, bounded sentinel, and
+open sentinel — `.unwrap_optional`, and `.deref`) chained into a writable
+assignment target (bare slices cannot be assigned directly). Calling `inspect`
+requires `items.len >= 2`, `items[2] == 0`, and `maybe_out != null`.
 
 ## 19. Control flow
 
@@ -830,7 +831,7 @@ expression `continue_expression` clauses, `else`, `break`, and `continue`.
 ## 20. Generic anytype functions
 
 [README summary](../README.md#20-generic-anytype-functions) ·
-[Runnable example](../examples/generics.zig) · [Related tests](../tests/test_generic_function.zig)
+[Runnable example](../examples/generics.zig) · [Related tests](../tests/test_function_declaration.zig)
 
 **Rendered Zig**
 
@@ -928,11 +929,11 @@ pub fn inspectSlots(_: u8, @"error": u8) u8 {
 ```
 
 Run with `zig build run-identifiers-and-literals`. Calls `Identifier`
-(`escape`, `escapeCapture`, `decode`, `validate`, `validateBuiltin`),
-`NameScope` (`reserve`, `reserveRaw`, `contains`, `fresh`), and `Literal`
-(`boolean`, `null_value`, `undefined_value`, `uint`, `uintHex`, `int`,
-`bigUintDecimal`, `bigUintHex`, `string`, `char`, and `validate*`) directly
-with a caller-managed arena and borrowed descriptors, without `Builder`.
+(`escape`, `validateRaw`, `decode`, `validate`),
+`Identifier.NameScope` (`reserve`, `reserveRaw`, `contains`, `fresh`), and
+`Literal` (`boolean`, `null_value`, `undefined_value`, `uint`, `int`,
+`bigUint`, `string`, `char`, and `validate`) directly with a caller-managed
+arena and borrowed descriptors, without `Builder`.
 
 ## 23. Owning builder
 
@@ -968,13 +969,13 @@ pub fn mixLanes(values: *const [3]u64, seed: ?u64) u64 {
 
 Run with `zig build run-builder`. `Builder` is an optional arena-backed facade
 that constructs ordinary `zast` descriptors emitted through `AstContext`. This
-example combines `create`, `make`, `expr`, `stmt`, `unary`, `reset`, and
+example combines concrete `create`, `make`, `expr`, `stmt`, `reset`, and
 `allocator`, keyword/punctuation/capture escaping (`escape`, `escapeCapture`),
 wide decimal/hex, signed `minInt`, string, char, and `undefined` literals
 (`Literal`), deterministic collision-free temporary names (`NameScope` via
-`reserveName`/`freshName`), validated raw bindings (`stmtDeclRaw`/`identRaw`
-avoiding double-escaping), and shared DAG expression reuse (`values[0]`) inside
-a dynamic loop.
+`reserveName`/`freshName`), validated raw bindings (`identRaw` avoiding
+double-escaping), and shared DAG expression reuse (`values[0]`) inside a
+dynamic loop.
 
 ## 24. Preflight validation and diagnostics
 
@@ -999,23 +1000,23 @@ pub fn evaluate(wire: u32) u32 {
 }
 ```
 
-Run with `zig build run-validation`. `Validation.validate` (with optional
-`Options.declaration_name` and `validate_token_spellings = false`) walks
-borrowed descriptor graphs in `O(|V| + |E|)` time and reports unique, depth,
-expanded-node, and opaque-node metrics (`OpaqueMarker` also demonstrates
-`AstContext.emitType`). `AstContext.emitCheckedWithOptions` rejects cyclic,
-malformed, invalid declaration/field qualifier (`InvalidDeclaration`,
-`InvalidFieldQualifier`), depth-limited, node-budget-limited, and
-`.reject`-policy opaque descriptors with owned `Diagnostics.Diagnostic`
-(`formatAlloc`, `codeFromError`, `errorDetail`) while leaving `AstContext` in
-`.building` state with zero bytes written, so the same context can emit a valid
-function, check `Validation.AstInvariants.validate`, and finalize through
-`finishOwned`.
+Run with `zig build run-validation`. `Validation.validate` (taking a concrete
+`Validation.Target`, optional `Options.declaration_name`, and
+`validate_token_spellings = false`) walks borrowed descriptor graphs in
+`O(|V| + |E|)` time and reports unique, depth, expanded-node, and opaque-node
+metrics (`OpaqueMarker` also demonstrates `AstContext.emitChild(.type_expr, ...)`).
+`AstContext.emitRoot` rejects cyclic, malformed, invalid declaration/field
+qualifier (`InvalidDeclaration`, `InvalidFieldQualifier`), depth-limited,
+node-budget-limited, and `.reject`-policy opaque descriptors with owned
+`Validation.Diagnostics.Diagnostic` (`formatAlloc`, `codeFromError`,
+`errorDetail`) while leaving `AstContext` in `.building` state with zero bytes
+written, so the same context can emit a valid function, check
+`Validation.AstInvariants.validate`, and finalize through `finishOwned`.
 
 ## 25. Extended control flow and statements
 
 [README summary](../README.md#25-extended-control-flow-and-statements) ·
-[Runnable example](../examples/extended_control_flow.zig) · [Related tests](../tests/test_extended_control_flow.zig)
+[Runnable example](../examples/extended_control_flow.zig) · [Related tests](../tests/test_control_flow.zig)
 
 **Rendered Zig**
 
@@ -1059,7 +1060,7 @@ block expressions (`step_blk: { break :step_blk ...; }`), `orelse`, captureless
 ## 26. Switch and labeled control flow
 
 [README summary](../README.md#26-switch-and-labeled-control-flow) ·
-[Runnable example](../examples/switch_and_labels.zig) · [Related tests](../tests/test_extended_control_flow.zig)
+[Runnable example](../examples/switch_and_labels.zig) · [Related tests](../tests/test_control_flow.zig)
 
 **Rendered Zig**
 
@@ -1114,15 +1115,14 @@ with multi-item prongs, inclusive ranges, value captures, and
 `continue :state_switch` (`Builder.expr(.@"continue", ...)`), `switch`
 statements with `inline` multi-item prongs, pointer captures (`|*amount|`), and
 `inline else =>`, labeled `for` and `while` loops, labeled block statements
-(`guard_blk`),
-labeled `continue`/`break` statements (`Builder.stmt(.@"continue", ...)` /
-`Builder.stmt(.@"break", ...)`), and `orelse break :col_loop`
+(`guard_blk`), labeled `continue`/`break` expressions embedded via
+`Builder.stmt(.expression, ...)`, and `orelse break :col_loop`
 (`Builder.expr(.@"break", ...)`).
 
 ## 27. Function modifiers and packed struct backing
 
 [README summary](../README.md#27-function-modifiers-and-packed-struct-backing) ·
-[Runnable example](../examples/function_modifiers.zig) · [Function tests](../tests/test_function_declaration.zig) · [Struct tests](../tests/test_struct_declaration.zig)
+[Runnable example](../examples/function_modifiers.zig) · [Function tests](../tests/test_function_declaration.zig) · [Container tests](../tests/test_container.zig)
 
 **Rendered Zig**
 
@@ -1153,7 +1153,7 @@ pub export fn headerLength(header: PacketHeader) callconv(.c) u16 {
 
 Run with `zig build run-function-modifiers`. Demonstrates
 `Builder.create(zast.Container, ...)` for explicit `packed struct(u32)` backing
-integers alongside `Builder.func`, `Builder.param`, and
+integers alongside `Builder.create(zast.FunctionDeclaration, ...)` and
 `Builder.expr(.function_type, ...)` for `inline fn`, `noinline fn`,
 `export fn`, bare and library-qualified `extern fn`, `noalias` parameters,
 inferred error sets (`!T`), `align(16)`, and `callconv(.c)` on both function
@@ -1162,7 +1162,7 @@ declarations and function pointer types.
 ## 28. Doc comments, tests, and literal expressions
 
 [README summary](../README.md#28-doc-comments-tests-and-literal-expressions) ·
-[Runnable example](../examples/doc_comments_and_tests.zig) · [Syntax tests](../tests/test_syntax_roadmap.zig)
+[Runnable example](../examples/doc_comments_and_tests.zig) · [Declaration tests](../tests/test_declaration.zig) · [Container tests](../tests/test_container.zig)
 
 **Rendered Zig**
 
@@ -1204,19 +1204,18 @@ test Status {
 ```
 
 Run with `zig build run-doc-comments-and-tests`. Demonstrates validated
-first-class `//!` and `///` doc comments (`AstContext.emitContainerDoc`,
+first-class `//!` and `///` doc comments (`AstContext.emitRoot(.doc, ...)`,
 `Container.doc_comment`, `Declaration.doc_comment`, `Field.doc_comment`,
 `FunctionDeclaration.doc_comment`), `test` declarations (`Declaration.Test`
-`.none`/`.string`/`.identifier`, `Container.Member.@"test"`,
-`AstContext.emitCheckedTest`, and `AstContext.emitTest`), unified `Container`
-namespace constants and methods inside an `enum`, and
-`multiline_string_literal`, `error_value`, and `unreachable_literal`
-expressions.
+`.none`/`.string`/`.identifier`, `Container.Member.@"test"`, and checked or
+unchecked `AstContext.emitRoot(.@"test", ...)`), unified `Container` namespace
+constants and methods inside an `enum`, and `multiline_string_literal`,
+`error_value`, and `unreachable_literal` expressions.
 
 ## 29. Qualifiers, address spaces, and ABI declarations
 
 [README summary](../README.md#29-qualifiers-address-spaces-and-abi-declarations) ·
-[Runnable example](../examples/qualifiers_and_abi.zig) · [Syntax tests](../tests/test_syntax_roadmap.zig)
+[Runnable example](../examples/qualifiers_and_abi.zig) · [Declaration tests](../tests/test_declaration.zig) · [Function tests](../tests/test_function_declaration.zig)
 
 **Rendered Zig**
 
@@ -1248,6 +1247,6 @@ and `align(expr)` qualifiers, pointer `addrspace(...)`, `Declaration` `export`,
 `extern "c"` (with `value = null`), `threadlocal`, `align(expr)`,
 `addrspace(...)`, and `linksection(...)` across global and local aligned
 layouts, and `FunctionDeclaration` variadic (`...`), `addrspace(...)`,
-`linksection(...)`, and `doc_comment` clauses constructed via `Builder`
-(`make`, `fromType`, `func`). ELF section names (`.rodata`, `.text`) are
+`linksection(...)`, and `doc_comment` clauses constructed via concrete `Builder`
+(`create`, `make`, `expr`, `stmt`). ELF section names (`.rodata`, `.text`) are
 illustrative.

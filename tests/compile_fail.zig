@@ -1,0 +1,119 @@
+//! Negative compile-time test cases verifying `@compileError` diagnostics and
+//! concrete type-checking across `zast` APIs.
+//!
+//! Imported by `build.zig`, which materializes each case via `addWriteFiles` and
+//! compiles it with `expect_errors = .{ .contains = case.expected }` under both
+//! `zig build check` and `zig build test`.
+
+const std = @import("std");
+
+pub const Case = struct {
+    name: []const u8,
+    source: []const u8,
+    expected: []const u8,
+};
+
+const Sig = enum { none, alloc, ctx, builder, mut_ptr, sent_slice };
+const sigs = [_][]const u8{
+    "",
+    "alloc: std.mem.Allocator",
+    "alloc: std.mem.Allocator, ctx: *zast.AstContext",
+    "builder: *zast.Builder",
+    "builder: *zast.Builder, ptr: *u32",
+    "builder: *zast.Builder, slice: [:0]const u8",
+};
+
+const bad_member_decl =
+    "const BadMember = struct { descriptor: zast.Expression, " ++
+    "name: []const u8, visibility: zast.Declaration.Visibility };\n";
+
+const specs = [_]struct { struct { Sig, []const u8 }, []const u8, []const u8 }{
+    .{
+        .{ .ctx, "emit_child_member_shape" },
+        "_ = try ctx.emitChild(alloc, .member, zast.Expression{ .identifier = \"val\" });",
+        "emitChild(.member) expects .{ .descriptor, .name, .visibility }",
+    },
+    .{
+        .{ .ctx, "emit_child_member_descriptor" },
+        "const item: BadMember = .{ .descriptor = .{ .identifier = \"val\" }, " ++
+            ".name = \"item\", .visibility = .public };\n    " ++
+            "_ = try ctx.emitChild(alloc, .member, item);",
+        "unsupported emitChild(.member): emit_child_member_descriptor.BadMember",
+    },
+    .{
+        .{ .ctx, "emit_child_type_expr_block" },
+        "_ = try ctx.emitChild(alloc, .type_expr, zast.Block{});",
+        "unsupported emitChild(.type_expr): Block",
+    },
+    .{
+        .{ .ctx, "emit_child_node_int" },
+        "_ = try ctx.emitChild(alloc, .node, @as(u32, 1));",
+        "unsupported emitChild(.node): u32",
+    },
+    .{
+        .{ .alloc, "literal_uint_signed" },
+        "_ = try zast.Literal.uint(alloc, .decimal, @as(i32, -1));",
+        "expected nonnegative integer, found i32",
+    },
+    .{
+        .{ .alloc, "literal_uint_negative_comptime" },
+        "_ = try zast.Literal.uint(alloc, .decimal, -1);",
+        "expected nonnegative integer, found comptime_int",
+    },
+    .{
+        .{ .alloc, "literal_int_string" },
+        "_ = try zast.Literal.int(alloc, \"not_int\");",
+        "expected integer, found *const [7:0]u8",
+    },
+    .{
+        .{ .none, "expression_from_type_non_pointer" },
+        "_ = zast.Expression.fromType(@as(u32, 0));",
+        "fromType expects a single-item pointer to a type descriptor",
+    },
+    .{
+        .{ .ctx, "control_flow_emit_invalid" },
+        "_ = try zast.ControlFlow.emit(@as(u32, 0), ctx.emitter(alloc));",
+        "unsupported ControlFlow.emit type: u32",
+    },
+    .{
+        .{ .mut_ptr, "builder_mutable_pointer" },
+        "_ = try builder.create(*u32, ptr);",
+        "Builder expects const pointer, found *u32",
+    },
+    .{
+        .{ .sent_slice, "builder_sentinel_slice" },
+        "_ = try builder.create([:0]const u8, slice);",
+        "Builder unsupported sentinel slice: [:0]const u8",
+    },
+    .{
+        .{ .builder, "builder_concrete_expr_payload_mismatch" },
+        "_ = try builder.expr(.integer_literal, @as(u32, 1));",
+        "expected type '[]const u8', found 'u32'",
+    },
+    .{
+        .{ .builder, "builder_concrete_struct_unknown_field" },
+        "const leaf: zast.Expression = .{ .identifier = \"item\" };\n    " ++
+            "_ = try builder.expr(.postfix, .{ .base = &leaf, .unknown_field = 1 });",
+        "no field named 'unknown_field' in struct 'Expression.Expression.Postfix'",
+    },
+};
+
+pub const cases: []const Case = &cases_blk: {
+    var result: [specs.len]Case = undefined;
+    for (specs, 0..) |spec, idx| {
+        const sig, const name = spec[0];
+        const preamble = if (std.mem.eql(u8, name, "emit_child_member_descriptor"))
+            bad_member_decl
+        else
+            "";
+        result[idx] = .{
+            .name = name,
+            .source = "const std = @import(\"std\");\nconst zast = @import(\"zast\");\n" ++
+                preamble ++ "fn check(" ++ sigs[@backingInt(sig)] ++ ") !void {\n    " ++
+                spec[1] ++ "\n}\ncomptime {\n    _ = &check;\n}\n",
+            .expected = spec[2],
+        };
+    }
+    const final = result;
+    break :cases_blk final;
+};

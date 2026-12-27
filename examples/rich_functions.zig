@@ -16,12 +16,10 @@ const printDeclaration = @import("support.zig").printDeclaration;
 
 pub fn main(init: std.process.Init) !void {
     const value_type: zast.Expression = .{ .identifier = "Value" };
-    const errors: zast.Expression = .{ .identifier = "anyerror" };
     const result_type: zast.Expression = .{ .error_union_type = .{
-        .error_set = &errors,
+        .error_set = &.{ .identifier = "anyerror" },
         .payload_type = &value_type,
     } };
-    const value: zast.Expression = .{ .identifier = "value" };
     const function: zast.FunctionDeclaration = .{
         .parameters = &.{
             .{
@@ -40,9 +38,12 @@ pub fn main(init: std.process.Init) !void {
             } } },
             .{ .assignment = .{
                 .target = .{ .identifier = "result" },
-                .value = .{ .unary = .{ .operator = .@"try", .operand = &value } },
+                .value = .{ .unary = .{
+                    .operator = .@"try",
+                    .operand = &.{ .identifier = "value" },
+                } },
             } },
-            .{ .return_value = .{ .identifier = "result" } },
+            .{ .expression = .{ .@"return" = &.{ .identifier = "result" } } },
         } },
     };
     try printDeclaration(init, &function, "forward", .public);

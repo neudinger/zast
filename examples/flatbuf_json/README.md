@@ -53,14 +53,16 @@ pub const Reading = struct {
 ## Follow the code
 
 `toAst` initializes one `zast.AstContext`, emits the enum and struct through
-`emitChecked`, and finishes the tree. `main` renders the tree and writes the
-result to stdout. The names are escaped with `zast.Identifier.escape`; fields
-keep their JSON order.
+`emitChecked`, and finalizes them with `finishOwned` into a single-owner
+`zast.AstContext.OwnedAst`. `main` renders the tree and writes the result to
+stdout. The names are escaped with `zast.Identifier.escape`; fields keep their
+JSON order.
 Root, file, and layout metadata remain in the JSON but are unused by this small
 mapping. The FlatBuffers compiler is needed only to regenerate the fixture.
 
 Temporary descriptions live in an arena until emission finishes. The returned
-AST and its source use the caller's allocator and are released separately.
+`OwnedAst` uses the caller's allocator and releases both the AST and its source
+together in `owned.deinit(allocator)`.
 The example supports only `UByte` enum backing and `UInt` object fields; the
 other combination reports an error. These declarations use ordinary Zig
 layouts and do not implement a binary format or serialization.

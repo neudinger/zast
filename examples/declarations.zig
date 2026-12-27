@@ -17,17 +17,15 @@
 
 const std = @import("std");
 const zast = @import("zast");
-const printDeclaration = @import("support.zig").printDeclaration;
+const printDeclarations = @import("support.zig").printDeclarations;
 
 pub fn main(init: std.process.Init) !void {
     const integer_type: zast.Expression = .{ .identifier = "u32" };
-    const byte_type: zast.Expression = .{ .identifier = "u8" };
-    const text_type: zast.Expression = .{ .pointer_type = .{
+    const text_type: zast.Expression = .{ .pointer_type = &.{
         .kind = .{ .slice = null },
-        .child_type = &byte_type,
+        .child_type = &.{ .identifier = "u8" },
         .is_const = true,
     } };
-    const counter_reference: zast.Expression = .{ .identifier = "counter" };
 
     // Descriptions and their borrowed children remain alive through emission.
     const declarations = [_]struct {
@@ -64,11 +62,12 @@ pub fn main(init: std.process.Init) !void {
         } },
         // The binding is const, but *u32 still allows updating counter.
         .{ .name = "counter_pointer", .visibility = .private, .description = .{
-            .type_expression = .{ .pointer_type = .{ .child_type = &integer_type } },
-            .value = .{ .unary = .{ .operator = .address_of, .operand = &counter_reference } },
+            .type_expression = .{ .pointer_type = &.{ .child_type = &integer_type } },
+            .value = .{ .unary = .{
+                .operator = .address_of,
+                .operand = &.{ .identifier = "counter" },
+            } },
         } },
     };
-    for (declarations) |declaration| {
-        try printDeclaration(init, declaration.description, declaration.name, declaration.visibility);
-    }
+    try printDeclarations(init, &declarations);
 }

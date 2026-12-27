@@ -1,8 +1,8 @@
 //! Run with `zig build run-checked-lifecycle`.
 //! Demonstrates `AstContext` checked lifecycle states (`LifecycleState`),
 //! bounds guards (`checkedEnd`, `checkedSourceEnd`, `max_*` constants),
-//! `addDeclaration` root protection, preflight preservation versus mid-emission
-//! `.failed` poisoning, direct `emitDecl`/`emitMember`/`emitNode` entry points,
+//! `Emitter.addDeclaration` root protection, preflight preservation versus
+//! mid-emission `.failed` poisoning, `emitRoot` / `emitChild` entry points,
 //! `OwnedAst` cleanup, and centralized `zast` error sets (`IndexError`,
 //! `ContextError`, `Error`).
 //!
@@ -22,12 +22,14 @@
 
 const std = @import("std");
 const zast = @import("zast");
+const support = @import("support.zig");
+const AstContext = zast.AstContext;
 
 const FailingEmitter = struct {
     pub fn emit(
         _: FailingEmitter,
         _: std.mem.Allocator,
-        _: *zast.AstContext,
+        _: *AstContext,
         _: []const u8,
         _: zast.Declaration.Visibility,
     ) zast.ContextError!void {
@@ -43,103 +45,86 @@ fn expectErrorName(result: anytype) ![]const u8 {
     return error.UnexpectedSuccess;
 }
 
-fn checkUnifiedError(err: zast.Error) []const u8 {
-    return @errorName(err);
+fn u32Decl(digits: []const u8) zast.Declaration {
+    const val: zast.Expression = .{ .integer_literal = digits };
+    return .{ .type_expression = .{ .identifier = "u32" }, .value = val };
 }
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
 
     // 1. Pure index and source bounds helpers guard `u32` limits and `.none` sentinels.
-    const valid_end = try zast.AstContext.checkedEnd(10, 5, 100);
-    const overflow_res: zast.IndexError!u32 = zast.AstContext.checkedEnd(
-        zast.AstContext.max_node_count,
-        1,
-        zast.AstContext.max_node_count,
-    );
-    const overflow_err = try expectErrorName(overflow_res);
-    const ident_end = try zast.AstContext.checkedSourceEnd(10, 3, .identifier);
-    const eof_end = try zast.AstContext.checkedSourceEnd(10, 0, .eof);
-    std.debug.assert(zast.AstContext.max_token_count > 0 and
-        zast.AstContext.max_source_bytes > 0 and
-        zast.AstContext.max_extra_words > 0);
+    const overflow_err = try expectErrorName(@as(
+        zast.IndexError!u32,
+        AstContext.checkedEnd(AstContext.max_node_count, 1, AstContext.max_node_count),
+    ));
+    std.debug.assert(AstContext.max_token_count > 0 and
+        AstContext.max_source_bytes > 0 and
+        AstContext.max_extra_words > 0);
 
     // 2. Checked initialization reserves node zero; guard and preflight errors keep `.building`.
-    var context = try zast.AstContext.init(allocator);
+    var context = try AstContext.init(allocator);
     defer context.deinit(allocator);
+    const out = context.emitter(allocator);
 
-    const root_decl_err = try expectErrorName(context.addDeclaration(allocator, .root));
-    const answer: zast.Declaration = .{
-        .type_expression = .{ .identifier = "u32" },
-        .value = .{ .integer_literal = "42" },
-    };
-    const preflight_err = if (context.emitChecked(allocator, answer, "", .public))
-        return error.UnexpectedSuccess
-    else |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => |zast_err| checkUnifiedError(zast_err),
-    };
+    const root_decl_err = try expectErrorName(out.addDeclaration(.root));
+    const answer = u32Decl("42");
+    const preflight_res: (std.mem.Allocator.Error || zast.Error)!void =
+        context.emitChecked(allocator, answer, "", .public);
+    const preflight_err = try expectErrorName(preflight_res);
     const state_after_preflight = context.state;
 
     // 3. A mid-emission failure transitions `state` to `.failed` and blocks later operations.
-    var poisoned = try zast.AstContext.init(allocator);
+    var poisoned = try AstContext.init(allocator);
     defer poisoned.deinit(allocator);
     const mid_emit_err = try expectErrorName(
         poisoned.emitChecked(allocator, FailingEmitter{}, "broken", .public),
     );
-    const state_after_mid_emit = poisoned.state;
     const retry_err = try expectErrorName(poisoned.finishOwned(allocator));
 
     // 4. Emit on the untouched context via checked and direct facade calls, then finalize.
     try context.emitChecked(allocator, answer, "answer", .public);
-    try context.emitDecl(allocator, zast.Declaration{
-        .type_expression = .{ .identifier = "u32" },
-        .value = .{ .integer_literal = "7" },
-    }, "direct_value", .public);
-    const member_node = try context.emitMember(allocator, zast.Declaration{
-        .type_expression = .{ .identifier = "u32" },
-        .value = .{ .integer_literal = "9" },
-    }, "member_value", .private);
-    try context.addDeclaration(allocator, member_node);
-    const test_node = try context.emitNode(allocator, zast.Declaration.Test{
+    try context.emitRoot(allocator, .decl, .{
+        .descriptor = u32Decl("7"),
+        .name = "direct_value",
+        .visibility = .public,
+    }, .{ .validation = null });
+    try out.addDeclaration(try context.emitChild(allocator, .member, .{
+        .descriptor = u32Decl("9"),
+        .name = "member_value",
+        .visibility = .private,
+    }));
+    try out.addDeclaration(try context.emitChild(allocator, .node, zast.Declaration.Test{
         .body = .{ .statements = &.{.{ .assignment = .{
             .target = .{ .identifier = "_" },
             .value = .{ .identifier = "direct_value" },
         } }} },
-    });
-    try context.addDeclaration(allocator, test_node);
+    }));
 
     var owned = try context.finishOwned(allocator);
     defer owned.deinit(allocator);
-
-    const state_after_finish = context.state;
     const second_finish_err = try expectErrorName(context.finishOwned(allocator));
 
-    const summary = try std.fmt.allocPrint(
-        allocator,
+    try support.printFmt(
+        init,
         "// bounds: end={d} overflow={s} ident_end={d} eof_end={d} limits=ok\n" ++
             "// guards: root_decl={s} preflight={s} state={s}\n" ++
             "// mid_emit: err={s} state={s} retry={s}\n" ++
             "// finished: state={s} second_finish={s}\n",
         .{
-            valid_end,
+            try AstContext.checkedEnd(10, 5, 100),
             overflow_err,
-            ident_end,
-            eof_end,
+            try AstContext.checkedSourceEnd(10, 3, .identifier),
+            try AstContext.checkedSourceEnd(10, 0, .eof),
             root_decl_err,
             preflight_err,
             @tagName(state_after_preflight),
             mid_emit_err,
-            @tagName(state_after_mid_emit),
+            @tagName(poisoned.state),
             retry_err,
-            @tagName(state_after_finish),
+            @tagName(context.state),
             second_finish_err,
         },
     );
-    defer allocator.free(summary);
-    try std.Io.File.stdout().writeStreamingAll(init.io, summary);
-
-    const rendered = try owned.renderAlloc(allocator);
-    defer allocator.free(rendered);
-    try std.Io.File.stdout().writeStreamingAll(init.io, rendered);
+    try support.printOwned(init, &owned);
 }

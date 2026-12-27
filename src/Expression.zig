@@ -1,8 +1,8 @@
 //! Composable descriptions for Zig values and types.
 //!
 //! See `Expression` for ownership rules, context setup, and examples covering
-//! precedence, binary and unary operators, indexing and slicing, compound
-//! types, calls, builtins, and initializers.
+//! precedence, binary and unary operators, postfix indexing/slicing/field access,
+//! compound types, calls, builtins, and initializers.
 
 const std = @import("std");
 const errors = @import("errors.zig");
@@ -14,15 +14,18 @@ const ControlFlow = @import("ControlFlow.zig");
 const FunctionDeclaration = @import("FunctionDeclaration.zig");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
+const EmitError = errors.EmitError;
 const Emitter = AstContext.Emitter;
 const NodeIndex = Ast.Node.Index;
 const NodeTag = Ast.Node.Tag;
 const OptNode = Ast.Node.OptionalIndex;
+const ExprPrec = Expression.Precedence;
 const Token = std.zig.Token;
 
-const binary_meta = std.enums.directEnumArray(
+/// Package-internal operator token and precedence table shared with `Block.CompoundAssignOperator`.
+pub const binary_meta = std.enums.directEnumArray(
     Expression.BinaryOperator,
-    struct { Token.Tag, Expression.Precedence },
+    struct { Token.Tag, ExprPrec },
     0,
     .{
         .bool_or = .{ .keyword_or, .bool_or },
@@ -56,23 +59,26 @@ const binary_meta = std.enums.directEnumArray(
     },
 );
 
-fn astNodeTag(operator: anytype) Ast.Node.Tag {
+fn astNodeTag(operator: anytype) NodeTag {
     return switch (operator) {
-        inline else => |tag| @field(Ast.Node.Tag, @tagName(tag)),
+        inline else => |tag| @field(NodeTag, @tagName(tag)),
     };
 }
 
+fn initTag(comptime name: []const u8, trail: bool) NodeTag {
+    return if (trail) @field(NodeTag, name ++ "_comma") else @field(NodeTag, name);
+}
+
+/// Optional sub-expression framing and precedence specification for `emitOpt`.
 pub const OptSpec = struct {
     prefix: []const Token.Tag = &.{},
     suffix: []const Token.Tag = &.{},
-    min_prec: Expression.Precedence = .control_flow,
+    min_prec: ExprPrec = .control_flow,
 };
 
-pub fn emitOpt(
-    out: Emitter,
-    expression: anytype,
-    comptime spec: OptSpec,
-) errors.EmitError!OptNode {
+/// Emit `expression` framed by `spec.prefix` and `spec.suffix` when non-null; returns `.none`
+/// without emitting tokens when `null`.
+pub fn emitOpt(out: Emitter, expression: anytype, comptime spec: OptSpec) EmitError!OptNode {
     const value = expression orelse return .none;
     try out.syntaxList(spec.prefix);
     const expr = if (@typeInfo(@TypeOf(value)) == .pointer) value.* else value;
@@ -81,31 +87,24 @@ pub fn emitOpt(
     return node.toOptional();
 }
 
-pub fn emitClause(
-    out: Emitter,
-    expression: anytype,
-    comptime keyword: Token.Tag,
-) errors.EmitError!OptNode {
-    return emitOpt(out, expression, .{ .prefix = &.{ keyword, .l_paren }, .suffix = &.{.r_paren} });
+/// Emit `keyword(expr)` when non-null, returning `.none` when `null`.
+pub fn emitClause(out: Emitter, expr: anytype, comptime keyword: Token.Tag) EmitError!OptNode {
+    return emitOpt(out, expr, .{ .prefix = &.{ keyword, .l_paren }, .suffix = &.{.r_paren} });
 }
 
 /// Package-internal helper emitting `expr` at `Expression.Precedence.lowest`.
-pub fn emit(expr: Expression, out: Emitter) errors.EmitError!NodeIndex {
-    return emitAtPrecedence(expr, out, Expression.Precedence.lowest);
+pub fn emit(expr: Expression, out: Emitter) EmitError!NodeIndex {
+    return emitAtPrecedence(expr, out, ExprPrec.lowest);
 }
 
 /// Package-internal helper emitting `expr` at Zig `TypeExpr` (`.type_prefix`) precedence.
-pub fn emitTypeExpression(expr: Expression, out: Emitter) errors.EmitError!NodeIndex {
+pub fn emitTypeExpression(expr: Expression, out: Emitter) EmitError!NodeIndex {
     return emitAtPrecedence(expr, out, .type_prefix);
 }
 
 /// Emit an expression, wrapping it in parentheses when `needs_parens` is `true`.
 /// Package-internal helper shared with `Block` and `ControlFlow`.
-pub fn emitGroupedIf(
-    expression: Expression,
-    out: Emitter,
-    needs_parens: bool,
-) errors.EmitError!NodeIndex {
+pub fn emitGroupedIf(expression: Expression, out: Emitter, needs_parens: bool) EmitError!NodeIndex {
     if (expression == .grouped or needs_parens) {
         const operand = if (expression == .grouped) expression.grouped.* else expression;
         const open = try out.token(.l_paren, null);
@@ -113,19 +112,9 @@ pub fn emitGroupedIf(
         const close = try out.token(.r_paren, null);
         return out.addNode(.grouped_expression, open, .{ .node_and_token = .{ inner, close } });
     }
-
-    switch (expression) {
-        .type_description => |desc| return desc.emit_type(
-            desc.descriptor,
-            out.allocator,
-            out.context,
-        ),
-        inline .container, .function_type => |desc| return desc.emitType(out),
-        .unreachable_literal => return out.addNode(
-            .unreachable_literal,
-            try out.token(.keyword_unreachable, null),
-            undefined,
-        ),
+    return switch (expression) {
+        .type_description => |desc| desc.emit_type(desc.descriptor, out.allocator, out.context),
+        inline .container, .function_type => |desc| desc.emitType(out),
         .error_value => |name| {
             const main = try out.token(.keyword_error, null);
             try out.syntax(.period);
@@ -134,13 +123,10 @@ pub fn emitGroupedIf(
         },
         .multiline_string_literal => |lines| {
             if (lines.len == 0) return error.InvalidAstInvariant;
-            var first: Ast.TokenIndex = undefined;
-            var last: Ast.TokenIndex = undefined;
-            for (lines, 0..) |line, idx| {
-                const tok = try out.lineToken(.multiline_string_literal_line, "\\\\", line);
-                if (idx == 0) first = tok;
-                last = tok;
-            }
+            const first = try out.lineToken(.multiline_string_literal_line, "\\\\", lines[0]);
+            var last = first;
+            for (lines[1..]) |line|
+                last = try out.lineToken(.multiline_string_literal_line, "\\\\", line);
             return out.addNode(.multiline_string_literal, first, .{
                 .token_and_token = .{ first, last },
             });
@@ -150,52 +136,18 @@ pub fn emitGroupedIf(
         .integer_literal,
         .string_literal,
         .char_literal,
+        .unreachable_literal,
         => |text, kind| {
-            const syn = switch (kind) {
-                .integer_literal => "number_literal",
-                .enum_literal => "identifier",
-                else => @tagName(kind),
+            const tok_tag: Token.Tag, const node_tag: NodeTag = switch (kind) {
+                .integer_literal => .{ .number_literal, .number_literal },
+                .enum_literal => .{ .identifier, .enum_literal },
+                .unreachable_literal => .{ .keyword_unreachable, .unreachable_literal },
+                else => .{ @field(Token.Tag, @tagName(kind)), @field(NodeTag, @tagName(kind)) },
             };
-            const tag: NodeTag = if (kind == .enum_literal) .enum_literal else @field(NodeTag, syn);
             if (kind == .enum_literal) try out.syntax(.period);
-            return out.addNode(tag, try out.token(@field(Token.Tag, syn), text), undefined);
+            const spelling: ?[]const u8 = if (kind == .unreachable_literal) null else text;
+            return out.addNode(node_tag, try out.token(tok_tag, spelling), undefined);
         },
-        .array_type,
-        .pointer_type,
-        .error_set_type,
-        .error_union_type,
-        => return emitTypeConstructor(expression, out),
-        .unary,
-        .optional_type,
-        .@"comptime",
-        .binary,
-        .@"catch",
-        => return emitOperator(expression, out),
-        .field_access,
-        .unwrap_optional,
-        .deref,
-        .array_access,
-        .slice,
-        => return emitAccess(expression, out),
-        .struct_init,
-        .array_init,
-        .call,
-        .builtin_call,
-        => return emitInvocationOrInit(expression, out),
-        inline .@"if", .@"switch" => |ptr| return ControlFlow.emit(ptr.*, out),
-        .block => |ptr| return ptr.emit(out),
-        inline .@"return", .@"break", .@"continue" => |payload, kind| return emitJump(
-            out,
-            @field(JumpKind, @tagName(kind)),
-            if (kind == .@"return") null else payload.label,
-            if (kind == .@"return") (if (payload) |val| val.* else null) else payload.value,
-        ),
-        .grouped => unreachable, // Handled before the switch.
-    }
-}
-
-fn emitTypeConstructor(expression: Expression, out: Emitter) errors.EmitError!NodeIndex {
-    return switch (expression) {
         .array_type => |array| {
             const open = try out.token(.l_bracket, null);
             const len = try emit(array.length.*, out);
@@ -208,40 +160,7 @@ fn emitTypeConstructor(expression: Expression, out: Emitter) errors.EmitError!No
             }
             return out.addNode(.array_type, open, .{ .node_and_node = .{ len, child } });
         },
-        .pointer_type => |desc| {
-            const is_single = desc.kind == .single;
-            const main = try out.token(if (is_single) .asterisk else .l_bracket, null);
-            const sent_expr: ?*const Expression = switch (desc.kind) {
-                .many, .slice => |sent| sent,
-                .single, .c => null,
-            };
-            var sent: Ast.Node.OptionalIndex = .none;
-            if (!is_single) {
-                if (desc.kind != .slice) {
-                    try out.syntax(.asterisk);
-                    if (desc.kind == .c) _ = try out.token(.identifier, "c");
-                }
-                sent = try emitOpt(out, sent_expr, .{ .prefix = &.{.colon} });
-                try out.syntax(.r_bracket);
-            }
-            if (desc.is_allowzero) try out.syntax(.keyword_allowzero);
-            const align_node = try emitClause(out, desc.alignment, .keyword_align);
-            const addrspace_node = try emitClause(out, desc.@"addrspace", .keyword_addrspace);
-            if (desc.is_const) try out.syntax(.keyword_const);
-            if (desc.is_volatile) try out.syntax(.keyword_volatile);
-            const child = try emitTypeExpression(desc.child_type.*, out);
-            if (addrspace_node != .none or (sent != .none and align_node != .none)) {
-                const extra: Ast.Node.PtrType = .{
-                    .sentinel = sent,
-                    .align_node = align_node,
-                    .addrspace_node = addrspace_node,
-                };
-                return out.addNodeWithExtra(.ptr_type, main, child, extra, .extra_and_node);
-            }
-            const tag: Ast.Node.Tag = if (sent == .none) .ptr_type_aligned else .ptr_type_sentinel;
-            const opt = if (sent == .none) align_node else sent;
-            return out.addNode(tag, main, .{ .opt_node_and_node = .{ opt, child } });
-        },
+        .pointer_type => |desc| emitPointerType(desc.*, out),
         .error_set_type => |names| {
             const main = try out.token(.keyword_error, null);
             const open = try out.token(.l_brace, null);
@@ -258,35 +177,25 @@ fn emitTypeConstructor(expression: Expression, out: Emitter) errors.EmitError!No
             const rhs = try emitTypeExpression(err_union.payload_type.*, out);
             return out.addNode(.error_union, op_tok, .{ .node_and_node = .{ lhs, rhs } });
         },
-        else => unreachable,
-    };
-}
-
-fn emitOperator(expression: Expression, out: Emitter) errors.EmitError!NodeIndex {
-    return switch (expression) {
         inline .unary, .optional_type, .@"comptime" => |payload, kind| {
-            const tok_tag: Token.Tag, const node_tag: Ast.Node.Tag = switch (kind) {
-                .unary => .{ payload.operator.tokenTag(), astNodeTag(payload.operator) },
-                .optional_type => .{ .question_mark, .optional_type },
-                .@"comptime" => .{ .keyword_comptime, .@"comptime" },
+            const spec: struct { Token.Tag, NodeTag, ExprPrec } = switch (kind) {
+                .unary => .{ payload.operator.tokenTag(), astNodeTag(payload.operator), .prefix },
+                .optional_type => .{ .question_mark, .optional_type, .type_prefix },
+                .@"comptime" => .{ .keyword_comptime, .@"comptime", .control_flow },
                 else => unreachable,
             };
+            const op_tok = try out.token(spec[0], null);
             const operand = if (kind == .unary) payload.operand.* else payload.*;
-            const floor: Expression.Precedence = switch (kind) {
-                .optional_type => .type_prefix,
-                .@"comptime" => Expression.Precedence.lowest,
-                else => .prefix,
-            };
-            const op_tok = try out.token(tok_tag, null);
-            const inner = try emitAtPrecedence(operand, out, floor);
-            return out.addNode(node_tag, op_tok, .{ .node = inner });
+            return out.addNode(spec[1], op_tok, .{
+                .node = try emitAtPrecedence(operand, out, spec[2]),
+            });
         },
         inline .binary, .@"catch" => |ops, kind| {
             const is_unwrap = kind == .@"catch" or (kind == .binary and ops.operator == .@"orelse");
-            const tok_tag: Token.Tag, const node_tag: Ast.Node.Tag = if (kind == .@"catch")
+            const tok_tag: Token.Tag, const node_tag: NodeTag = if (kind == .@"catch")
                 .{ .keyword_catch, .@"catch" }
             else
-                .{ ops.operator.tokenTag(), astNodeTag(ops.operator) };
+                .{ binary_meta[@backingInt(ops.operator)][0], astNodeTag(ops.operator) };
             const group_lhs = expression.binaryLeftNeedsParens(ops.left.*);
             const lhs = try emitGroupedIf(ops.left.*, out, group_lhs);
             const op_tok = try out.token(tok_tag, null);
@@ -297,201 +206,212 @@ fn emitOperator(expression: Expression, out: Emitter) errors.EmitError!NodeIndex
             const rhs = try emitGroupedIf(ops.right.*, out, group_rhs);
             return out.addNode(node_tag, op_tok, .{ .node_and_node = .{ lhs, rhs } });
         },
-        else => unreachable,
+        .postfix => |postfix| emitPostfix(postfix, out),
+        .initializer => |init_desc| emitInitializer(init_desc.*, out),
+        .call => |inv| emitCall(out, inv.callee, .l_paren, null, inv.arguments),
+        .builtin_call => |inv| emitCall(out, null, .builtin, inv.name, inv.arguments),
+        inline .@"if", .@"switch" => |ptr| ControlFlow.emit(ptr.*, out),
+        .block => |ptr| ptr.emit(out),
+        inline .@"return", .@"break", .@"continue" => |payload, kind| {
+            const keyword = try out.token(@field(Token.Tag, "keyword_" ++ @tagName(kind)), null);
+            const is_ret = kind == .@"return";
+            var label_tok: Ast.OptionalTokenIndex = .none;
+            if (!is_ret) if (payload.label) |name| {
+                try out.syntax(.colon);
+                label_tok = .fromToken(try out.token(.identifier, name));
+            };
+            const val_node = try emitOpt(out, if (is_ret) payload else payload.value, .{});
+            const data: Ast.Node.Data = if (is_ret)
+                .{ .opt_node = val_node }
+            else
+                .{ .opt_token_and_opt_node = .{ label_tok, val_node } };
+            return out.addNode(@field(NodeTag, @tagName(kind)), keyword, data);
+        },
+        .grouped => unreachable,
     };
 }
 
-fn emitAccess(expression: Expression, out: Emitter) errors.EmitError!NodeIndex {
-    return switch (expression) {
-        inline .field_access, .unwrap_optional, .deref => |payload, kind| {
-            const base = try emitAtPrecedence(
-                if (kind == .field_access) payload.base.* else payload.*,
-                out,
-                .suffix,
-            );
-            if (kind == .deref) {
-                const tok = try out.token(.period_asterisk, null);
-                return out.addNode(.deref, tok, .{ .node = base });
-            }
+fn emitPointerType(desc: Expression.PointerType, out: Emitter) EmitError!NodeIndex {
+    const main = try out.token(if (desc.kind == .single) .asterisk else .l_bracket, null);
+    var sent: OptNode = .none;
+    if (desc.kind != .single) {
+        if (desc.kind != .slice) try out.syntax(.asterisk);
+        if (desc.kind == .c) _ = try out.token(.identifier, "c");
+        const sent_expr: ?*const Expression = switch (desc.kind) {
+            .many, .slice => |expr| expr,
+            else => null,
+        };
+        sent = try emitOpt(out, sent_expr, .{ .prefix = &.{.colon} });
+        try out.syntax(.r_bracket);
+    }
+    if (desc.is_allowzero) try out.syntax(.keyword_allowzero);
+    const align_node = try emitClause(out, desc.alignment, .keyword_align);
+    const addrspace_node = try emitClause(out, desc.@"addrspace", .keyword_addrspace);
+    if (desc.is_const) try out.syntax(.keyword_const);
+    if (desc.is_volatile) try out.syntax(.keyword_volatile);
+    const child = try emitTypeExpression(desc.child_type.*, out);
+    if (addrspace_node != .none or (sent != .none and align_node != .none)) {
+        return out.addNodeWithExtra(.ptr_type, main, child, Ast.Node.PtrType{
+            .sentinel = sent,
+            .align_node = align_node,
+            .addrspace_node = addrspace_node,
+        }, .extra_and_node);
+    }
+    const tag: NodeTag = if (sent == .none) .ptr_type_aligned else .ptr_type_sentinel;
+    return out.addNode(tag, main, .{
+        .opt_node_and_node = .{ if (sent == .none) align_node else sent, child },
+    });
+}
+
+fn emitPostfix(postfix: Expression.Postfix, out: Emitter) EmitError!NodeIndex {
+    const base = try emitAtPrecedence(postfix.base.*, out, .suffix);
+    return switch (postfix.operation) {
+        .deref => out.addNode(.deref, try out.token(.period_asterisk, null), .{ .node = base }),
+        inline .unwrap_optional, .field => |payload, tag| {
+            const is_field = tag == .field;
             const dot = try out.token(.period, null);
             const rhs = try out.token(
-                if (kind == .field_access) .identifier else .question_mark,
-                if (kind == .field_access) payload.name else null,
+                if (is_field) .identifier else .question_mark,
+                if (is_field) payload else null,
             );
-            return out.addNode(@field(NodeTag, @tagName(kind)), dot, .{
-                .node_and_token = .{ base, rhs },
-            });
+            const node_tag: NodeTag = if (is_field) .field_access else .unwrap_optional;
+            return out.addNode(node_tag, dot, .{ .node_and_token = .{ base, rhs } });
         },
-        inline .array_access, .slice => |access, kind| {
-            const base = try emitAtPrecedence(access.base.*, out, .suffix);
+        .index => |index_expr| {
             const open = try out.token(.l_bracket, null);
-            const first = try emit(
-                (if (kind == .array_access) access.index else access.start).*,
-                out,
-            );
-            if (kind == .array_access) {
-                try out.syntax(.r_bracket);
-                return out.addNode(.array_access, open, .{ .node_and_node = .{ base, first } });
-            }
+            const idx = try emit(index_expr.*, out);
+            try out.syntax(.r_bracket);
+            return out.addNode(.array_access, open, .{ .node_and_node = .{ base, idx } });
+        },
+        .slice => |slice_desc| {
+            const open = try out.token(.l_bracket, null);
+            const start = try emit(slice_desc.start.*, out);
             try out.syntax(.ellipsis2);
-            const end_opt: OptNode = if (access.end) |end|
-                (try emitRangeBound(end.*, out)).toOptional()
-            else
-                .none;
-            const sent = try emitOpt(out, access.sentinel, .{ .prefix = &.{.colon} });
+            const end_opt = try emitRangeBound(slice_desc.end, out);
+            const sent = try emitOpt(out, slice_desc.sentinel, .{ .prefix = &.{.colon} });
             try out.syntax(.r_bracket);
             if (sent.unwrap()) |sentinel| {
                 const rec: Ast.Node.SliceSentinel = .{
-                    .start = first,
+                    .start = start,
                     .end = end_opt,
                     .sentinel = sentinel,
                 };
                 return out.addNodeWithExtra(.slice_sentinel, open, base, rec, .node_and_extra);
             }
             if (end_opt.unwrap()) |end| {
-                const extra: Ast.Node.Slice = .{ .start = first, .end = end };
-                return out.addNodeWithExtra(.slice, open, base, extra, .node_and_extra);
+                const rec: Ast.Node.Slice = .{ .start = start, .end = end };
+                return out.addNodeWithExtra(.slice, open, base, rec, .node_and_extra);
             }
-            return out.addNode(.slice_open, open, .{ .node_and_node = .{ base, first } });
+            return out.addNode(.slice_open, open, .{ .node_and_node = .{ base, start } });
         },
-        else => unreachable,
     };
 }
 
-fn emitInvocationOrInit(expression: Expression, out: Emitter) errors.EmitError!NodeIndex {
-    return switch (expression) {
-        inline .struct_init, .array_init => |init_desc, kind| {
-            const type_node: ?Ast.Node.Index = if (init_desc.type_expression) |type_expr|
-                try emitTypeExpression(type_expr.*, out)
-            else
-                null;
-            if (type_node == null) try out.syntax(.period);
-            const open = try out.token(.l_brace, null);
-            const entries = if (kind == .struct_init) init_desc.fields else init_desc.elements;
-            const cap: usize = if (type_node != null) 1 else 2;
-            var children = try ChildNodes.init(out, entries.len, cap);
+fn emitInitializer(init_desc: Expression.Initializer, out: Emitter) EmitError!NodeIndex {
+    const type_node = (try emitOpt(out, init_desc.type_expression, .{
+        .min_prec = .type_prefix,
+    })).unwrap();
+    if (type_node == null) try out.syntax(.period);
+    const open = try out.token(.l_brace, null);
+    return switch (init_desc.entries) {
+        inline else => |entries, kind| {
+            const is_array = kind == .elements;
+            const prefix = if (is_array) "array_init" else "struct_init";
+            var children = try ChildNodes.init(out, entries.len, if (type_node != null) 1 else 2);
             for (entries, 0..) |entry, idx| {
                 if (idx != 0) try out.syntax(.comma);
-                if (kind == .struct_init) {
+                if (!is_array) {
                     try out.syntax(.period);
                     _ = try out.token(.identifier, entry.name);
                     try out.syntax(.equal);
                 }
-                const val = if (kind == .struct_init) entry.value else entry;
+                const val = if (is_array) entry else entry.value;
                 children.appendAssumeCapacity(out, try emit(val, out));
             }
             const trail = init_desc.trailing_comma and entries.len != 0;
             if (trail) try out.syntax(.comma);
             try out.syntax(.r_brace);
-            if (type_node) |explicit| {
-                const one = if (entries.len == 0)
-                    .struct_init_one
-                else
-                    Expression.initializerTag(kind, "_one", trail);
-                const extra = Expression.initializerTag(kind, "", trail);
-                const is_arr = kind == .array_init;
-                return children.finishWithNode(out, open, explicit, one, extra, is_arr);
-            }
-            const two = if (entries.len == 0)
+            if (type_node) |explicit| return children.finish(
+                out,
+                open,
+                if (entries.len == 0) .struct_init_one else initTag(prefix ++ "_one", trail),
+                initTag(prefix, trail),
+                .{ .lead = .{ .node = explicit, .require_single = is_array } },
+            );
+            const two: NodeTag = if (entries.len == 0)
                 .struct_init_dot_two
             else
-                Expression.initializerTag(kind, "_dot_two", trail);
-            const dot = Expression.initializerTag(kind, "_dot", trail);
-            return children.finishDirect(out, open, two, dot);
+                initTag(prefix ++ "_dot_two", trail);
+            return children.finish(out, open, two, initTag(prefix ++ "_dot", trail), .direct);
         },
-        inline .call, .builtin_call => |inv, kind| {
-            const is_builtin = kind == .builtin_call;
-            const callee: ?NodeIndex = if (is_builtin) null else try emitAtPrecedence(
-                inv.callee.*,
-                out,
-                .suffix,
-            );
-            const main = try out.token(
-                if (is_builtin) .builtin else .l_paren,
-                if (is_builtin) inv.name else null,
-            );
-            if (is_builtin) try out.syntax(.l_paren);
-            const cap: usize = if (is_builtin) 2 else 1;
-            var children = try ChildNodes.init(out, inv.arguments.len, cap);
-            try children.appendCommaSeparated(out, inv.arguments, emit);
-            try out.syntax(.r_paren);
-            if (is_builtin)
-                return children.finishDirect(out, main, .builtin_call_two, .builtin_call);
-            return children.finishWithNode(out, main, callee.?, .call_one, .call, false);
-        },
-        else => unreachable,
     };
 }
 
-/// Return the Zig token tag for a binary operator.
-/// Package-internal helper shared with `Block.CompoundAssignOperator`.
-pub fn binaryTokenTag(operator: Expression.BinaryOperator) Token.Tag {
-    return operator.tokenTag();
+fn emitCall(
+    out: Emitter,
+    callee_expr: ?*const Expression,
+    main_tag: Token.Tag,
+    spelling: ?[]const u8,
+    arguments: []const Expression,
+) EmitError!NodeIndex {
+    const callee = if (callee_expr) |expr| try emitAtPrecedence(expr.*, out, .suffix) else null;
+    const main = try out.token(main_tag, spelling);
+    if (callee == null) try out.syntax(.l_paren);
+    var children = try ChildNodes.init(out, arguments.len, if (callee == null) 2 else 1);
+    try children.appendCommaSeparated(out, arguments, emit);
+    try out.syntax(.r_paren);
+    return if (callee) |node|
+        children.finish(out, main, .call_one, .call, .{ .lead = .{ .node = node } })
+    else
+        children.finish(out, main, .builtin_call_two, .builtin_call, .direct);
 }
 
-/// Emit an expression at `minimum_precedence`, inserting parentheses below that tier.
+/// Emit an expression at `min_prec`, inserting parentheses below that tier.
 /// Package-internal helper shared with `ControlFlow`.
-pub fn emitAtPrecedence(
-    expr: Expression,
-    out: Emitter,
-    min_prec: Expression.Precedence,
-) errors.EmitError!Ast.Node.Index {
+pub fn emitAtPrecedence(expr: Expression, out: Emitter, min_prec: ExprPrec) EmitError!NodeIndex {
     return emitGroupedIf(expr, out, expr.precedence().below(min_prec));
 }
 
-/// Emit an upper bound immediately after `..` (in slices or `for` ranges), grouping
-/// dot-leading expressions so Zig's renderer never merges `..` and `.` into `...`.
+/// Emit an optional upper bound immediately after `..` (in slices or `for` ranges),
+/// returning `.none` when `null` and grouping dot-leading expressions so Zig's
+/// renderer never merges `..` and `.` into `...`.
 /// Package-internal helper shared with `ControlFlow`.
-pub fn emitRangeBound(expr: Expression, out: Emitter) errors.EmitError!NodeIndex {
-    const needs_parens = if (leftmostTag(expr)) |tag|
-        tag == .enum_literal or tag == .struct_init or tag == .array_init
-    else
-        false;
-    return emitGroupedIf(expr, out, needs_parens);
+pub fn emitRangeBound(expression: anytype, out: Emitter) EmitError!OptNode {
+    const value = expression orelse return .none;
+    const expr = if (@typeInfo(@TypeOf(value)) == .pointer) value.* else value;
+    const tag = leftmostTag(expr);
+    const group = tag == .enum_literal or tag == .initializer;
+    return (try emitGroupedIf(expr, out, group)).toOptional();
 }
 
-/// Walk the unparenthesized leftmost operand chain to its leading leaf tag,
-/// returning `null` when `.grouped` or parent precedence already emits `(`.
+// Walk the unparenthesized leftmost operand chain to its leading leaf tag,
+// returning `null` when `.grouped` or parent precedence already emits `(`.
 fn leftmostTag(expression: Expression) ?std.meta.Tag(Expression) {
     var current = expression;
-    while (true) switch (current) {
-        .grouped => return null,
-        inline .struct_init, .array_init => |init_expr| {
-            const type_expr = init_expr.type_expression orelse return current;
-            if (type_expr.precedence().below(.type_prefix)) return null;
-            current = type_expr.*;
-        },
-        inline .binary, .@"catch" => |operands| {
-            if (current.binaryLeftNeedsParens(operands.left.*)) return null;
-            current = operands.left.*;
-        },
-        inline .error_union_type,
-        .field_access,
-        .array_access,
-        .slice,
-        .deref,
-        .unwrap_optional,
-        .call,
-        => |payload, kind| {
-            const child = switch (kind) {
-                .error_union_type => payload.error_set,
-                .field_access, .array_access, .slice => payload.base,
-                .deref, .unwrap_optional => payload,
-                .call => payload.callee,
-                else => unreachable,
-            };
-            if (child.precedence().below(.suffix)) return null;
-            current = child.*;
-        },
-        else => return current,
-    };
+    while (true) {
+        const child: *const Expression, const min_prec: ExprPrec = switch (current) {
+            .grouped => return null,
+            .initializer => |desc| .{ desc.type_expression orelse return current, .type_prefix },
+            inline .binary, .@"catch" => |ops| {
+                if (current.binaryLeftNeedsParens(ops.left.*)) return null;
+                current = ops.left.*;
+                continue;
+            },
+            .error_union_type => |payload| .{ payload.error_set, .suffix },
+            .postfix => |payload| .{ payload.base, .suffix },
+            .call => |payload| .{ payload.callee, .suffix },
+            else => return current,
+        };
+        if (child.precedence().below(min_prec)) return null;
+        current = child.*;
+    }
 }
 
 /// Report whether `expression`'s leading token is a `{`, `label: {`, `switch`,
 /// or `label: switch` that statement parsers would split from following syntax.
 /// Package-internal helper shared with `Block`.
 pub fn startsWithBlockOrSwitch(expression: Expression) bool {
-    const tag = leftmostTag(expression) orelse return false;
+    const tag = leftmostTag(expression);
     return tag == .block or tag == .@"switch";
 }
 
@@ -521,35 +441,6 @@ pub fn endsWithBlock(expression: Expression) bool {
     };
 }
 
-/// Jump construct selector shared by `Block.Statement` and `Expression` emission.
-/// Package-internal helper shared with `Block`.
-pub const JumpKind = enum { @"return", @"break", @"continue" };
-
-/// Emit `return [val]`, `break [:label] [val]`, or `continue [:label] [val]` without `;`.
-/// Package-internal helper shared with `Block`.
-pub fn emitJump(
-    out: Emitter,
-    comptime kind: JumpKind,
-    label: ?[]const u8,
-    value: ?Expression,
-) errors.EmitError!Ast.Node.Index {
-    const keyword = @field(Token.Tag, "keyword_" ++ @tagName(kind));
-    const tag = @field(Ast.Node.Tag, @tagName(kind));
-    const keyword_token = try out.token(keyword, null);
-    var label_token: Ast.OptionalTokenIndex = .none;
-    if (kind != .@"return") {
-        if (label) |name| {
-            try out.syntax(.colon);
-            label_token = .fromToken(try out.token(.identifier, name));
-        }
-    }
-    const value_node = try emitOpt(out, value, .{});
-    return out.addNode(tag, keyword_token, if (kind == .@"return")
-        .{ .opt_node = value_node }
-    else
-        .{ .opt_token_and_opt_node = .{ label_token, value_node } });
-}
-
 /// A borrowed, acyclic description of a Zig value expression or type expression.
 ///
 /// ## Usage
@@ -561,7 +452,7 @@ pub fn emitJump(
 /// This is a generator description, not an `std.zig.Ast.Node` or a generated
 /// runtime value. Recursive variants point to other `Expression` values and
 /// must form an acyclic graph. Children can be shared, but each occurrence emits
-/// fresh syntax. Descriptions borrow their strings and children until `emit`
+/// fresh syntax. Descriptions borrow their strings and children until emission
 /// returns; no copying occurs before emission.
 /// Emission copies spellings into an `AstContext` and allocates its nodes with the
 /// supplied allocator. No description here needs its own `deinit`.
@@ -575,8 +466,8 @@ pub fn emitJump(
 /// Examples assume the import above and:
 ///
 /// - `AstContext = @import("zast").AstContext`.
-/// - An `allocator` and `var context: AstContext = .{};`.
-/// - Node zero reserved as `.root` before emitting any child nodes.
+/// - An `allocator` and `var context = try AstContext.init(allocator);`
+///   (reserving node zero as `.root`).
 ///
 /// `AstContext` contains a complete example of finalizing and rendering a tree.
 ///
@@ -597,7 +488,7 @@ pub fn emitJump(
 ///     .operator = .negation,
 ///     .operand = &shifted_value,
 /// } };
-/// const expression_node = try context.emitNode(allocator, negative_flag);
+/// const expression_node = try context.emitChild(allocator, .node, negative_flag);
 /// // Attach expression_node to an enclosing construct.
 /// ```
 ///
@@ -614,9 +505,8 @@ pub fn emitJump(
 /// General `.binary` and `.unary` expressions cover the operators listed in
 /// `BinaryOperator` and `UnaryOperator` (excluding `catch`, which uses
 /// `.@"catch"`; `orelse` is in `BinaryOperator` and `try` is in `UnaryOperator`),
-/// inserting parentheses when needed to preserve
-/// precedence, associativity, non-chainable comparisons, and mixed bitwise
-/// chains. With the context setup above:
+/// inserting parentheses when needed to preserve precedence, associativity,
+/// non-chainable comparisons, and mixed bitwise chains. With the context setup above:
 ///
 /// ```zig
 /// const Declaration = @import("zast").Declaration;
@@ -652,9 +542,9 @@ pub fn emitJump(
 ///     .left = &left,
 ///     .right = &right,
 /// } };
-/// try context.emitDecl(allocator, Declaration{ .value = right_nested }, "difference", .public);
-/// try context.emitDecl(allocator, Declaration{ .value = combined }, "combined", .public);
-/// try context.emitDecl(allocator, Declaration{ .value = remainder }, "remainder", .public);
+/// try context.emitChecked(allocator, Declaration{ .value = right_nested }, "difference", .public);
+/// try context.emitChecked(allocator, Declaration{ .value = combined }, "combined", .public);
+/// try context.emitChecked(allocator, Declaration{ .value = remainder }, "remainder", .public);
 /// ```
 ///
 /// ### Expected output
@@ -670,12 +560,12 @@ pub fn emitJump(
 /// `.mod` always emits Zig's `%` remainder operator verbatim rather than
 /// rewriting to `@mod` or `@rem`.
 ///
-/// ## Indexing, slicing, dereference, and unwrap
+/// ## Postfix indexing, slicing, dereference, field access, and unwrap
 ///
-/// Postfix `.array_access`, `.slice`, `.deref`, and `.unwrap_optional` share
-/// `.suffix` precedence with `.field_access` and `.call`, so chains stay flat
+/// All postfix forms live under `.postfix = .{ .base = ..., .operation = ... }`
+/// (`Postfix`) and share `.suffix` precedence with `.call`, so chains stay flat
 /// while lower-precedence bases group automatically. Writable forms such as
-/// `.array_access`, `.deref`, and chained targets (for example `data[0..2][0]`
+/// `.index`, `.deref`, `.field`, and chained targets (for example `data[0..2][0]`
 /// or `maybe.?.*`) work in `Block.Statement.assignment`; a bare `.slice` is a
 /// value expression, not directly assignable. With the context setup above
 /// (assuming `row`, `start`, `end`, `ptr`, and `maybe` exist in scope):
@@ -688,19 +578,28 @@ pub fn emitJump(
 /// const end: Expression = .{ .identifier = "end" };
 /// const ptr: Expression = .{ .identifier = "ptr" };
 /// const maybe: Expression = .{ .identifier = "maybe" };
-/// const element: Expression = .{ .array_access = .{ .base = &row, .index = &index } };
-/// const window: Expression = .{ .slice = .{
+/// const element: Expression = .{ .postfix = .{
 ///     .base = &row,
+///     .operation = .{ .index = &index },
+/// } };
+/// const window_slice: Expression.Postfix.Slice = .{
 ///     .start = &start,
 ///     .end = &end,
 ///     .sentinel = &index,
+/// };
+/// const window: Expression = .{ .postfix = .{
+///     .base = &row,
+///     .operation = .{ .slice = &window_slice },
 /// } };
-/// const value: Expression = .{ .deref = &ptr };
-/// const unwrapped: Expression = .{ .unwrap_optional = &maybe };
-/// try context.emitDecl(allocator, Declaration{ .value = element }, "element", .public);
-/// try context.emitDecl(allocator, Declaration{ .value = window }, "window", .public);
-/// try context.emitDecl(allocator, Declaration{ .value = value }, "value", .public);
-/// try context.emitDecl(allocator, Declaration{ .value = unwrapped }, "unwrapped", .public);
+/// const value: Expression = .{ .postfix = .{ .base = &ptr, .operation = .deref } };
+/// const unwrapped: Expression = .{ .postfix = .{
+///     .base = &maybe,
+///     .operation = .unwrap_optional,
+/// } };
+/// try context.emitChecked(allocator, Declaration{ .value = element }, "element", .public);
+/// try context.emitChecked(allocator, Declaration{ .value = window }, "window", .public);
+/// try context.emitChecked(allocator, Declaration{ .value = value }, "value", .public);
+/// try context.emitChecked(allocator, Declaration{ .value = unwrapped }, "unwrapped", .public);
 /// ```
 ///
 /// ### Expected output
@@ -716,8 +615,10 @@ pub fn emitJump(
 ///
 /// ## Compound types
 ///
-/// Compound descriptions also work as named aliases through `Declaration`. With
-/// the context setup above, the following emits six complete declarations:
+/// Compound descriptions also work as named aliases through `Declaration`.
+/// `.pointer_type` borrows a `*const PointerType` to keep `Expression` compact
+/// (`@sizeOf(Expression) == 40` bytes on 64-bit). With the context setup above,
+/// the following emits six complete declarations:
 ///
 /// ```zig
 /// const Declaration = @import("zast").Declaration;
@@ -728,27 +629,28 @@ pub fn emitJump(
 /// const buffer: Expression = .{ .array_type = .{
 ///     .length = &length, .child_type = &byte_type, .sentinel = &zero,
 /// } };
-/// const raw_bytes: Expression = .{ .pointer_type = .{
+/// const raw_ptr: Expression.PointerType = .{
 ///     .child_type = &byte_type, .kind = .{ .many = &zero },
 ///     .is_allowzero = true, .alignment = &alignment,
 ///     .is_const = true, .is_volatile = true,
-/// } };
-/// const c_bytes: Expression = .{ .pointer_type = .{
-///     .child_type = &byte_type, .kind = .c,
-/// } };
-/// const text: Expression = .{ .pointer_type = .{
+/// };
+/// const raw_bytes: Expression = .{ .pointer_type = &raw_ptr };
+/// const c_ptr: Expression.PointerType = .{ .child_type = &byte_type, .kind = .c };
+/// const c_bytes: Expression = .{ .pointer_type = &c_ptr };
+/// const text_ptr: Expression.PointerType = .{
 ///     .kind = .{ .slice = &zero }, .child_type = &byte_type, .is_const = true,
-/// } };
+/// };
+/// const text: Expression = .{ .pointer_type = &text_ptr };
 /// const failures: Expression = .{ .error_set_type = &.{"Invalid"} };
 /// const result: Expression = .{ .error_union_type = .{
 ///     .error_set = &failures, .payload_type = &text,
 /// } };
-/// try context.emitDecl(allocator, Declaration{ .value = buffer }, "Buffer", .public);
-/// try context.emitDecl(allocator, Declaration{ .value = raw_bytes }, "RawBytes", .public);
-/// try context.emitDecl(allocator, Declaration{ .value = c_bytes }, "CBytes", .public);
-/// try context.emitDecl(allocator, Declaration{ .value = text }, "Text", .public);
-/// try context.emitDecl(allocator, Declaration{ .value = failures }, "Failure", .public);
-/// try context.emitDecl(allocator, Declaration{ .value = result }, "Result", .public);
+/// try context.emitChecked(allocator, Declaration{ .value = buffer }, "Buffer", .public);
+/// try context.emitChecked(allocator, Declaration{ .value = raw_bytes }, "RawBytes", .public);
+/// try context.emitChecked(allocator, Declaration{ .value = c_bytes }, "CBytes", .public);
+/// try context.emitChecked(allocator, Declaration{ .value = text }, "Text", .public);
+/// try context.emitChecked(allocator, Declaration{ .value = failures }, "Failure", .public);
+/// try context.emitChecked(allocator, Declaration{ .value = result }, "Result", .public);
 /// ```
 ///
 /// ### Expected output
@@ -773,11 +675,11 @@ pub fn emitJump(
 /// const standard_library: Expression = .{ .builtin_call = .{
 ///     .name = "@import", .arguments = &.{.{ .string_literal = "\"std\"" }},
 /// } };
-/// const math_namespace: Expression = .{ .field_access = .{
-///     .base = &standard_library, .name = "math",
+/// const math_namespace: Expression = .{ .postfix = .{
+///     .base = &standard_library, .operation = .{ .field = "math" },
 /// } };
-/// const rotate_function: Expression = .{ .field_access = .{
-///     .base = &math_namespace, .name = "rotl",
+/// const rotate_function: Expression = .{ .postfix = .{
+///     .base = &math_namespace, .operation = .{ .field = "rotl" },
 /// } };
 /// const rotation: Expression = .{ .call = .{
 ///     .callee = &rotate_function,
@@ -787,7 +689,7 @@ pub fn emitJump(
 ///         .{ .integer_literal = "1" },
 ///     },
 /// } };
-/// try context.emitDecl(allocator, Declaration{ .value = rotation }, "answer", .public);
+/// try context.emitChecked(allocator, Declaration{ .value = rotation }, "answer", .public);
 /// ```
 ///
 /// ### Expected output
@@ -803,22 +705,37 @@ pub fn emitJump(
 ///
 /// ## Initializers and enum literals
 ///
-/// Initializers compose values without declaring new types. With `Declaration`
-/// and the context setup above:
+/// Initializers compose values without declaring new types via `.initializer`
+/// (borrowing a `*const Initializer`). With `Declaration` and the context setup above:
 ///
 /// ```zig
-/// const options: Expression = .{ .struct_init = .{ .fields = &.{
+/// const options_init: Expression.Initializer = .{ .entries = .{ .fields = &.{
 ///     .{ .name = "required", .value = .{ .identifier = "true" } },
 /// } } };
-/// const empty: Expression = .{ .struct_init = .{} };
+/// const empty_init: Expression.Initializer = .{};
 /// const status: Expression = .{ .enum_literal = "unknown" };
-/// const values: Expression = .{ .array_init = .{ .elements = &.{
+/// const values_init: Expression.Initializer = .{ .entries = .{ .elements = &.{
 ///     status, .{ .enum_literal = "string" },
 /// } } };
-/// try context.emitDecl(allocator, Declaration{ .value = options }, "options", .public);
-/// try context.emitDecl(allocator, Declaration{ .value = empty }, "empty", .public);
-/// try context.emitDecl(allocator, Declaration{ .value = status }, "status", .public);
-/// try context.emitDecl(allocator, Declaration{ .value = values }, "values", .public);
+/// try context.emitChecked(
+///     allocator,
+///     Declaration{ .value = .{ .initializer = &options_init } },
+///     "options",
+///     .public,
+/// );
+/// try context.emitChecked(
+///     allocator,
+///     Declaration{ .value = .{ .initializer = &empty_init } },
+///     "empty",
+///     .public,
+/// );
+/// try context.emitChecked(allocator, Declaration{ .value = status }, "status", .public);
+/// try context.emitChecked(
+///     allocator,
+///     Declaration{ .value = .{ .initializer = &values_init } },
+///     "values",
+///     .public,
+/// );
 /// ```
 ///
 /// ### Expected output
@@ -842,22 +759,32 @@ pub fn emitJump(
 ///
 /// ```zig
 /// const options_type: Expression = .{ .identifier = "Options" };
-/// const options: Expression = .{ .struct_init = .{
+/// const options_init: Expression.Initializer = .{
 ///     .type_expression = &options_type,
-///     .fields = &.{.{ .name = "required", .value = .{ .identifier = "true" } }},
+///     .entries = .{ .fields = &.{.{ .name = "required", .value = .{ .identifier = "true" } }} },
 ///     .trailing_comma = true,
-/// } };
+/// };
 /// const byte_type: Expression = .{ .identifier = "u8" };
 /// const length: Expression = .{ .integer_literal = "2" };
 /// const pair_type: Expression = .{ .array_type = .{
 ///     .length = &length, .child_type = &byte_type,
 /// } };
-/// const bytes: Expression = .{ .array_init = .{
+/// const bytes_init: Expression.Initializer = .{
 ///     .type_expression = &pair_type,
-///     .elements = &.{ .{ .integer_literal = "1" }, .{ .integer_literal = "2" } },
-/// } };
-/// try context.emitDecl(allocator, Declaration{ .value = options }, "options", .public);
-/// try context.emitDecl(allocator, Declaration{ .value = bytes }, "bytes", .public);
+///     .entries = .{ .elements = &.{ .{ .integer_literal = "1" }, .{ .integer_literal = "2" } } },
+/// };
+/// try context.emitChecked(
+///     allocator,
+///     Declaration{ .value = .{ .initializer = &options_init } },
+///     "options",
+///     .public,
+/// );
+/// try context.emitChecked(
+///     allocator,
+///     Declaration{ .value = .{ .initializer = &bytes_init } },
+///     "bytes",
+///     .public,
+/// );
 /// ```
 ///
 /// ### Expected output
@@ -879,6 +806,8 @@ pub const Expression = union(enum) {
     /// Complete Zig character spelling, e.g. `.char_literal = "'x'"`.
     char_literal: []const u8,
     /// Non-empty slice of raw line contents emitted as `\\line` tokens.
+    /// An empty slice returns `error.InvalidLiteral` under preflight `Validation`
+    /// and `error.InvalidAstInvariant` if emitted unchecked.
     multiline_string_literal: []const []const u8,
     /// Error value `error.Name`; supply the identifier spelling without `error.`.
     error_value: []const u8,
@@ -901,17 +830,7 @@ pub const Expression = union(enum) {
     /// descriptor to its `emitType` method; `*const Container` and
     /// `*const FunctionDeclaration` automatically route to `.container` and
     /// `.function_type` instead.
-    type_description: struct {
-        /// Borrowed descriptor address, retained until emission finishes.
-        descriptor: *const anyopaque,
-        /// Typed adapter installed by `fromType`; propagates `errors.EmitError`.
-        emit_type: *const fn (
-            *const anyopaque,
-            Allocator,
-            *AstContext,
-        ) errors.EmitError!Ast.Node.Index,
-    },
-
+    type_description: TypeDescription,
     /// Prefix unary expression `op operand` for any `UnaryOperator`.
     /// Operands below `.prefix` precedence are grouped automatically.
     unary: struct {
@@ -934,37 +853,9 @@ pub const Expression = union(enum) {
         /// Null omits `:sentinel`; the sentinel is excluded from the length.
         sentinel: ?*const Expression = null,
     },
-    /// Pointer or slice type `*T`, `[*]T`, `[*:sentinel]T`, `[]T`, `[:sentinel]T`, or `[*c]T`.
-    /// Defaults preserve the single-item pointer API. This does not take an address.
-    /// Address spaces and packed-field bit ranges are not supported.
-    pointer_type: struct {
-        /// Borrowed expression resolving to the pointed-to or slice element type.
-        child_type: *const Expression,
-        /// Select the pointer or slice syntax: `.single` (`*T`), `.{ .many = sent }`
-        /// (`[*]T` / `[*:s]T`), `.{ .slice = sent }` (`[]T` / `[:s]T`), or `.c` (`[*c]T`).
-        kind: union(enum) {
-            /// One pointed-to value; no sentinel.
-            single,
-            /// Unknown-length sequence, optionally terminated by a sentinel.
-            many: ?*const Expression,
-            /// Slice `[]T` or `[:sentinel]T`.
-            slice: ?*const Expression,
-            /// C-interoperability pointer; no sentinel.
-            c,
-        } = .single,
-        /// Qualify the pointee as const; independent of `const`/`var` bindings.
-        is_const: bool = false,
-        /// Emit `volatile`, preserving observable accesses through the pointer.
-        is_volatile: bool = false,
-        /// Emit `allowzero`; zero becomes an allowed address, not an optional.
-        /// Leave false for `.c`: C pointers already allow zero, and Zig rejects
-        /// an explicit `allowzero` qualifier on them.
-        is_allowzero: bool = false,
-        /// Borrowed byte-alignment expression; null omits `align(...)`.
-        alignment: ?*const Expression = null,
-        /// Borrowed address-space expression; null omits `addrspace(...)`.
-        @"addrspace": ?*const Expression = null,
-    },
+    /// Borrowed pointer or slice type descriptor (`*T`, `[*]T`, `[*:s]T`, `[]T`,
+    /// `[:s]T`, or `[*c]T`). Boxed by pointer so `Expression` stays 40 bytes on 64-bit.
+    pointer_type: *const PointerType,
     /// Borrowed complete identifier spellings, such as `&.{"Invalid", "Missing"}`.
     /// Emits `error{ Invalid, Missing }`; an empty slice emits `error{}`.
     /// Supply escaped identifiers yourself. Names are tokens, not container field nodes.
@@ -989,67 +880,14 @@ pub const Expression = union(enum) {
         /// Borrowed right-hand operand expression, grouped automatically when needed.
         right: *const Expression,
     },
-    /// Qualified access such as `limits.maximum` or `schema.Reading`.
-    field_access: struct {
-        /// Expression before the period, grouped when its precedence requires it.
-        base: *const Expression,
-        /// Complete identifier spelling after the period; no leading `.`.
-        name: []const u8,
-    },
-    /// Element indexing `base[index]`, such as `current[offset + 1]` or
-    /// `trace[row][col]`. Chains at `.suffix` precedence and works as a
-    /// writable target in `Block.Statement.assignment`.
-    array_access: struct {
-        /// Indexed expression before `[`, grouped when below `.suffix`.
-        base: *const Expression,
-        /// Index expression inside `[...]`, emitted at `Precedence.lowest`.
-        index: *const Expression,
-    },
-    /// Sub-slice `base[start..]`, `base[start..end]`, `base[start.. :sentinel]`,
-    /// or `base[start..end :sentinel]`. Selects `.slice_open`, `.slice`, or
-    /// `.slice_sentinel` from `end` and `sentinel`.
-    slice: struct {
-        /// Sliced expression before `[`, grouped when below `.suffix`.
-        base: *const Expression,
-        /// Lower bound expression before `..`, emitted at `Precedence.lowest`.
-        start: *const Expression,
-        /// Optional exclusive upper bound after `..`; `null` emits an open slice.
-        /// Dot-leading bounds are grouped automatically so `..` and `.` never
-        /// render as `...`.
-        end: ?*const Expression = null,
-        /// Optional terminator expression after `:`; `null` omits `:sentinel`.
-        sentinel: ?*const Expression = null,
-    },
-    /// Postfix pointer dereference `base.*`. Emits `.period_asterisk` and chains
-    /// at `.suffix` precedence; valid as a writable assignment target.
-    deref: *const Expression,
-    /// Postfix optional unwrap `base.?`. Emits `.period` followed by
-    /// `.question_mark` and chains at `.suffix` precedence.
-    unwrap_optional: *const Expression,
-    /// Named initializer `.{ .required = true }` or `Options{ .required = true }`.
-    /// This constructs a value, including a tagged-union payload, not a type.
-    struct_init: struct {
-        /// Borrowed explicit type; null emits the inferred form `.{ ... }`.
-        type_expression: ?*const Expression = null,
-        /// Borrowed ordered field assignments; empty emits `.{}` or `Type{}`.
-        fields: []const InitializerField = &.{},
-        /// Append a comma after the final field, making Zig render one per line.
-        /// Ignored for empty initializers; false keeps compact formatting.
-        trailing_comma: bool = false,
-    },
-    /// Positional initializer `.{ 1, 2 }` or `[2]u8{ 1, 2 }` for tuples/arrays.
-    /// An empty list uses the same AST form as an empty named initializer.
-    array_init: struct {
-        /// Borrowed explicit type; null emits the inferred form `.{ ... }`.
-        type_expression: ?*const Expression = null,
-        /// Borrowed ordered element expressions; no field names are emitted.
-        elements: []const Expression = &.{},
-        /// Append a comma after the final element; Zig controls line wrapping.
-        /// Ignored for empty initializers.
-        trailing_comma: bool = false,
-    },
+    /// Postfix access or operation (`base.*`, `base.?`, `base.field`, `base[index]`,
+    /// or `base[start..end :sentinel]`). Chains at `.suffix` precedence.
+    postfix: Postfix,
+    /// Borrowed named-field or positional initializer (`.{ ... }` or `Type{ ... }`).
+    /// Boxed by pointer so `Expression` stays 40 bytes on 64-bit.
+    initializer: *const Initializer,
     /// Ordinary invocation `callee(arguments)`, including methods and functions
-    /// returning types. Compose qualified callees with `.field_access`.
+    /// returning types. Compose qualified callees with `.postfix = .{ .operation = .{ .field = ... } }`.
     ///
     /// The callee is grouped when required; arguments are complete expressions.
     /// For example, `.call = .{ .callee = &read_function }` emits `read()`.
@@ -1080,7 +918,7 @@ pub const Expression = union(enum) {
     /// operators, suffix chains, assignment targets, and type slots while keeping
     /// top-level bindings, assignment values, and `else if` chains flat.
     @"if": *const ControlFlow.IfExpression,
-    /// Error-union fallback `left catch [|err|] right` at `.bitwise` precedence (`40`).
+    /// Error-union fallback `left catch [|err|] right` at `.bitwise` precedence.
     ///
     /// Shares `orelse` grouping rules; set `capture` to emit `|name|` after `catch`.
     @"catch": struct {
@@ -1094,15 +932,121 @@ pub const Expression = union(enum) {
     /// Compile-time expression `comptime operand` at `Precedence.control_flow`.
     @"comptime": *const Expression,
     /// Block expression `[label:] { ... }` (`.primary` when labeled, `.initializer` otherwise).
+    /// Also used inside `Block.Statement.expression` for statement-position blocks.
     block: *const Block,
     /// Value-producing `[label:] switch (cond) { prongs... }` at `.primary` precedence.
+    /// Also used inside `Block.Statement.expression` for statement-position `switch`.
     @"switch": *const ControlFlow.Switch,
-    /// `return [expr]` as a `noreturn` expression (for example on the RHS of `orelse`/`catch`).
+    /// `return [expr]` as a `noreturn` expression (also used in `Block.Statement.expression`).
     @"return": ?*const Expression,
-    /// `break [:label] [expr]` as a `noreturn` expression.
+    /// `break [:label] [expr]` as a `noreturn` expression (also used in `Block.Statement.expression`).
     @"break": *const Block.Jump,
-    /// `continue [:label] [expr]` as a `noreturn` expression (including labeled `switch` continue).
+    /// `continue [:label] [expr]` as a `noreturn` expression (including labeled `switch` continue
+    /// and statement-position `continue` in `Block.Statement.expression`).
     @"continue": *const Block.Jump,
+
+    /// Type-erased custom type emitter adapter installed by `Expression.fromType`.
+    pub const TypeDescription = struct {
+        /// Borrowed descriptor address, retained until emission finishes.
+        descriptor: *const anyopaque,
+        /// Typed adapter installed by `fromType`; propagates `errors.EmitError`.
+        emit_type: *const fn (*const anyopaque, Allocator, *AstContext) EmitError!NodeIndex,
+    };
+
+    /// Pointer or slice type `*T`, `[*]T`, `[*:sentinel]T`, `[]T`, `[:sentinel]T`, or `[*c]T`.
+    ///
+    /// Defaults preserve the single-item pointer form (`*T`). Supports `allowzero`,
+    /// `align(...)`, `addrspace(...)`, `const`, and `volatile` qualifiers; packed-field
+    /// bit ranges (`align(N:bit:size)`) are not supported. This describes a pointer type
+    /// and does not take an address.
+    pub const PointerType = struct {
+        /// Borrowed expression resolving to the pointed-to or slice element type.
+        child_type: *const Expression,
+        /// Select the pointer or slice syntax: `.single` (`*T`), `.{ .many = sent }`
+        /// (`[*]T` / `[*:s]T`), `.{ .slice = sent }` (`[]T` / `[:s]T`), or `.c` (`[*c]T`).
+        kind: Kind = .single,
+        /// Qualify the pointee as const; independent of `const`/`var` bindings.
+        is_const: bool = false,
+        /// Emit `volatile`, preserving observable accesses through the pointer.
+        is_volatile: bool = false,
+        /// Emit `allowzero`; zero becomes an allowed address, not an optional.
+        /// Leave false for `.c`: C pointers already allow zero, and Zig rejects
+        /// an explicit `allowzero` qualifier on them.
+        is_allowzero: bool = false,
+        /// Borrowed byte-alignment expression; null omits `align(...)`.
+        alignment: ?*const Expression = null,
+        /// Borrowed address-space expression; null omits `addrspace(...)`.
+        @"addrspace": ?*const Expression = null,
+
+        /// Pointer or slice multiplicity and optional sentinel expression.
+        pub const Kind = union(enum) {
+            /// One pointed-to value (`*T`); no sentinel.
+            single,
+            /// Unknown-length sequence (`[*]T` or `[*:sentinel]T`).
+            many: ?*const Expression,
+            /// Slice (`[]T` or `[:sentinel]T`).
+            slice: ?*const Expression,
+            /// C-interoperability pointer (`[*c]T`); no sentinel.
+            c,
+        };
+    };
+
+    /// Postfix access or dereference applied to `base` at `.suffix` precedence.
+    pub const Postfix = struct {
+        /// Base expression before the postfix operator, grouped when below `.suffix`.
+        base: *const Expression,
+        /// Postfix operation applied to `base`.
+        operation: Operation,
+
+        /// Supported Zig postfix operations sharing `.suffix` precedence.
+        pub const Operation = union(enum) {
+            /// Pointer dereference `base.*` (`.period_asterisk`); valid assignment target.
+            deref,
+            /// Optional unwrap `base.?` (`.period` + `.question_mark`).
+            unwrap_optional,
+            /// Qualified member access `base.name`; supply identifier without leading `.`.
+            field: []const u8,
+            /// Element indexing `base[index]`, emitted at `Precedence.lowest`.
+            index: *const Expression,
+            /// Borrowed sub-slice bounds `base[start..end :sentinel]`.
+            slice: *const Slice,
+        };
+
+        /// Bounds for `base[start..]`, `base[start..end]`, `base[start.. :sentinel]`,
+        /// or `base[start..end :sentinel]`. Selects `.slice_open`, `.slice`, or
+        /// `.slice_sentinel` from `end` and `sentinel`.
+        pub const Slice = struct {
+            /// Lower bound expression before `..`, emitted at `Precedence.lowest`.
+            start: *const Expression,
+            /// Optional exclusive upper bound after `..`; `null` emits an open slice.
+            /// Dot-leading bounds are grouped automatically so `..` and `.` never
+            /// render as `...`.
+            end: ?*const Expression = null,
+            /// Optional terminator expression after `:`; `null` omits `:sentinel`.
+            sentinel: ?*const Expression = null,
+        };
+    };
+
+    /// Named-field (`.{ .a = 1 }` / `T{ .a = 1 }`) or positional (`.{ 1, 2 }` / `[2]u8{ 1, 2 }`)
+    /// value initializer. Empty lists use the same AST form for both entry kinds.
+    pub const Initializer = struct {
+        /// Borrowed explicit type; `null` emits the inferred form `.{ ... }`.
+        type_expression: ?*const Expression = null,
+        /// Ordered field assignments (`.fields`) or positional elements (`.elements`).
+        /// Defaults to empty `.fields` (emitting `.{}` or `Type{}`).
+        entries: Entries = .{ .fields = &.{} },
+        /// Append a comma after the final entry, making Zig render multiline layout.
+        /// Ignored for empty initializers; `false` keeps compact formatting.
+        trailing_comma: bool = false,
+
+        /// Initializer payload distinguishing named struct fields from positional elements.
+        pub const Entries = union(enum) {
+            /// Ordered `.name = value` assignments; empty emits `.{}` or `Type{}`.
+            fields: []const InitializerField,
+            /// Ordered positional element expressions; no field names are emitted.
+            elements: []const Expression,
+        };
+    };
 
     /// Zig binary operator connecting two expressions in `Expression.binary`.
     ///
@@ -1173,10 +1117,6 @@ pub const Expression = union(enum) {
         pub fn precedence(operator: BinaryOperator) Precedence {
             return binary_meta[@backingInt(operator)][1];
         }
-
-        fn tokenTag(operator: BinaryOperator) Token.Tag {
-            return binary_meta[@backingInt(operator)][0];
-        }
     };
 
     /// Zig value prefix unary operator applied to one expression in `Expression.unary`.
@@ -1241,7 +1181,7 @@ pub const Expression = union(enum) {
     /// ### Ownership and errors
     ///
     /// No allocation, copying, validation, or emission happens here. Keep the
-    /// descriptor and its borrowed children alive until `emit` returns; the graph
+    /// descriptor and its borrowed children alive until emission returns; the graph
     /// must be acyclic. Later edits through a mutable alias are observed at emission.
     /// Each occurrence emits fresh syntax; use an identifier to refer to one named type.
     /// A function pointer restores the descriptor's checked pointer type and calls
@@ -1264,14 +1204,15 @@ pub const Expression = union(enum) {
     ///     .name = "@import",
     ///     .arguments = &.{.{ .string_literal = "\"std\"" }},
     /// } };
-    /// const array_function: Expression = .{ .field_access = .{
-    ///     .base = &standard_library, .name = "EnumArray",
+    /// const array_function: Expression = .{ .postfix = .{
+    ///     .base = &standard_library,
+    ///     .operation = .{ .field = "EnumArray" },
     /// } };
     /// const counts: Expression = .{ .call = .{
     ///     .callee = &array_function,
     ///     .arguments = &.{ Expression.fromType(&tags), .{ .identifier = "u32" } },
     /// } };
-    /// try context.emitDecl(allocator, Declaration{ .value = counts }, "Counts", .public);
+    /// try context.emitChecked(allocator, Declaration{ .value = counts }, "Counts", .public);
     /// ```
     ///
     /// ### Expected output
@@ -1295,7 +1236,7 @@ pub const Expression = union(enum) {
                 erased: *const anyopaque,
                 allocator: Allocator,
                 context: *AstContext,
-            ) errors.EmitError!Ast.Node.Index {
+            ) EmitError!NodeIndex {
                 const typed: *const Descriptor = @ptrCast(@alignCast(erased));
                 return typed.emitType(allocator, context);
             }
@@ -1304,9 +1245,10 @@ pub const Expression = union(enum) {
     }
 
     /// Binding strength of the supported expression forms, weakest to strongest.
-    /// Used internally for grouping; ordinary callers can just use `emit`.
+    /// Used internally for grouping; ordinary callers emit via `AstContext`.
     pub const Precedence = enum(u8) {
-        /// Greedy value-producing control flow (`if (cond) then else other`).
+        /// Greedy value-producing control flow and prefix keywords:
+        /// `if (cond) then else other`, `comptime expr`, `return`, `break`, `continue`.
         control_flow,
         /// Logical OR, `left or right`.
         bool_or,
@@ -1314,7 +1256,8 @@ pub const Expression = union(enum) {
         bool_and,
         /// Non-chainable comparisons: `==`, `!=`, `<`, `<=`, `>`, and `>=`.
         comparison,
-        /// Bitwise operators `&`, `^`, and `|`; mixed left chains are grouped.
+        /// Bitwise and unwrap operators `&`, `^`, `|`, `orelse`, and `catch`;
+        /// mixed left chains are grouped.
         bitwise,
         /// Bit shifts: `<<`, `<<|`, and `>>`.
         shift,
@@ -1322,19 +1265,23 @@ pub const Expression = union(enum) {
         addition,
         /// Multiplicative operators `*`, `/`, `%`, `*%`, `*|`, and error-set `||`.
         multiplication,
-        /// Typed `T{ ... }`; group in prefix/type and suffix operands so its
-        /// braces cannot attach to a different type or escape a suffix chain.
+        /// Typed `T{ ... }` initializers and unlabeled `{ ... }` block expressions;
+        /// grouped in prefix/type and suffix operands so braces cannot attach to a
+        /// different type or escape a suffix chain.
         initializer,
         /// Value prefix operators: `-`, `-%`, `!`, `~`, `&`, and `try`.
         prefix,
         /// Type constructors and explicit error unions (`?T`, `*T`, `[]T`, `[N]T`,
-        /// `E!T`). Borrowed type emitters use this conservatively: e.g. a function
-        /// type's return type must not consume a following member access or call.
+        /// `E!T`, anonymous `Container`, and `FunctionDeclaration` types). Borrowed
+        /// type emitters use this conservatively so a function type's return type
+        /// does not consume a following member access or call.
         type_prefix,
-        /// Calls, member access, indexing, slicing, dereference, and optional
-        /// unwrap, such as `read()[0].value.*.?`.
+        /// Calls and postfix operations (`.postfix`: member access, indexing,
+        /// slicing, dereference, and optional unwrap), such as `read()[0].value.*.?`.
         suffix,
-        /// Literals, identifiers, inferred initializers, builtins, and grouped expressions.
+        /// Literals (including `\\` multiline strings, `error.Name`, `unreachable`),
+        /// identifiers, inferred `.{ ... }` initializers, `error{...}`, builtins,
+        /// grouped expressions, labeled blocks, and `switch` expressions.
         primary,
 
         /// Weakest expression precedence, used as the top-level and grouped floor.
@@ -1354,52 +1301,23 @@ pub const Expression = union(enum) {
             .binary => |operation| operation.operator.precedence(),
             .@"catch" => .bitwise,
             .unary => .prefix,
-            .optional_type,
-            .array_type,
-            .pointer_type,
-            .error_union_type,
-            .container,
-            .function_type,
-            .type_description,
-            => .type_prefix,
-            .field_access, .array_access, .slice, .deref, .unwrap_optional, .call => .suffix,
+            .optional_type, .array_type, .pointer_type, .error_union_type => .type_prefix,
+            .container, .function_type, .type_description => .type_prefix,
+            .postfix, .call => .suffix,
             .block => |body| if (body.label != null) .primary else .initializer,
-            inline .struct_init, .array_init => |init_expr| if (init_expr.type_expression != null)
+            .initializer => |init_expr| if (init_expr.type_expression != null)
                 .initializer
             else
                 .primary,
-            .identifier,
-            .enum_literal,
-            .integer_literal,
-            .string_literal,
-            .char_literal,
-            .multiline_string_literal,
-            .error_value,
-            .unreachable_literal,
-            .error_set_type,
-            .builtin_call,
-            .grouped,
-            .@"switch",
-            => .primary,
+            .identifier, .enum_literal, .integer_literal, .string_literal => .primary,
+            .grouped, .multiline_string_literal, .error_value, .unreachable_literal => .primary,
+            .char_literal, .error_set_type, .builtin_call, .@"switch" => .primary,
         };
     }
 
-    /// Select a fixed struct_init/array_init layout and its optional comma variant.
-    fn initializerTag(
-        comptime kind: std.meta.Tag(Expression),
-        comptime suffix: []const u8,
-        trailing: bool,
-    ) Ast.Node.Tag {
-        const tag_name = @tagName(kind) ++ suffix;
-        return if (trailing)
-            @field(Ast.Node.Tag, tag_name ++ "_comma")
-        else
-            @field(Ast.Node.Tag, tag_name);
-    }
-
-    /// Report whether `expression` ends in an unparenthesized greedy control-flow
-    /// form (`if`, `comptime`, `return`, `break`, `continue`) that would consume
-    /// a following binary operator if not grouped on the left.
+    // Report whether `expression` ends in an unparenthesized greedy control-flow
+    // form (`if`, `comptime`, `return`, `break`, `continue`) that would consume
+    // a following binary operator if not grouped on the left.
     fn endsWithControlFlow(expression: Expression) bool {
         return switch (expression) {
             .@"if", .@"comptime", .@"return", .@"break", .@"continue" => true,
@@ -1414,18 +1332,17 @@ pub const Expression = union(enum) {
         };
     }
 
-    /// Report whether the left operand of a binary/unwrap operator needs grouping.
+    // Report whether the left operand of a binary/unwrap operator needs grouping.
     fn binaryLeftNeedsParens(parent: Expression, left: Expression) bool {
-        const parent_tier = parent.precedence();
+        const tier = parent.precedence();
         const left_tier = left.precedence();
-        const same_bitwise_op = switch (parent) {
+        const same_bitwise = switch (parent) {
             .binary => |bin_op| left == .binary and left.binary.operator == bin_op.operator,
-            else => @as(std.meta.Tag(Expression), left) == @as(std.meta.Tag(Expression), parent),
+            else => left == .@"catch",
         };
-        const group_same_left = parent_tier == .comparison or
-            (parent_tier == .bitwise and !same_bitwise_op);
-        return left_tier.below(parent_tier) or
-            (left_tier == parent_tier and group_same_left) or
+        const group_same = tier == .comparison or (tier == .bitwise and !same_bitwise);
+        return left_tier.below(tier) or
+            (left_tier == tier and group_same) or
             left.endsWithControlFlow();
     }
 };

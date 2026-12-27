@@ -19,28 +19,25 @@
 
 const std = @import("std");
 const zast = @import("zast");
-const printDeclaration = @import("support.zig").printDeclaration;
+const printDeclarations = @import("support.zig").printDeclarations;
 
 pub fn main(init: std.process.Init) !void {
     // Child descriptions stay in scope until every alias has been emitted.
     const byte_type: zast.Expression = .{ .identifier = "u8" };
     const length: zast.Expression = .{ .integer_literal = "4" };
     const zero: zast.Expression = .{ .integer_literal = "0" };
-    const alignment: zast.Expression = .{ .integer_literal = "1" };
     const terminated_buffer: zast.Expression = .{ .array_type = .{
         .length = &length,
         .child_type = &byte_type,
         .sentinel = &zero,
     } };
-    const text: zast.Expression = .{ .pointer_type = .{
+    const text: zast.Expression = .{ .pointer_type = &.{
         .kind = .{ .slice = &zero },
         .child_type = &byte_type,
         .is_const = true,
     } };
     const failures: zast.Expression = .{ .error_set_type = &.{ "Invalid", "Missing" } };
-    // Refer to the named alias, or embed the error set itself below.
-    const failure_type: zast.Expression = .{ .identifier = "Failure" };
-    const buffer_pointer: zast.Expression = .{ .pointer_type = .{
+    const buffer_pointer: zast.Expression = .{ .pointer_type = &.{
         .child_type = &terminated_buffer,
         .is_const = true,
     } };
@@ -51,33 +48,34 @@ pub fn main(init: std.process.Init) !void {
             .child_type = &byte_type,
         } } },
         .{ .name = "TerminatedBuffer", .value = terminated_buffer },
-        .{ .name = "ManyBytes", .value = .{ .pointer_type = .{
+        .{ .name = "ManyBytes", .value = .{ .pointer_type = &.{
             .child_type = &byte_type,
             .kind = .{ .many = null },
         } } },
-        .{ .name = "TerminatedBytes", .value = .{ .pointer_type = .{
+        .{ .name = "TerminatedBytes", .value = .{ .pointer_type = &.{
             .child_type = &byte_type,
             .kind = .{ .many = &zero },
             .is_const = true,
         } } },
         // C pointers already allow zero; do not set is_allowzero here.
-        .{ .name = "CBytes", .value = .{ .pointer_type = .{
+        .{ .name = "CBytes", .value = .{ .pointer_type = &.{
             .child_type = &byte_type,
             .kind = .c,
         } } },
-        .{ .name = "QualifiedBytes", .value = .{ .pointer_type = .{
+        .{ .name = "QualifiedBytes", .value = .{ .pointer_type = &.{
             .child_type = &byte_type,
             .kind = .{ .many = null },
             .is_allowzero = true,
-            .alignment = &alignment,
+            .alignment = &.{ .integer_literal = "1" },
             .is_const = true,
             .is_volatile = true,
         } } },
         .{ .name = "Text", .value = text },
         .{ .name = "Failure", .value = failures },
         .{ .name = "NoFailure", .value = .{ .error_set_type = &.{} } },
+        // Refer to the named alias, or embed the error set itself below.
         .{ .name = "ReadResult", .value = .{ .error_union_type = .{
-            .error_set = &failure_type,
+            .error_set = &.{ .identifier = "Failure" },
             .payload_type = &text,
         } } },
         .{ .name = "InlineResult", .value = .{ .error_union_type = .{
@@ -86,8 +84,5 @@ pub fn main(init: std.process.Init) !void {
         } } },
         .{ .name = "MaybeBuffer", .value = .{ .optional_type = &buffer_pointer } },
     };
-    for (aliases) |alias| {
-        const declaration: zast.Declaration = .{ .value = alias.value };
-        try printDeclaration(init, declaration, alias.name, .public);
-    }
+    try printDeclarations(init, &aliases);
 }
