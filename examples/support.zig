@@ -47,9 +47,9 @@ pub fn printDeclarations(init: std.process.Init, entries: anytype) !void {
             zast.Declaration{ .value = entry.value };
         try context.emitChecked(allocator, desc, entry.name, vis);
     }
-    var owned = try context.finishOwned(allocator);
-    defer owned.deinit(allocator);
-    try printOwned(init, &owned);
+    const rendered = try context.finishRenderAlloc(allocator);
+    defer allocator.free(rendered);
+    try std.Io.File.stdout().writeStreamingAll(init.io, rendered);
 }
 
 /// Print a declaration and release all temporary AST storage.

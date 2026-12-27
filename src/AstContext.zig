@@ -26,6 +26,10 @@
 //! - `emitChild` emits child nodes without root registration: container/local
 //!   members (`.member`), anonymous type expressions (`.type_expr`), and
 //!   expressions, blocks, statements, fields, tests, or control flow (`.node`).
+//! - `emitComment` appends checked `//` line comments without mutating
+//!   `source` directly, validating line bytes and lifecycle bounds first.
+//! - `finishRenderAlloc` finalizes, validates AST invariants, renders formatted
+//!   Zig source, and releases the intermediate `OwnedAst` in one call.
 //! - `emitter(allocator)` returns a stack-local `Emitter` cursor exposing all
 //!   low-level buffer operations (`addNode`, `token`, `syntax`, `syntaxList`,
 //!   `addExtra`, `addExtraStruct`, `addNodeWithExtra`, `addDeclaration`,
@@ -575,6 +579,59 @@ fn recordDiagnostic(
     slot.* = try Validation.Diagnostic.initOwned(allocator, code, owned_path, detail);
 }
 
+/// Append one or more checked `//` line comments to `source` without creating tokens.
+///
+/// Splits `text` on `'\n'`, emitting `// <line>\n` for non-empty lines and `//\n` for
+/// empty lines. Inserts a separating `'\n'` first when `source` is non-empty and does not
+/// already end with `'\n'`. Because non-empty lines always include a space after `//`,
+/// lines starting with `/` or `!` stay ordinary comments rather than doc comments.
+///
+/// ### Preconditions and errors
+///
+/// Validates lifecycle state (`ensureTokenWritable`), Zig line-text byte rules
+/// (`descriptor_check.docComment`), and `max_source_bytes` capacity before mutating
+/// `source`. Returns `error.InvalidLifecycle`, `error.InvalidLiteral`,
+/// `error.IndexOverflow`, or `error.OutOfMemory`, leaving `source` untouched on error.
+///
+/// ### Example
+///
+/// With `var context = try AstContext.init(allocator);`:
+///
+/// ```zig
+/// try context.emitComment(allocator, "Generated file. Do not edit.");
+/// ```
+///
+/// ### Expected result
+///
+/// Appends `// Generated file. Do not edit.\n` to `context.source`.
+pub fn emitComment(
+    context: *Self,
+    allocator: Allocator,
+    text: []const u8,
+) (ResultError || errors.LiteralError)!void {
+    try context.ensureTokenWritable();
+    try descriptor_check.docComment(text);
+    const src = &context.source;
+    const src_len = src.items.len;
+    const need_nl = src_len != 0 and src.items[src_len - 1] != '\n';
+    var end = try checkedEnd(src_len, @intFromBool(need_nl), max_source_bytes);
+    var count_lines = std.mem.splitScalar(u8, text, '\n');
+    while (count_lines.next()) |line| {
+        end = try checkedEnd(end, if (line.len == 0) 2 else 3, max_source_bytes);
+        end = try checkedEnd(end, line.len, max_source_bytes);
+        end = try checkedEnd(end, 1, max_source_bytes);
+    }
+    _ = try checkedEnd(end, 1, max_source_bytes);
+    try src.ensureUnusedCapacity(allocator, @as(usize, end) - src_len);
+    if (need_nl) src.appendAssumeCapacity('\n');
+    var write_lines = std.mem.splitScalar(u8, text, '\n');
+    while (write_lines.next()) |line| {
+        src.appendSliceAssumeCapacity(if (line.len == 0) "//" else "// ");
+        src.appendSliceAssumeCapacity(line);
+        src.appendAssumeCapacity('\n');
+    }
+}
+
 /// Connect root declarations, append `.eof`, and transfer storage into `OwnedAst`.
 ///
 /// ### Preconditions and errors
@@ -626,6 +683,33 @@ pub fn finishOwned(context: *Self, allocator: Allocator) ResultError!OwnedAst {
         },
         .source = source,
     };
+}
+
+/// Finalize this context via `finishOwned`, format to newly allocated Zig source,
+/// and release the intermediate `OwnedAst`.
+///
+/// Enforces the same readiness checks, AST invariant checks, error set, and
+/// `.finalized`/`.failed` state transitions as `finishOwned`. The caller owns
+/// the returned slice (free with `allocator`) and must still call
+/// `context.deinit(allocator)` on both success and failure.
+///
+/// ### Example
+///
+/// With `Declaration = @import("zast").Declaration` and `var context = try AstContext.init(allocator);`:
+///
+/// ```zig
+/// try context.emitChecked(allocator, Declaration{ .value = .{ .integer_literal = "42" } }, "answer", .public);
+/// const rendered = try context.finishRenderAlloc(allocator);
+/// defer allocator.free(rendered);
+/// ```
+///
+/// ### Expected result
+///
+/// `rendered` equals `"pub const answer = 42;\n"`.
+pub fn finishRenderAlloc(context: *Self, allocator: Allocator) ResultError![]u8 {
+    var owned = try context.finishOwned(allocator);
+    defer owned.deinit(allocator);
+    return owned.renderAlloc(allocator);
 }
 
 /// Connect root declarations, append `.eof`, and transfer storage into `std.zig.Ast`.

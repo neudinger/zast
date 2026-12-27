@@ -489,3 +489,46 @@ test "AstContext emitRoot, emitChild, and finish emit values and pointers with c
         try testing.expectEqual(@as(usize, 0), ctx.declarations.items.len);
     }
 }
+
+fn commentAndRenderScenario(alloc: Allocator) !void {
+    var ctx = try AstContext.init(alloc);
+    defer ctx.deinit(alloc);
+    try ctx.emitComment(alloc, "Header line 1\n\n/ stays plain");
+    try ctx.emitRoot(alloc, .doc, "File doc.", .{});
+    try ctx.emitChecked(alloc, zast.Declaration{ .value = dsl.one }, "first", .public);
+    try ctx.emitComment(alloc, "! also plain");
+    try ctx.emitChecked(alloc, zast.Declaration{ .value = dsl.two }, "second", .public);
+    try ctx.emitComment(alloc, "Trailing note.");
+    const rendered = try ctx.finishRenderAlloc(alloc);
+    defer alloc.free(rendered);
+    try testing.expectEqualStrings(
+        \\// Header line 1
+        \\//
+        \\// / stays plain
+        \\//! File doc.
+        \\pub const first = 1;
+        \\// ! also plain
+        \\pub const second = 2;
+        \\// Trailing note.
+        \\
+    , rendered);
+}
+
+test "AstContext emitComment and finishRenderAlloc validate inputs, lifecycle, and OOM" {
+    const alloc = testing.allocator;
+    try commentAndRenderScenario(alloc);
+    try helpers.checkAllocationFailures(commentAndRenderScenario, .{});
+
+    var ctx = try AstContext.init(alloc);
+    defer ctx.deinit(alloc);
+    for ([_][]const u8{ "bad\rline", "bad\tline", "bad\x00line", "bad\x7fline" }) |invalid| {
+        try testing.expectError(error.InvalidLiteral, ctx.emitComment(alloc, invalid));
+        try helpers.expectUntouchedContext(&ctx);
+    }
+    const rendered = try ctx.finishRenderAlloc(alloc);
+    defer alloc.free(rendered);
+    try testing.expectEqualStrings("", rendered);
+    try testing.expectEqual(AstContext.LifecycleState.finalized, ctx.state);
+    try testing.expectError(error.InvalidLifecycle, ctx.emitComment(alloc, "after finish"));
+    try testing.expectError(error.InvalidLifecycle, ctx.finishRenderAlloc(alloc));
+}
