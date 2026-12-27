@@ -1308,10 +1308,11 @@ fn scopedBuildersScenario(alloc: Allocator) !void {
     try method_body.ret(acc);
 
     const self_ptr = try bld.ptr(Expr.ident("Reading"), .{ .is_const = true });
+    const raw_stmts_ptr = method_body.statements().ptr;
     try reading.pubMethod("scaled", &.{
         try bld.param("self", self_ptr, .{}),
         try bld.param("factor", Expr.ident("u32"), .{}),
-    }, Expr.ident("u32"), method_body.statements(), .{});
+    }, Expr.ident("u32"), &method_body, .{});
     try reading.method("noop", &.{}, null, &.{}, .{});
     try reading.addMember(.{ .@"test" = .{ .name = .{ .string = "\"smoke\"" } } });
 
@@ -1326,9 +1327,14 @@ fn scopedBuildersScenario(alloc: Allocator) !void {
     try payload.field("none", null, null, .{});
     try payload.field("count", Expr.ident("u32"), null, .{});
 
+    const raw_members_ptr = reading.members.items.ptr;
+    const reading_final = try reading.finish();
+    const scaled_stmts = reading_final.members[4].function.declaration.body.statements;
+    try testing.expectEqual(raw_stmts_ptr, scaled_stmts.ptr);
+    try testing.expectEqual(raw_members_ptr, reading_final.members.ptr);
     var ctx = try AstContext.init(alloc);
     defer ctx.deinit(alloc);
-    try ctx.emitChecked(alloc, try reading.finish(), "Reading", .public);
+    try ctx.emitChecked(alloc, reading_final, "Reading", .public);
     try ctx.emitChecked(alloc, try status.finish(), "Status", .public);
     try ctx.emitChecked(alloc, try payload.finish(), "Payload", .public);
     const rendered = try ctx.finishRenderAlloc(alloc);

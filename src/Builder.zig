@@ -340,7 +340,7 @@ pub const ContainerBuilder = struct {
         raw_name: []const u8,
         params: []const FunctionDeclaration.Parameter,
         return_type: anytype,
-        statements: []const Block.Statement,
+        statements: anytype,
         options: FuncOptions,
     ) (BuildError || errors.DescriptorError)!void {
         const name = try self.builder.escape(raw_name);
@@ -359,7 +359,7 @@ pub const ContainerBuilder = struct {
         raw_name: []const u8,
         params: []const FunctionDeclaration.Parameter,
         return_type: anytype,
-        statements: []const Block.Statement,
+        statements: anytype,
         options: FuncOptions,
     ) (BuildError || errors.DescriptorError)!void {
         return self.addMethod(.public, raw_name, params, return_type, statements, options);
@@ -371,7 +371,7 @@ pub const ContainerBuilder = struct {
         raw_name: []const u8,
         params: []const FunctionDeclaration.Parameter,
         return_type: anytype,
-        statements: []const Block.Statement,
+        statements: anytype,
         options: FuncOptions,
     ) (BuildError || errors.DescriptorError)!void {
         return self.addMethod(.private, raw_name, params, return_type, statements, options);
@@ -386,10 +386,11 @@ pub const ContainerBuilder = struct {
 
     /// Finalize, validate, and arena-box the accumulated `Container`.
     pub fn finish(self: *const ContainerBuilder) BuildError!*const Container {
+        const tracked = try self.builder.track(@as([]const Container.Member, self.members.items));
         return self.builder.create(Container, .{
             .doc_comment = self.doc_comment,
             .kind = self.kind,
-            .members = self.members.items,
+            .members = tracked,
         });
     }
 };
@@ -951,12 +952,26 @@ pub fn stmtReturn(self: *Self, value: anytype) BuildError!Block.Statement {
     return .{ .expression = .{ .@"return" = try self.toOptExprPtr(value) } };
 }
 
-/// Normalize a `ControlFlow.Body`, `Block`, `Block.Statement`, or statement list/tuple into a
-/// `ControlFlow.Body`.
+fn isBlockBuilder(comptime TargetType: type) bool {
+    return TargetType == BlockBuilder or
+        TargetType == *BlockBuilder or
+        TargetType == *const BlockBuilder;
+}
+
+/// Normalize a `ControlFlow.Body`, `Block`, `BlockBuilder` (value or pointer),
+/// `Block.Statement`, or statement list/tuple into a `ControlFlow.Body`.
 pub fn body(self: *Self, value: anytype) BuildError!ControlFlow.Body {
     const ValType = @TypeOf(value);
     if (ValType == ControlFlow.Body) return self.cloneAs(ControlFlow.Body, value);
     if (ValType == Block) return .{ .block = try self.cloneAs(Block, value) };
+    if (comptime isBlockBuilder(ValType)) {
+        const blk = value.finish();
+        if (blk.label) |lbl| try check.validateNameRole(.binding, lbl);
+        return .{ .block = .{
+            .label = if (blk.label) |lbl| try self.dupeOwned(lbl) else null,
+            .statements = try self.track(blk.statements),
+        } };
+    }
     if (ValType == Block.Statement)
         return .{ .statement = try self.create(Block.Statement, value) };
     return .{ .block = .{ .statements = try self.toOwnedSlice(Block.Statement, value) } };
@@ -981,15 +996,23 @@ pub fn param(
 
 /// Allocate a named `FunctionDeclaration` after pre-checking `options` and `statements`.
 ///
-/// Pass `null` for `return_type` to default to `void`. Validates `doc_comment`, `extern`
-/// library spelling, and `functionHeader` before cloning into the arena.
+/// Pass `null` for `return_type` to default to `void`. `statements` accepts
+/// `[]const Block.Statement`, `BlockBuilder`, `*const BlockBuilder`, or a statement tuple.
+/// Validates `doc_comment`, `extern` library spelling, and `functionHeader` before cloning.
 pub fn func(
     self: *Self,
     params: []const FunctionDeclaration.Parameter,
     return_type: anytype,
-    statements: []const Block.Statement,
+    statements: anytype,
     options: FuncOptions,
 ) (BuildError || errors.DescriptorError)!*const FunctionDeclaration {
+    const StmtsType = @TypeOf(statements);
+    const is_blk_builder = comptime isBlockBuilder(StmtsType);
+    const raw_stmts: []const Block.Statement = if (is_blk_builder)
+        statements.statements()
+    else
+        statements;
+    const blk_label: ?[]const u8 = if (is_blk_builder) statements.label else null;
     try check.docComment(options.doc_comment);
     try check.externLibrary(options.modifier);
     const probe: FunctionDeclaration = .{
@@ -1000,9 +1023,10 @@ pub fn func(
         .@"linksection" = if (options.@"linksection") |expr_ptr| expr_ptr.* else null,
         .calling_convention = if (options.calling_convention) |expr_ptr| expr_ptr.* else null,
         .inferred_error_set = options.inferred_error_set,
-        .body = .{ .statements = statements },
+        .body = .{ .label = blk_label, .statements = raw_stmts },
     };
     try check.functionHeader(&probe, true, check.fast_sink);
+    const final_stmts = if (is_blk_builder) try self.track(raw_stmts) else raw_stmts;
     return self.create(FunctionDeclaration, .{
         .doc_comment = options.doc_comment,
         .modifier = options.modifier,
@@ -1014,7 +1038,7 @@ pub fn func(
         .calling_convention = probe.calling_convention,
         .inferred_error_set = options.inferred_error_set,
         .return_type = (try self.toOptExpr(return_type)) orelse Expression.ident("void"),
-        .body = .{ .statements = statements },
+        .body = .{ .label = blk_label, .statements = final_stmts },
     });
 }
 
