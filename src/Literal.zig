@@ -142,9 +142,10 @@ pub fn float(allocator: Allocator, value: anytype) LitError!Expression {
         .float => false,
         else => @compileError("expected float, found " ++ @typeName(ValueType)),
     };
-    if (!is_comptime and !std.math.isFinite(value)) return error.InvalidLiteral;
-    const is_neg = if (is_comptime) value < 0 else std.math.signbit(value);
-    const mag = if (is_neg) -value else value;
+    const concrete = if (is_comptime) @as(f128, value) else value;
+    if (!is_comptime and !std.math.isFinite(concrete)) return error.InvalidLiteral;
+    const is_neg = std.math.signbit(concrete);
+    const mag = if (is_neg) -concrete else concrete;
     var buf: [64]u8 = undefined;
     const text = std.fmt.float.render(&buf, mag, .{ .mode = .decimal }) catch
         (std.fmt.float.render(&buf, mag, .{ .mode = .scientific }) catch unreachable);

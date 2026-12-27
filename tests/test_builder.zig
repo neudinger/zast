@@ -1402,6 +1402,10 @@ test "Builder.typeOf reflects concrete Zig types with parser and AstGen parity" 
             *const fn (noalias *u32, ...) callconv(.c) void,
             "pub const T = *const fn (noalias *u32, ...) callconv(.c) void;",
         },
+        .{
+            *const fn (u32) callconv(.@"inline") u32,
+            "pub const T = *const fn (u32) callconv(.@\"inline\") u32;",
+        },
     };
     inline for (cases) |case| {
         const ty = try bld.typeOf(case[0]);
@@ -1500,6 +1504,105 @@ test "Builder combinators normalize operands, build types/calls/inits, and valid
         .{ .modifier = .{ .@"extern" = null } },
     ));
     try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
+}
+
+test "Builder edge cases: comptime -0.0, cross-builder blocks, tuples, labels, fold, mut ptr" {
+    const alloc = testing.allocator;
+
+    // BUG-N1: comptime_float -0.0 produces valid unary negation.
+    {
+        var bld = Builder.init(alloc);
+        defer bld.deinit();
+        const neg_zero = try bld.float(-0.0);
+        try helpers.expectRenderedNamed(
+            Declaration{ .value = neg_zero.* },
+            "neg_zero",
+            .public,
+            "pub const neg_zero = -0.0;",
+        );
+    }
+
+    // BUG-N2: foreign BlockBuilder is deep-cloned rather than aliased across builders.
+    {
+        var owner_a = Builder.init(alloc);
+        var owner_b = Builder.init(alloc);
+        defer owner_b.deinit();
+
+        var blk_a = owner_a.blockBuilder(null);
+        try blk_a.ret(42);
+        const fn_b = try owner_b.func(&.{}, Expression.ident("u32"), &blk_a, .{});
+        const body_b = try owner_b.body(&blk_a);
+        try testing.expect(fn_b.body.statements.ptr != blk_a.statements().ptr);
+        try testing.expect(body_b.block.statements.ptr != blk_a.statements().ptr);
+        owner_a.deinit();
+        try helpers.expectRenderedNamed(
+            fn_b,
+            "detached",
+            .public,
+            "pub fn detached() u32 {\n    return 42;\n}",
+        );
+    }
+
+    // BUG-N4: statement tuples work in Builder.func and fail-closed on extern with 0 allocs.
+    {
+        var bld = Builder.init(alloc);
+        defer bld.deinit();
+        const ret_one = try bld.stmtReturn(1);
+        const fn_tuple = try bld.func(&.{}, Expression.ident("u32"), .{ret_one}, .{});
+        try helpers.expectRenderedNamed(
+            fn_tuple,
+            "fromTuple",
+            .public,
+            "pub fn fromTuple() u32 {\n    return 1;\n}",
+        );
+        var zero_alloc = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        var fail_bld = Builder.init(zero_alloc.allocator());
+        defer fail_bld.deinit();
+        try testing.expectError(error.UnexpectedFunctionBody, fail_bld.func(
+            &.{},
+            null,
+            .{ret_one},
+            .{ .modifier = .{ .@"extern" = null } },
+        ));
+        try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
+    }
+
+    // BUG-N5: BlockBuilder.finish clones/validates label; ContainerBuilder.finish checks doc first.
+    {
+        var bld = Builder.init(alloc);
+        defer bld.deinit();
+        var label_buf = "orig_blk".*;
+        var blk = bld.blockBuilder(&label_buf);
+        const finished = try blk.finish();
+        @memcpy(&label_buf, "mutated!");
+        try testing.expectEqualStrings("orig_blk", finished.label.?);
+
+        var bad_blk = bld.blockBuilder("bad label");
+        try testing.expectError(error.InvalidIdentifier, bad_blk.finish());
+        try testing.expectError(error.InvalidIdentifier, bad_blk.body());
+
+        var bad_struct = bld.structBuilder(.{ .doc_comment = "bad\tdoc" });
+        try bad_struct.field("item", Expression.ident("u32"), null, .{});
+        const before_owned = bld.owned_ptrs.count();
+        try testing.expectError(error.InvalidLiteral, bad_struct.finish());
+        try testing.expectEqual(before_owned, bld.owned_ptrs.count());
+    }
+
+    // BUG-N6 & BUG-N7: foldBinary preserves owned pointer identity and toExprPtr accepts *Expression.
+    {
+        var bld = Builder.init(alloc);
+        defer bld.deinit();
+        const sym = try bld.ident("val");
+        try testing.expectEqual(sym, try bld.foldBinary(.add, .{sym}));
+        var mut_expr: Expression = Expression.ident("mutable");
+        const sum = try bld.binary(.add, &mut_expr, 1);
+        try helpers.expectRenderedNamed(
+            Declaration{ .value = sum.* },
+            "sum",
+            .public,
+            "pub const sum = mutable + 1;",
+        );
+    }
 }
 
 test "Builder.float formats finite floats and tracks owned allocations" {

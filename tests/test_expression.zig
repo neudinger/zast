@@ -1792,6 +1792,7 @@ test "float_literal and Literal.float emit, validate, and preserve 40-byte Expre
     const mem = arena.allocator();
     const cases = .{
         .{ 0.0, "pub const value = 0.0;" },
+        .{ -0.0, "pub const value = -0.0;" },
         .{ @as(f64, -0.0), "pub const value = -0.0;" },
         .{ @as(f16, 2.0), "pub const value = 2.0;" },
         .{ @as(f32, -0.25), "pub const value = -0.25;" },

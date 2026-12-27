@@ -132,6 +132,11 @@ const specs = [_]struct { struct { Sig, []const u8 }, []const u8, []const u8 }{
         "foldBinary requires at least one operand",
     },
     .{
+        .{ .builder, "builder_fold_binary_empty_array" },
+        "const none = [0]zast.Expression{};\n    _ = try builder.foldBinary(.add, none);",
+        "foldBinary requires at least one operand",
+    },
+    .{
         .{ .builder, "builder_type_of_named_struct" },
         "const Local = struct { value: u32 };\n    _ = try builder.typeOf(Local);",
         "Builder.typeOf does not support type: builder_type_of_named_struct.check.Local",
@@ -140,6 +145,21 @@ const specs = [_]struct { struct { Sig, []const u8 }, []const u8, []const u8 }{
         .{ .builder, "builder_type_of_comptime_int" },
         "_ = try builder.typeOf(comptime_int);",
         "Builder.typeOf does not support type: comptime_int",
+    },
+    .{
+        .{ .builder, "builder_type_of_generic_comptime_fn" },
+        "_ = try builder.typeOf(fn (comptime u32) void);",
+        "Builder.typeOf does not support generic function types",
+    },
+    .{
+        .{ .builder, "builder_type_of_generic_anytype_fn" },
+        "_ = try builder.typeOf(fn (anytype) void);",
+        "Builder.typeOf does not support generic function types",
+    },
+    .{
+        .{ .builder, "builder_type_of_bit_range_ptr" },
+        "_ = try builder.typeOf(*align(4:0:1) const u1);",
+        "Builder.typeOf does not support packed bit-range pointers: *align(4:0:1) const u1",
     },
 };
 

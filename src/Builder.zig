@@ -172,8 +172,9 @@ pub const BlockBuilder = struct {
         value: anytype,
     ) BuildError!*const Expression {
         const decl_stmt = try self.builder.stmtDeclRaw(kind, escaped_name, type_expr, value);
+        const ident_ref = try self.builder.box(Expression{ .identifier = escaped_name });
         try self.list.append(self.builder.allocator(), decl_stmt);
-        return self.builder.identRaw(escaped_name);
+        return ident_ref;
     }
 
     /// Emit `const <escaped raw_name> = <value>;` and return `*const Expression` referencing it.
@@ -239,14 +240,20 @@ pub const BlockBuilder = struct {
         return self.list.items;
     }
 
-    /// Build a `Block` borrowing the accumulated arena-owned statements slice.
-    pub fn finish(self: *const BlockBuilder) Block {
-        return .{ .label = self.label, .statements = self.list.items };
+    /// Validate and clone any `label`, track accumulated statements in `builder`, and build
+    /// an arena-owned `Block`.
+    pub fn finish(self: *const BlockBuilder) BuildError!Block {
+        const label = if (self.label) |lbl| label_blk: {
+            try check.validateNameRole(.binding, lbl);
+            break :label_blk try self.builder.dupeOwned(lbl);
+        } else null;
+        const tracked = try self.builder.track(@as([]const Block.Statement, self.list.items));
+        return .{ .label = label, .statements = tracked };
     }
 
     /// Wrap `finish()` as a `ControlFlow.Body` (`.block`).
-    pub fn body(self: *const BlockBuilder) ControlFlow.Body {
-        return .{ .block = self.finish() };
+    pub fn body(self: *const BlockBuilder) BuildError!ControlFlow.Body {
+        return .{ .block = try self.finish() };
     }
 };
 
@@ -386,6 +393,7 @@ pub const ContainerBuilder = struct {
 
     /// Finalize, validate, and arena-box the accumulated `Container`.
     pub fn finish(self: *const ContainerBuilder) BuildError!*const Container {
+        try check.docComment(self.doc_comment);
         const tracked = try self.builder.track(@as([]const Container.Member, self.members.items));
         return self.builder.create(Container, .{
             .doc_comment = self.doc_comment,
@@ -611,17 +619,29 @@ pub fn make(self: *Self, comptime Target: type, desc: Target) BuildError!Target 
     return self.cloneAs(Target, desc);
 }
 
+fn escapeComptimeId(comptime raw: []const u8) []const u8 {
+    return comptime std.fmt.comptimePrint("{f}", .{std.zig.fmtId(raw)});
+}
+
+fn hasBitRangeAlign(comptime TargetType: type) bool {
+    const name = @typeName(TargetType);
+    const start = std.mem.find(u8, name, "align(") orelse return false;
+    const after = name[start + "align(".len ..];
+    const close = std.mem.findScalar(u8, after, ')') orelse return false;
+    return std.mem.findScalar(u8, after[0..close], ':') != null;
+}
+
 /// Reflect a concrete, portable Zig type `T` into a `zast` type `Expression`.
 ///
 /// Supports primitives (`void`, `bool`, `noreturn`, `type`, `anyopaque`, integers, floats),
 /// optionals, arrays (with sentinels), pointers and slices (`const`, `volatile`, `allowzero`,
 /// non-natural `align`, non-generic `addrspace`, sentinels, and `[*c]`), `anyerror` and
-/// explicit `error{ ... }` sets, error unions, and function types (`callconv`, `noalias`,
-/// `varargs`).
+/// explicit `error{ ... }` sets, error unions, and non-generic function types (`callconv`,
+/// `noalias`, `varargs`).
 ///
-/// Rejects named structs, enums, unions, custom opaques, `comptime_int`, and `comptime_float`
-/// at compile time via `@compileError` because their `@typeName` paths are not portable across
-/// generated files.
+/// Rejects named structs, enums, unions, custom opaques, `comptime_int`, `comptime_float`,
+/// generic function types, and packed bit-range pointers (`*align(N:bit:size) T`) at compile
+/// time via `@compileError`.
 pub fn typeOf(self: *Self, comptime TargetType: type) AllocError!*const Expression {
     if (comptime TargetType == anyopaque) return self.box(Expression.ident("anyopaque"));
     return switch (comptime @typeInfo(TargetType)) {
@@ -638,6 +658,11 @@ pub fn typeOf(self: *Self, comptime TargetType: type) AllocError!*const Expressi
             .child_type = try self.typeOf(info.child),
         } }),
         .pointer => |info| pointer_blk: {
+            if (comptime info.attrs.@"align" != null and hasBitRangeAlign(TargetType))
+                @compileError(
+                    "Builder.typeOf does not support packed bit-range pointers: " ++
+                        @typeName(TargetType),
+                );
             const sent = if (comptime info.sentinel_ptr != null)
                 try self.sentinelExpr(info.child, info.sentinel().?)
             else
@@ -654,7 +679,10 @@ pub fn typeOf(self: *Self, comptime TargetType: type) AllocError!*const Expressi
             else
                 null;
             const space_expr = if (comptime info.attrs.@"addrspace") |space|
-                if (space != .generic) try self.box(Expression.tag(@tagName(space))) else null
+                if (space != .generic)
+                    try self.box(Expression{ .enum_literal = escapeComptimeId(@tagName(space)) })
+                else
+                    null
             else
                 null;
             const spec: Expression.PointerType = .{
@@ -671,8 +699,7 @@ pub fn typeOf(self: *Self, comptime TargetType: type) AllocError!*const Expressi
         .error_set => |info| if (info.error_names) |names| err_blk: {
             const escaped: []const []const u8 = comptime esc_blk: {
                 var items: [names.len][]const u8 = undefined;
-                for (names, 0..) |name, idx|
-                    items[idx] = std.fmt.comptimePrint("{f}", .{std.zig.fmtId(name)});
+                for (names, 0..) |name, idx| items[idx] = escapeComptimeId(name);
                 const frozen = items;
                 break :esc_blk &frozen;
             };
@@ -682,7 +709,9 @@ pub fn typeOf(self: *Self, comptime TargetType: type) AllocError!*const Expressi
             .error_set = try self.typeOf(info.error_set),
             .payload_type = try self.typeOf(info.payload),
         } }),
-        .@"fn" => |info| fn_blk: {
+        .@"fn" => |info| func_blk: {
+            if (comptime info.is_generic)
+                @compileError("Builder.typeOf does not support generic function types");
             const ret_type = info.return_type orelse
                 @compileError("Builder.typeOf does not support generic function return types");
             const params = try self.allocator().alloc(
@@ -700,11 +729,11 @@ pub fn typeOf(self: *Self, comptime TargetType: type) AllocError!*const Expressi
                 };
             }
             _ = try self.track(@as([]const FunctionDeclaration.Parameter, params));
-            const cc_expr: ?Expression = comptime cc_blk: {
+            const cc_expr: ?Expression = comptime callconv_blk: {
                 const conv = info.attrs.@"callconv";
-                if (conv == .auto) break :cc_blk null;
+                if (conv == .auto) break :callconv_blk null;
                 if (std.meta.eql(conv, std.builtin.CallingConvention.c))
-                    break :cc_blk Expression.tag("c");
+                    break :callconv_blk Expression.tag("c");
                 const Payload = @TypeOf(@field(conv, @tagName(conv)));
                 const is_default = Payload == void or
                     (@typeInfo(Payload) == .@"struct" and
@@ -712,7 +741,7 @@ pub fn typeOf(self: *Self, comptime TargetType: type) AllocError!*const Expressi
                 if (!is_default) @compileError(
                     "Builder.typeOf unsupported calling convention: " ++ @tagName(conv),
                 );
-                break :cc_blk Expression.tag(@tagName(conv));
+                break :callconv_blk Expression{ .enum_literal = escapeComptimeId(@tagName(conv)) };
             };
             const fn_ptr = try self.box(FunctionDeclaration{
                 .parameters = params,
@@ -720,7 +749,7 @@ pub fn typeOf(self: *Self, comptime TargetType: type) AllocError!*const Expressi
                 .calling_convention = cc_expr,
                 .return_type = (try self.typeOf(ret_type)).*,
             });
-            break :fn_blk self.box(Expression{ .function_type = fn_ptr });
+            break :func_blk self.box(Expression{ .function_type = fn_ptr });
         },
         else => @compileError("Builder.typeOf does not support type: " ++ @typeName(TargetType)),
     };
@@ -854,23 +883,37 @@ pub fn path(self: *Self, segments: []const []const u8) BuildError!*const Express
 
 /// Left-fold one or more `operands` with `operator` (`((a op b) op c)`).
 ///
-/// Rejects an empty tuple at compile time and asserts a non-empty slice at runtime.
+/// Rejects an empty tuple or zero-length array at compile time and asserts a non-empty slice at
+/// runtime. A single operand returns its normalized pointer directly without re-boxing.
 pub fn foldBinary(
     self: *Self,
     operator: Expression.BinaryOperator,
     operands: anytype,
 ) BuildError!*const Expression {
-    const OpsType = @TypeOf(operands);
-    const info = @typeInfo(OpsType);
+    const info = @typeInfo(@TypeOf(operands));
     const raw = if (info == .pointer and info.pointer.size == .one) operands.* else operands;
-    if (comptime @typeInfo(@TypeOf(raw)) == .@"struct" and
-        @typeInfo(@TypeOf(raw)).@"struct".is_tuple and raw.len == 0)
+    const raw_info = @typeInfo(@TypeOf(raw));
+    const is_tuple = raw_info == .@"struct" and raw_info.@"struct".is_tuple;
+    const is_seq = raw_info == .array or (raw_info == .pointer and raw_info.pointer.size == .slice);
+    if (!is_tuple and !is_seq)
+        @compileError("Builder expects a tuple, array, or slice; found " ++
+            @typeName(@TypeOf(operands)));
+    if (comptime (is_tuple or raw_info == .array) and raw.len == 0)
         @compileError("foldBinary requires at least one operand");
-    const items = try self.toExprSlice(operands);
-    std.debug.assert(items.len != 0);
-    var acc = try self.box(items[0]);
-    for (items[1..]) |rhs| acc = try self.binaryPtr(operator, acc, try self.box(rhs));
-    return acc;
+    var acc: ?*const Expression = null;
+    if (is_tuple) {
+        inline for (raw) |item| {
+            const rhs = try self.toExprPtr(item);
+            acc = if (acc) |lhs| try self.binaryPtr(operator, lhs, rhs) else rhs;
+        }
+    } else {
+        std.debug.assert(raw.len != 0);
+        for (raw) |item| {
+            const rhs = try self.toExprPtr(item);
+            acc = if (acc) |lhs| try self.binaryPtr(operator, lhs, rhs) else rhs;
+        }
+    }
+    return acc.?;
 }
 
 /// Allocate a struct/union initializer (`[Type]{ .field = value, ... }`).
@@ -958,20 +1001,19 @@ fn isBlockBuilder(comptime TargetType: type) bool {
         TargetType == *const BlockBuilder;
 }
 
+fn blockFromBuilder(self: *Self, blk: anytype) BuildError!Block {
+    if (blk.builder == self) return blk.finish();
+    return self.cloneAs(Block, .{ .label = blk.label, .statements = blk.statements() });
+}
+
 /// Normalize a `ControlFlow.Body`, `Block`, `BlockBuilder` (value or pointer),
 /// `Block.Statement`, or statement list/tuple into a `ControlFlow.Body`.
 pub fn body(self: *Self, value: anytype) BuildError!ControlFlow.Body {
     const ValType = @TypeOf(value);
     if (ValType == ControlFlow.Body) return self.cloneAs(ControlFlow.Body, value);
     if (ValType == Block) return .{ .block = try self.cloneAs(Block, value) };
-    if (comptime isBlockBuilder(ValType)) {
-        const blk = value.finish();
-        if (blk.label) |lbl| try check.validateNameRole(.binding, lbl);
-        return .{ .block = .{
-            .label = if (blk.label) |lbl| try self.dupeOwned(lbl) else null,
-            .statements = try self.track(blk.statements),
-        } };
-    }
+    if (comptime isBlockBuilder(ValType))
+        return .{ .block = try self.blockFromBuilder(value) };
     if (ValType == Block.Statement)
         return .{ .statement = try self.create(Block.Statement, value) };
     return .{ .block = .{ .statements = try self.toOwnedSlice(Block.Statement, value) } };
@@ -987,8 +1029,8 @@ pub fn param(
     options: ParamOptions,
 ) BuildError!FunctionDeclaration.Parameter {
     const name = if (raw_name) |raw| try self.escapeCapture(raw) else null;
-    const spec: FunctionDeclaration.TypeSpec = if (try self.toOptExpr(type_expr)) |ty|
-        .{ .explicit = ty }
+    const spec: FunctionDeclaration.TypeSpec = if (try self.toOptExpr(type_expr)) |expr_val|
+        .{ .explicit = expr_val }
     else
         .@"anytype";
     return .{ .name = name, .qualifier = options.qualifier, .type_spec = spec };
@@ -997,7 +1039,7 @@ pub fn param(
 /// Allocate a named `FunctionDeclaration` after pre-checking `options` and `statements`.
 ///
 /// Pass `null` for `return_type` to default to `void`. `statements` accepts
-/// `[]const Block.Statement`, `BlockBuilder`, `*const BlockBuilder`, or a statement tuple.
+/// `[]const Block.Statement`, `BlockBuilder` (value or pointer), or a statement tuple/array.
 /// Validates `doc_comment`, `extern` library spelling, and `functionHeader` before cloning.
 pub fn func(
     self: *Self,
@@ -1008,13 +1050,17 @@ pub fn func(
 ) (BuildError || errors.DescriptorError)!*const FunctionDeclaration {
     const StmtsType = @TypeOf(statements);
     const is_blk_builder = comptime isBlockBuilder(StmtsType);
-    const raw_stmts: []const Block.Statement = if (is_blk_builder)
-        statements.statements()
-    else
-        statements;
-    const blk_label: ?[]const u8 = if (is_blk_builder) statements.label else null;
+    const has_stmts, const blk_label: ?[]const u8 = if (is_blk_builder)
+        .{ statements.statements().len != 0, statements.label }
+    else seq_blk: {
+        const info = @typeInfo(StmtsType);
+        const is_ptr = info == .pointer and info.pointer.size == .one;
+        const raw = if (is_ptr) statements.* else statements;
+        break :seq_blk .{ raw.len != 0, null };
+    };
     try check.docComment(options.doc_comment);
     try check.externLibrary(options.modifier);
+    const sentinel_stmt: [1]Block.Statement = .{.{ .expression = Expression.ident("void") }};
     const probe: FunctionDeclaration = .{
         .doc_comment = options.doc_comment,
         .modifier = options.modifier,
@@ -1023,10 +1069,13 @@ pub fn func(
         .@"linksection" = if (options.@"linksection") |expr_ptr| expr_ptr.* else null,
         .calling_convention = if (options.calling_convention) |expr_ptr| expr_ptr.* else null,
         .inferred_error_set = options.inferred_error_set,
-        .body = .{ .label = blk_label, .statements = raw_stmts },
+        .body = .{ .label = blk_label, .statements = if (has_stmts) &sentinel_stmt else &.{} },
     };
     try check.functionHeader(&probe, true, check.fast_sink);
-    const final_stmts = if (is_blk_builder) try self.track(raw_stmts) else raw_stmts;
+    const final_body = if (is_blk_builder)
+        try self.blockFromBuilder(statements)
+    else
+        Block{ .statements = try self.toOwnedSlice(Block.Statement, statements) };
     return self.create(FunctionDeclaration, .{
         .doc_comment = options.doc_comment,
         .modifier = options.modifier,
@@ -1038,7 +1087,7 @@ pub fn func(
         .calling_convention = probe.calling_convention,
         .inferred_error_set = options.inferred_error_set,
         .return_type = (try self.toOptExpr(return_type)) orelse Expression.ident("void"),
-        .body = .{ .label = blk_label, .statements = final_stmts },
+        .body = final_body,
     });
 }
 
@@ -1089,7 +1138,8 @@ fn assignStmt(
 
 fn toExprPtr(self: *Self, operand: anytype) BuildError!*const Expression {
     const OperandType = @TypeOf(operand);
-    if (OperandType == *const Expression) return self.cloneAs(*const Expression, operand);
+    if (OperandType == *const Expression or OperandType == *Expression)
+        return self.cloneAs(*const Expression, operand);
     if (OperandType == Expression) return self.box(try self.cloneAs(Expression, operand));
     if (OperandType == bool) return boolean(operand);
     return switch (@typeInfo(OperandType)) {
