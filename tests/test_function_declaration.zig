@@ -1028,6 +1028,29 @@ test "modifier, extern body, library, and function_type clause errors report exa
         }
     }
 
+    // 2b. Non-extern named functions reject labeled bodies (Zig grammar requires unlabeled `{}`).
+    for ([_]FnDecl.Modifier{ .none, .@"inline", .@"noinline", .@"export" }) |modifier| {
+        const labeled_fn: FnDecl = .{
+            .modifier = modifier,
+            .body = .{ .label = "body_blk", .statements = &.{retStmt(null)} },
+        };
+        const labeled_struct = structOf(&.{fnMem("bad", &labeled_fn, .private)});
+        try helpers.expectRejectedBoth(
+            .{ .function = &labeled_fn },
+            &labeled_fn,
+            "bad",
+            error.InvalidDeclaration,
+            .invalid_descriptor,
+            "body.label",
+        );
+        try helpers.expectValidationRejected(
+            .{ .container = &labeled_struct },
+            error.InvalidDeclaration,
+            .invalid_descriptor,
+            "member(\"bad\") -> body.label",
+        );
+    }
+
     // 3. Malformed, empty, or NUL-containing extern library names -> InvalidLiteral everywhere.
     const bad_quoted_libs = [_][]const u8{
         "c", "", "\"unterminated", "\"\"", "\"a\\x00\"", "\"\\u{0}\"",

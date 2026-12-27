@@ -311,6 +311,8 @@ pub fn functionHeader(
         return failSlot(sink, "calling_convention", mod_err);
     if (func.modifier == .@"extern" and (func.body.statements.len != 0 or func.body.label != null))
         return failSlot(sink, "body", error.UnexpectedFunctionBody);
+    if (is_named and func.body.label != null)
+        return failSlot(sink, "body.label", error.InvalidDeclaration);
 }
 
 /// Validate a non-null `extern` library string literal payload on `modifier` (must be a single

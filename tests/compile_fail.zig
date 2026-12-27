@@ -161,6 +161,14 @@ const specs = [_]struct { struct { Sig, []const u8 }, []const u8, []const u8 }{
         "_ = try builder.typeOf(*align(4:0:1) const u1);",
         "Builder.typeOf does not support packed bit-range pointers: *align(4:0:1) const u1",
     },
+    .{
+        .{ .builder, "builder_type_of_custom_callconv" },
+        "const custom_cc = @unionInit(\n        std.builtin.CallingConvention,\n        " ++
+            "@tagName(std.builtin.CallingConvention.c),\n" ++
+            "        .{ .incoming_stack_alignment = 16 },\n" ++
+            "    );\n    _ = try builder.typeOf(fn () callconv(custom_cc) void);",
+        "): non-default options",
+    },
 };
 
 pub const cases: []const Case = &cases_blk: {

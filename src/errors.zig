@@ -55,7 +55,7 @@ pub const DescriptorError = error{
     /// `is_comptime = true` was used on a `const` binding or outside a private local `var`.
     InvalidComptimeDeclaration,
     /// A declaration uses an invalid modifier, clause, initializer, local/global qualifier,
-    /// doc comment on a local binding, or labeled `test` block.
+    /// doc comment on a local binding, or labeled `test` or function block.
     InvalidDeclaration,
     /// A named function or method definition contains a parameter with `name == null`.
     MissingParameterName,

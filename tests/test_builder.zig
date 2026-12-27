@@ -1,6 +1,7 @@
 //! Unit, parser-differential, lifetime, determinism, and OOM tests for
 //! `Identifier`, `NameScope`, `Literal`, and concrete `Builder`.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -1577,6 +1578,84 @@ test "Builder edge cases: comptime -0.0, cross-builder blocks, tuples, labels, f
             .public,
             "pub const sum = mutable + 1;",
         );
+    }
+
+    // BUG-F1: Builder.func rejects a labeled BlockBuilder with 0 arena allocations.
+    {
+        var zero_alloc = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        var bld = Builder.init(zero_alloc.allocator());
+        defer bld.deinit();
+        const labeled = bld.blockBuilder("body_blk");
+        try testing.expectError(
+            error.InvalidDeclaration,
+            bld.func(&.{}, Expression.ident("void"), &labeled, .{}),
+        );
+        try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
+    }
+
+    // BUG-F2: Builder.typeOf emits callconv(.{ .<tag> = .{} }) for non-.c struct calling conventions.
+    {
+        const TargetCc = struct {
+            conv: std.builtin.CallingConvention,
+            want: [:0]const u8,
+        };
+        const target_cc: ?TargetCc = switch (builtin.cpu.arch) {
+            .aarch64 => .{
+                .conv = .{ .aarch64_vfabi = .{} },
+                .want = "pub const VecFn = *const fn () callconv(.{ .aarch64_vfabi = .{} }) void;",
+            },
+            .x86_64 => .{
+                .conv = .{ .x86_64_win = .{} },
+                .want = "pub const VecFn = *const fn () callconv(.{ .x86_64_win = .{} }) void;",
+            },
+            else => null,
+        };
+        if (target_cc) |spec| {
+            var bld = Builder.init(alloc);
+            defer bld.deinit();
+            const fn_ty = try bld.typeOf(*const fn () callconv(spec.conv) void);
+            const cloned = try bld.create(Expression, fn_ty.*);
+            try helpers.expectRenderedNamed(
+                Declaration{ .value = cloned.* },
+                "VecFn",
+                .public,
+                spec.want,
+            );
+            try helpers.expectAstGenClean(alloc, spec.want);
+        }
+    }
+
+    // BUG-F3: Literal.float / Builder.float reject comptime_float overflow beyond f128 with 0 allocs.
+    {
+        var zero_alloc = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        try testing.expectError(
+            error.InvalidLiteral,
+            Literal.float(zero_alloc.allocator(), 1e5000),
+        );
+        try testing.expectError(
+            error.InvalidLiteral,
+            Literal.float(zero_alloc.allocator(), -1e5000),
+        );
+        var bld = Builder.init(zero_alloc.allocator());
+        defer bld.deinit();
+        try testing.expectError(error.InvalidLiteral, bld.float(1e5000));
+        try testing.expectError(error.InvalidLiteral, bld.float(-1e5000));
+        try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
+    }
+
+    // BUG-F4: ContainerBuilder.finish leaves owned_ptrs unchanged when self.kind validation fails.
+    {
+        var bld = Builder.init(alloc);
+        defer bld.deinit();
+        var bad_packed = bld.structBuilder(.{
+            .doc_comment = "Valid doc comment.",
+            .layout = .@"packed",
+            .backing_type = .{ .identifier = "bad type" },
+        });
+        try bad_packed.field("slot", Expression.ident("u8"), null, .{});
+        const before_owned = bld.owned_ptrs.count();
+        try testing.expectError(error.InvalidIdentifier, bad_packed.finish());
+        try testing.expectEqual(before_owned, bld.owned_ptrs.count());
     }
 }
 

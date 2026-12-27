@@ -444,10 +444,12 @@ pub const ContainerBuilder = struct {
     /// Finalize, validate, and arena-box the accumulated `Container`.
     pub fn finish(self: *const Scope) BuildError!*const Container {
         try check.docComment(self.doc_comment);
+        const kind = try self.builder.cloneAs(Container.Kind, self.kind);
+        const doc = if (self.doc_comment) |text| try self.builder.dupeOwned(text) else null;
         const tracked = try self.builder.track(@as([]const Member, self.members.items));
-        return self.builder.create(Container, .{
-            .doc_comment = self.doc_comment,
-            .kind = self.kind,
+        return self.builder.box(Container{
+            .doc_comment = doc,
+            .kind = kind,
             .members = tracked,
         });
     }
@@ -786,13 +788,26 @@ pub fn typeOf(self: *Self, comptime TargetType: type) AllocError!ExprPtr {
                 if (conv == .auto) break :callconv_blk null;
                 if (std.meta.eql(conv, std.builtin.CallingConvention.c))
                     break :callconv_blk Expression.tag("c");
+                const tag_name = escapeComptimeId(@tagName(conv));
                 const Payload = @TypeOf(@field(conv, @tagName(conv)));
-                const is_default = Payload == void or (@typeInfo(Payload) == .@"struct" and
-                    std.meta.eql(@field(conv, @tagName(conv)), Payload{}));
-                if (!is_default) @compileError(
-                    "Builder.typeOf unsupported calling convention: " ++ @tagName(conv),
+                if (Payload == void) break :callconv_blk Expression{ .enum_literal = tag_name };
+                if (@typeInfo(Payload) == .@"struct" and
+                    std.meta.eql(@field(conv, @tagName(conv)), Payload{}))
+                {
+                    const empty_init: Expression.Initializer = .{};
+                    const fields = [_]InitField{.{
+                        .name = tag_name,
+                        .value = .{ .initializer = &empty_init },
+                    }};
+                    const callconv_init: Expression.Initializer = .{
+                        .entries = .{ .fields = &fields },
+                    };
+                    break :callconv_blk Expression{ .initializer = &callconv_init };
+                }
+                @compileError(
+                    "Builder.typeOf unsupported calling convention (" ++
+                        @tagName(conv) ++ "): non-default options",
                 );
-                break :callconv_blk Expression{ .enum_literal = escapeComptimeId(@tagName(conv)) };
             };
             const fn_ptr = try self.box(FunctionDeclaration{
                 .parameters = params,

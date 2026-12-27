@@ -437,7 +437,8 @@ is_var_args: bool = false,
 return_type: Expression = .{ .identifier = "void" },
 /// Borrowed statement block for named definitions, defaulting to `{}`.
 /// No return is inserted automatically. `emitType` ignores this entire body.
-/// Must remain empty and unlabeled when `modifier == .@"extern"`.
+/// Must be unlabeled (`InvalidDeclaration`); must also remain empty when
+/// `modifier == .@"extern"` (`UnexpectedFunctionBody`).
 body: Block = .{},
 /// Prefix modifier (`inline`, `noinline`, `export`, or `extern`), defaulting to `.none`.
 /// Rejected by `emitType` (`InvalidFunctionModifier`) when not `.none`.
