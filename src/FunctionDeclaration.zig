@@ -576,9 +576,8 @@ pub fn emitType(self: *const Self, out: Emitter) EmitError!NodeIndex {
 /// ```
 pub fn emit(self: *const Self, out: Emitter, target: ?Declaration.Target) EmitError!NodeIndex {
     const is_named = target != null;
-    const fast = descriptor_check.fast_sink;
-    try descriptor_check.functionHeader(self, is_named, fast);
-    const typed_count = try descriptor_check.functionParams(self.parameters, is_named, fast);
+    try descriptor_check.functionHeader(self, is_named, null);
+    const typed_count = try descriptor_check.functionParams(self.parameters, is_named, null);
     var children = try ChildNodes.init(out, typed_count, 1);
 
     const visibility: Declaration.Visibility = if (target) |tgt| tgt.visibility else .private;

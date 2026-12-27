@@ -144,7 +144,7 @@ pub const Test = struct {
     /// `AstContext.emitChild(.node, ...)` / `Container.Member.@"test"` for members.
     /// Rejects labeled `body` with `error.InvalidDeclaration` before writing tokens.
     pub fn emit(self: Test, out: Emitter) errors.EmitError!NodeIndex {
-        try descriptor_check.testDeclaration(self, descriptor_check.fast_sink);
+        try descriptor_check.testDeclaration(self, null);
         const test_tok = try out.token(.keyword_test, null);
         const name_tok: Ast.OptionalTokenIndex = switch (self.name) {
             .none => .none,
@@ -219,8 +219,7 @@ pub fn emitPrefix(
 /// tokens when qualifiers, clauses, or initializer presence violate `target.scope`.
 /// Allocation, context, and child emission errors propagate and may leave partial output.
 pub fn emit(header: Self, out: Emitter, target: Target) errors.EmitError!NodeIndex {
-    const fast = descriptor_check.fast_sink;
-    try descriptor_check.declaration(header, target.scope == .local, target.visibility, fast);
+    try descriptor_check.declaration(header, target.scope == .local, target.visibility, null);
     try emitPrefix(out, header.doc_comment, target.visibility, header.modifier);
     if (header.is_threadlocal) try out.syntax(.keyword_threadlocal);
     if (header.is_comptime) try out.syntax(.keyword_comptime);

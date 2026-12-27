@@ -324,9 +324,7 @@ pub fn emitBody(body: Body, out: Emitter, mode: Block.StatementMode) errors.Emit
 }
 
 fn emitFor(self: For, out: Emitter) errors.EmitError!NodeIndex {
-    const fast = descriptor_check.fast_sink;
-    try descriptor_check.forHeader(self.inputs.len, self.captures.len, fast);
-    try descriptor_check.controlBranches("for", "body", self.body, self.else_body, fast);
+    try descriptor_check.controlFlow(self, null);
 
     const has_else = self.else_body != null;
     const uses_full = self.inputs.len > 1 or has_else;
@@ -370,7 +368,7 @@ fn emitSwitchProng(prong: SwitchProng, out: Emitter) errors.EmitError!NodeIndex 
 }
 
 fn emitSwitch(self: Switch, out: Emitter) errors.EmitError!NodeIndex {
-    try descriptor_check.switchProngs(self.prongs, descriptor_check.fast_sink);
+    try descriptor_check.switchProngs(self.prongs, null);
     var nodes = try ChildNodes.init(out, self.prongs.len, 0);
     const label_tok = try out.optLabel(self.label);
     const tok, const cond = try emitConditionHeader(out, .keyword_switch, self.condition.*, null);
@@ -394,12 +392,8 @@ fn emitConditional(stmt: anytype, out: Emitter) errors.EmitError!NodeIndex {
     else
         null;
     if (!is_expr) {
-        const body = if (is_while) stmt.body else stmt.then_body;
-        const fast = descriptor_check.fast_sink;
-        if (is_while) {
-            try descriptor_check.controlBranches("while", "body", body, else_body, fast);
-            try emitLoopPrefix(out, stmt.label, stmt.is_inline);
-        } else try descriptor_check.controlBranches("if", "then_body", body, else_body, fast);
+        try descriptor_check.controlFlow(stmt, null);
+        if (is_while) try emitLoopPrefix(out, stmt.label, stmt.is_inline);
     }
     const keyword, const cond = try emitConditionHeader(
         out,

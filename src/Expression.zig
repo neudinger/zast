@@ -292,19 +292,12 @@ fn emitPostfix(postfix: Expression.Postfix, out: Emitter) EmitError!NodeIndex {
             const end_opt = try emitRangeBound(slice_desc.end, out);
             const sent = try emitOpt(out, slice_desc.sentinel, .{ .prefix = &.{.colon} });
             try out.syntax(.r_bracket);
-            if (sent.unwrap()) |sentinel| {
-                const rec: Ast.Node.SliceSentinel = .{
-                    .start = start,
-                    .end = end_opt,
-                    .sentinel = sentinel,
-                };
-                return out.addNodeWithExtra(.slice_sentinel, open, base, rec, .node_and_extra);
-            }
-            if (end_opt.unwrap()) |end| {
-                const rec: Ast.Node.Slice = .{ .start = start, .end = end };
-                return out.addNodeWithExtra(.slice, open, base, rec, .node_and_extra);
-            }
-            return out.addNode(.slice_open, open, .{ .node_and_node = .{ base, start } });
+            if (sent == .none and end_opt == .none)
+                return out.addNode(.slice_open, open, .{ .node_and_node = .{ base, start } });
+            const words: [3]u32 = @bitCast([3]OptNode{ start.toOptional(), end_opt, sent });
+            const tag: NodeTag = if (sent != .none) .slice_sentinel else .slice;
+            const extra = try out.addExtra(words[0..if (sent != .none) 3 else 2]);
+            return out.addNode(tag, open, .{ .node_and_extra = .{ base, extra } });
         },
     };
 }
@@ -1188,6 +1181,10 @@ pub const Expression = union(enum) {
         /// Expression assigned to this field; all nested descriptions are borrowed.
         value: Expression,
     };
+
+    comptime {
+        if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(Expression) <= 40);
+    }
 
     fn comptimeRef(comptime value: anytype) *const @TypeOf(value) {
         return &struct {

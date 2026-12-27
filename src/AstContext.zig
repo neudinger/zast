@@ -162,6 +162,21 @@ pub const OwnedAst = struct {
     pub fn renderAlloc(self: *const OwnedAst, allocator: Allocator) Allocator.Error![]u8 {
         return self.tree.renderAlloc(allocator);
     }
+
+    /// Stream formatted Zig source for this syntax tree into `writer` without buffering
+    /// the complete output first.
+    ///
+    /// Formats syntax only without compiling or type-checking. `allocator` is used only
+    /// for temporary renderer scratch and released before returning. Propagates
+    /// `std.zig.Ast.Render.Error` (`Allocator.Error` or `std.Io.Writer.Error`); flush
+    /// `writer` when buffered.
+    pub fn render(
+        self: *const OwnedAst,
+        allocator: Allocator,
+        writer: *std.Io.Writer,
+    ) Ast.Render.Error!void {
+        return self.tree.render(allocator, writer, .{});
+    }
 };
 
 /// File-scope root item kind accepted by `emitRoot`:
@@ -432,7 +447,7 @@ fn emitRootBody(context: *Self, alloc: Allocator, comptime kind: RootKind, item:
                 Declaration, FunctionDeclaration => try context.emitChild(alloc, .member, item),
                 Container => container_blk: {
                     const container = toConstPtr(&desc);
-                    try descriptor_check.container(container.*, descriptor_check.fast_sink);
+                    try descriptor_check.container(container.*, false, null);
                     const decl: Declaration = .{ .value = .{ .container = container } };
                     const target: Declaration.Target = .{
                         .name = item.name,
@@ -566,6 +581,7 @@ fn recordDiagnostic(
     decl_name: ?[]const u8,
     err: anyerror,
 ) Allocator.Error!void {
+    @branchHint(.cold);
     if (err == error.OutOfMemory) return;
     const slot = out_slot orelse return;
     const seg: descriptor_check.Segment = .{ .named = .{ "declaration", decl_name orelse "" } };

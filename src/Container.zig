@@ -201,7 +201,7 @@ members: []const Member = &.{},
 /// `const Name =`, semicolon, or root registration is emitted. Allocation or
 /// child emission errors may leave partial output.
 pub fn emitType(self: *const @This(), out: Emitter) errors.EmitError!Ast.Node.Index {
-    try descriptor_check.container(self.*, descriptor_check.fast_sink);
+    try descriptor_check.container(self.*, false, null);
     const is_tagged_union = self.kind == .@"union" and
         (self.kind.@"union" == .inferred or self.kind.@"union" == .backing_type);
     const non_exhaustive = self.kind == .@"enum" and self.kind.@"enum".non_exhaustive;

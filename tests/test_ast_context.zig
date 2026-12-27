@@ -532,3 +532,35 @@ test "AstContext emitComment and finishRenderAlloc validate inputs, lifecycle, a
     try testing.expectError(error.InvalidLifecycle, ctx.emitComment(alloc, "after finish"));
     try testing.expectError(error.InvalidLifecycle, ctx.finishRenderAlloc(alloc));
 }
+
+fn ownedAstRenderScenario(alloc: Allocator) !void {
+    var ctx = try AstContext.init(alloc);
+    defer ctx.deinit(alloc);
+    try ctx.emitRoot(alloc, .doc, "Streaming render test.", .{});
+    try ctx.emitChecked(alloc, answer_decl, "answer", .public);
+    var owned = try ctx.finishOwned(alloc);
+    defer owned.deinit(alloc);
+
+    const expected = try owned.renderAlloc(alloc);
+    defer alloc.free(expected);
+
+    var streamed: std.Io.Writer.Allocating = .init(alloc);
+    defer streamed.deinit();
+    owned.render(alloc, &streamed.writer) catch |err|
+        return if (err == error.WriteFailed) error.OutOfMemory else err;
+    try testing.expectEqualStrings(expected, streamed.written());
+
+    var fixed_buf: [128]u8 = undefined;
+    var fixed = std.Io.Writer.fixed(&fixed_buf);
+    try owned.render(alloc, &fixed);
+    try testing.expectEqualStrings(expected, fixed.buffered());
+
+    var tiny_buf: [4]u8 = undefined;
+    var tiny = std.Io.Writer.fixed(&tiny_buf);
+    try testing.expectError(error.WriteFailed, owned.render(alloc, &tiny));
+}
+
+test "OwnedAst.render streams identical source to writers and survives OOM" {
+    try ownedAstRenderScenario(testing.allocator);
+    try helpers.checkAllocationFailures(ownedAstRenderScenario, .{});
+}

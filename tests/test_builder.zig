@@ -1739,3 +1739,102 @@ test "Identifier, NameScope, Literal, Builder, and W6 workflows survive OOM swee
     try helpers.checkAllocationFailures(allocationSweep, .{});
     try helpers.checkAllocationFailures(combinedRoadmapAllocationScenario, .{});
 }
+
+fn ergonomicsAndAllocScenario(alloc: Allocator) !void {
+    var bld = Builder.init(alloc);
+    defer bld.deinit();
+
+    // 1. BlockBuilder.discard + Builder.body(expr / expr_ptr / *Expression).
+    const unused = try bld.ident("unused");
+    const input = try bld.ident("input");
+    const compute = try bld.ident("compute");
+    var stack_name = "stack_val".*;
+    var mut_expr: Expression = .{ .identifier = &stack_name };
+    const call_expr = try bld.call(compute, .{input});
+    const val_body = try bld.body(Expression.ident("ready"));
+    const ptr_body = try bld.body(call_expr);
+    const mut_body = try bld.body(&mut_expr);
+    @memset(&stack_name, 'Z');
+
+    var block = bld.blockBuilder(null);
+    try block.discard(unused);
+    try block.discard(0);
+    try block.discard(call_expr);
+    const sw_expr = try bld.expr(.@"switch", try bld.create(zast.ControlFlow.Switch, .{
+        .condition = input,
+        .prongs = &.{
+            .{ .items = &.{.{ .expression = Expression.int(0) }}, .body = ptr_body },
+            .{ .items = &.{.{ .expression = Expression.int(1) }}, .body = mut_body },
+            .{ .items = null, .body = val_body },
+        },
+    }));
+    try block.ret(sw_expr);
+
+    const func_desc = try bld.func(&.{
+        try bld.param("unused", Expression.ident("u32"), .{}),
+        try bld.param("input", Expression.ident("u32"), .{}),
+        try bld.param("compute", null, .{}),
+        try bld.param("stack_val", Expression.ident("u32"), .{}),
+        try bld.param("ready", Expression.ident("u32"), .{}),
+    }, Expression.ident("u32"), &block, .{});
+
+    var owned = try helpers.emitOwnedDeclaration(alloc, func_desc, "run", .public);
+    defer owned.deinit(alloc);
+    try helpers.expectConstructedAst(alloc, &owned.tree,
+        \\pub fn run(unused: u32, input: u32, compute: anytype, stack_val: u32, ready: u32) u32 {
+        \\    _ = unused;
+        \\    _ = 0;
+        \\    _ = compute(input);
+        \\    return switch (input) {
+        \\        0 => compute(input),
+        \\        1 => stack_val,
+        \\        else => ready,
+        \\    };
+        \\}
+    );
+    try helpers.expectAstGenCleanTree(alloc, owned.tree);
+
+    // 2. Mutable []Expression slice fast path preserves clone_memo DAG sharing and avoids
+    // throwaway per-element 40 B boxes.
+    const shared_callee = Expression.ident("helper");
+    const shared_call: Expression = .{ .call = .{ .callee = &shared_callee, .arguments = &.{} } };
+    var mut_args = [_]Expression{ shared_call, shared_call, shared_call };
+    const before_mut = bld.owned_ptrs.count();
+    const mut_call = try bld.call(compute, mut_args[0..]);
+    const after_mut = bld.owned_ptrs.count();
+    const args = mut_call.call.arguments;
+    try testing.expectEqual(args[0].call.callee, args[1].call.callee);
+    try testing.expectEqual(args[1].call.callee, args[2].call.callee);
+    // Owned entries added: shared_callee text ("helper"), boxed shared_callee, cloned args slice,
+    // and outer call Expression (4 total; no per-element throwaway boxes).
+    try testing.expectEqual(@as(usize, 4), after_mut - before_mut);
+
+    // 3. Pointer-to-array (*const [N]T) no-copy sequence normalization.
+    const const_args = [_]Expression{ input.*, call_expr.* };
+    const arr_call = try bld.call(compute, &const_args);
+    try testing.expectEqual(@as(usize, 2), arr_call.call.arguments.len);
+
+    // 4. Value-returning toExpr eliminates throwaway 40 B boxes on call/assign literals.
+    const before_call = bld.owned_ptrs.count();
+    _ = try bld.call(compute, .{@as(usize, 42)});
+    // Added: literal text "42", arguments slice, and outer call Expression (3, not 4).
+    try testing.expectEqual(@as(usize, 3), bld.owned_ptrs.count() - before_call);
+
+    const before_assign = bld.owned_ptrs.count();
+    _ = try bld.stmtAssign(input, @as(usize, 7));
+    // Added: literal text "7" only (1, not 2).
+    try testing.expectEqual(@as(usize, 1), bld.owned_ptrs.count() - before_assign);
+}
+
+test "Builder body(expr), BlockBuilder.discard, mutable slice fast path, and OOM" {
+    try ergonomicsAndAllocScenario(testing.allocator);
+    try helpers.checkAllocationFailures(ergonomicsAndAllocScenario, .{});
+
+    var bld = Builder.init(testing.allocator);
+    defer bld.deinit();
+    const bad_body: Expression = .{ .identifier = "bad id" };
+    try testing.expectError(error.InvalidIdentifier, bld.body(bad_body));
+    var blk = bld.blockBuilder(null);
+    const bad_discard: Expression = .{ .identifier = "1bad" };
+    try testing.expectError(error.InvalidIdentifier, blk.discard(bad_discard));
+}

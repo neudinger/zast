@@ -248,16 +248,15 @@ pub const Statement = union(enum) {
     /// `error.InvalidBranchStatement` before writing syntax. Allocation, context,
     /// and child validation errors propagate and may leave partial output.
     pub fn emit(statement: Statement, out: Emitter, mode: StatementMode) EmitError!NodeIndex {
-        const fast = descriptor_check.fast_sink;
         if (mode != .block_statement)
-            try descriptor_check.branchStatement(.{ .statement = &statement }, false, fast);
+            try descriptor_check.branchStatement(.{ .statement = &statement }, false);
         const node = switch (statement) {
             .declaration => |bind| {
                 return bind.declaration.emit(out, .{ .name = bind.name, .scope = .local });
             },
             inline .@"if", .@"for", .@"while" => |control| return ControlFlow.emit(control, out),
             inline .@"comptime", .@"defer", .@"errdefer" => |body, kind| {
-                try descriptor_check.branchStatement(body, false, fast);
+                try descriptor_check.branchStatement(body, false);
                 const tok = try out.token(@field(TokenTag, "keyword_" ++ @tagName(kind)), null);
                 const inner = try ControlFlow.emitBody(body, out, .single_branch);
                 return out.addNode(@field(NodeTag, @tagName(kind)), tok, .{ .node = inner });

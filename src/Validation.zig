@@ -75,7 +75,6 @@ const Container = @import("Container.zig");
 const ControlFlow = @import("ControlFlow.zig");
 const Declaration = @import("Declaration.zig");
 const Expression = @import("Expression.zig").Expression;
-const Field = @import("Field.zig");
 const FunctionDeclaration = @import("FunctionDeclaration.zig");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
@@ -540,11 +539,11 @@ pub const AstInvariants = struct {
         for (raw) |byte| {
             if (byte == '_') {
                 upper = true;
-                continue;
+            } else {
+                buf[len] = if (upper) std.ascii.toUpper(byte) else byte;
+                len += 1;
+                upper = false;
             }
-            buf[len] = if (upper) std.ascii.toUpper(byte) else byte;
-            len += 1;
-            upper = false;
         }
         const name = buf[0..len];
         return if (@hasDecl(Ast.Node, name)) @field(Ast.Node, name) else Ast.Node.SubRange;
@@ -567,8 +566,7 @@ pub const AstInvariants = struct {
             if (index >= self.token_count) return error.InvalidAstInvariant;
         }
 
-        fn extraSlice(self: AstBounds, idx: ExtraIdx, count: usize) ContextError![]const u32 {
-            const start: usize = @backingInt(idx);
+        fn extraSlice(self: AstBounds, start: usize, count: usize) ContextError![]const u32 {
             if (start > self.extra.len or count > self.extra.len - start)
                 return error.InvalidAstInvariant;
             return self.extra[start .. start + count];
@@ -593,42 +591,45 @@ pub const AstInvariants = struct {
             }
         }
 
+        fn extraFields(self: AstBounds, comptime Extra: type, idx: ExtraIdx) ContextError!void {
+            const field_types = @typeInfo(Extra).@"struct".field_types;
+            const words = try self.extraSlice(@backingInt(idx), field_types.len);
+            comptime var offset: usize = 0;
+            inline while (offset < field_types.len) {
+                const FieldType = field_types[offset];
+                if (FieldType == ExtraIdx) {
+                    comptime std.debug.assert(offset + 1 < field_types.len and
+                        field_types[offset + 1] == ExtraIdx);
+                    try self.subRange(.{
+                        .start = @fromBackingInt(words[offset]),
+                        .end = @fromBackingInt(words[offset + 1]),
+                    });
+                    offset += 2;
+                } else {
+                    const val: FieldType = if (FieldType == Ast.TokenIndex)
+                        words[offset]
+                    else
+                        @fromBackingInt(words[offset]);
+                    try self.validateField(val);
+                    offset += 1;
+                }
+            }
+        }
+
         fn validateExtra(self: AstBounds, tag: NodeTag, idx: ExtraIdx) ContextError!void {
             @setEvalBranchQuota(4_000);
             switch (tag) {
                 .assign_destructure => {
-                    const count_word = (try self.extraSlice(idx, 1))[0];
+                    const start: usize = @backingInt(idx);
+                    const count_word = (try self.extraSlice(start, 1))[0];
                     if (count_word == 0) return error.InvalidAstInvariant;
-                    const start: ExtraIdx = @fromBackingInt(@backingInt(idx) + 1);
-                    try self.nodeWords(try self.extraSlice(start, count_word));
+                    try self.nodeWords(try self.extraSlice(start + 1, count_word));
                 },
                 inline else => |active| {
                     const field = comptime node_layouts.get(active);
                     if (comptime field != .extra_and_opt_node and
                         field != .extra_and_node and field != .node_and_extra) unreachable;
-                    const Extra = comptime extraStructFor(active);
-                    const field_types = @typeInfo(Extra).@"struct".field_types;
-                    const words = try self.extraSlice(idx, field_types.len);
-                    comptime var offset: usize = 0;
-                    inline while (offset < field_types.len) {
-                        const FieldType = field_types[offset];
-                        if (FieldType == ExtraIdx) {
-                            comptime std.debug.assert(offset + 1 < field_types.len and
-                                field_types[offset + 1] == ExtraIdx);
-                            try self.subRange(.{
-                                .start = @fromBackingInt(words[offset]),
-                                .end = @fromBackingInt(words[offset + 1]),
-                            });
-                            offset += 2;
-                        } else {
-                            const val: FieldType = if (FieldType == Ast.TokenIndex)
-                                words[offset]
-                            else
-                                @fromBackingInt(words[offset]);
-                            try self.validateField(val);
-                            offset += 1;
-                        }
-                    }
+                    try self.extraFields(comptime extraStructFor(active), idx);
                 },
             }
         }
@@ -653,7 +654,7 @@ pub const AstInvariants = struct {
                     if (for_info.inputs == 0) return error.InvalidAstInvariant;
                     const count = @as(usize, for_info.inputs) + 1 +
                         @intFromBool(for_info.has_else);
-                    try self.nodeWords(try self.extraSlice(extra_index, count));
+                    try self.nodeWords(try self.extraSlice(@backingInt(extra_index), count));
                 },
                 inline else => |active| try self.validateField(@field(data, @tagName(active))),
             }
@@ -679,8 +680,8 @@ const VisitToken = struct { key: NodeKey, slot: *Metrics, cap: u32 };
 const VisitResult = union(enum) { cached: Metrics, entered: VisitToken };
 
 const Validator = struct {
-    pub const Error = CheckError;
     const Self = @This();
+    const Writer = std.Io.Writer;
     const check = descriptor_check;
 
     allocator: Allocator,
@@ -703,37 +704,49 @@ const Validator = struct {
         if (self.diagnostic_out != null) _ = self.path.pop();
     }
 
-    fn recordDiag(
-        self: *Self,
-        segments: []const Segment,
-        err: errors.Error,
-        opt_code: ?Code,
-    ) Allocator.Error!void {
-        const slot = self.diagnostic_out orelse return;
-        const path = if (self.path.items.len == 0 and segments.len == 0)
-            try self.allocator.dupe(u8, "<root>")
-        else path_blk: {
-            var out: std.Io.Writer.Allocating = .init(self.allocator);
-            errdefer out.deinit();
-            var first = true;
-            for ([_][]const Segment{ self.path.items, segments }) |list| for (list) |seg| {
-                if (!first) out.writer.writeAll(" -> ") catch return error.OutOfMemory;
-                seg.format(&out.writer) catch return error.OutOfMemory;
-                first = false;
-            };
-            break :path_blk try out.toOwnedSlice();
+    fn run(self: *Self, comptime func: anytype, args: anytype) CheckError!void {
+        var fail_path: check.FailPath = .{};
+        const out: ?*check.FailPath = if (self.diagnostic_out != null) &fail_path else null;
+        _ = @call(.auto, func, args ++ .{out}) catch |err| return self.fail(fail_path.slice(), err);
+    }
+
+    fn writePath(self: *const Self, segs: []const Segment, writer: *Writer) Writer.Error!void {
+        var first = true;
+        for ([_][]const Segment{ self.path.items, segs }) |list| for (list) |seg| {
+            if (!first) try writer.writeAll(" -> ");
+            try seg.format(writer);
+            first = false;
         };
-        errdefer self.allocator.free(path);
-        const code = opt_code orelse Diagnostics.codeFromError(err);
-        slot.* = try Diagnostic.initOwned(self.allocator, code, path, Diagnostics.errorDetail(err));
+    }
+
+    fn formatPath(self: *const Self, segments: []const Segment) Allocator.Error![]u8 {
+        if (self.path.items.len == 0 and segments.len == 0)
+            return self.allocator.dupe(u8, "<root>");
+        var scratch: [128]u8 = undefined;
+        var counter: Writer.Discarding = .init(&scratch);
+        self.writePath(segments, &counter.writer) catch unreachable;
+        const len = std.math.cast(usize, counter.fullCount()) orelse return error.OutOfMemory;
+        const buf = try self.allocator.alloc(u8, len);
+        var fixed = Writer.fixed(buf);
+        self.writePath(segments, &fixed) catch unreachable;
+        std.debug.assert(fixed.end == buf.len);
+        return buf;
     }
 
     fn failWithCode(self: *Self, segs: []const Segment, err: errors.Error, code: ?Code) CheckError {
-        self.recordDiag(segs, err, code) catch |alloc| return alloc;
+        @branchHint(.cold);
+        const slot = self.diagnostic_out orelse return err;
+        const path = self.formatPath(segs) catch |alloc_err| return alloc_err;
+        const diag_code = code orelse Diagnostics.codeFromError(err);
+        const detail = Diagnostics.errorDetail(err);
+        slot.* = Diagnostic.initOwned(self.allocator, diag_code, path, detail) catch |alloc_err| {
+            self.allocator.free(path);
+            return alloc_err;
+        };
         return err;
     }
 
-    pub fn fail(self: *Self, segments: []const Segment, err: errors.Error) CheckError {
+    fn fail(self: *Self, segments: []const Segment, err: errors.Error) CheckError {
         return self.failWithCode(segments, err, null);
     }
 
@@ -874,11 +887,24 @@ const Validator = struct {
             if (comptime std.mem.eql(u8, field_name, "doc_comment")) {
                 try self.checkSpelling(.doc, field_val);
             } else if (FieldType == Declaration.Modifier) {
-                // Validated in visitDecl.
-            } else if (FieldType == Expression.Initializer.Entries) {
+                try self.checkSpelling(.extern_lib, field_val);
+            } else if (FieldType == Declaration.Test.Name) {
+                if (self.options.validate_token_spellings)
+                    try self.run(check.testName, .{field_val});
+            } else if (FieldType == Container.Kind) {
                 switch (field_val) {
-                    inline else => |items| try self.mergeSlice(metrics, items, "elements", depth),
+                    inline .@"struct", .@"enum" => |info| {
+                        try self.mergeChild(metrics, "backing_type", info.backing_type, depth);
+                    },
+                    .@"union" => |tag| switch (tag) {
+                        inline else => |payload, name| {
+                            const tag_slot = "tag_type." ++ @tagName(name);
+                            try self.mergeChild(metrics, tag_slot, payload, depth);
+                        },
+                    },
                 }
+            } else if (FieldType == Expression.Initializer.Entries) switch (field_val) {
+                inline else => |list, tag| try self.mergeSlice(metrics, list, @tagName(tag), depth),
             } else if (FieldType == Expression.Postfix.Operation) switch (field_val) {
                 .deref, .unwrap_optional => {},
                 .field => |name| try self.checkSlot("postfix.field", .identifier, name),
@@ -896,11 +922,7 @@ const Validator = struct {
                     try self.mergeChild(metrics, prefix ++ "else_body", branch.body, depth);
                 }
             } else if (comptime is_slice) {
-                const kind = if (comptime std.mem.eql(u8, field_name, "arguments"))
-                    "arguments"
-                else
-                    "elements";
-                try self.mergeSlice(metrics, field_val, kind, depth);
+                try self.mergeSlice(metrics, field_val, field_name, depth);
             } else switch (inner_info) {
                 .void, .bool, .int, .float, .@"enum" => {},
                 else => try self.mergeChild(metrics, slot, field_val, depth),
@@ -908,26 +930,15 @@ const Validator = struct {
         }
     }
 
-    fn visitNodeStruct(
-        self: *Self,
-        comptime prefix: []const u8,
-        value: anytype,
-        depth: usize,
-    ) CheckError!Metrics {
-        var metrics = try self.beginNode(1);
-        try self.visitStructFields(&metrics, prefix, value, depth);
-        return metrics;
-    }
-
     fn mergeSlice(
         self: *Self,
         metrics: *Metrics,
         items: anytype,
-        comptime expr_kind: []const u8,
+        comptime kind: []const u8,
         depth: usize,
     ) CheckError!void {
         if (@typeInfo(@TypeOf(items)) == .optional) {
-            if (items) |slice| try self.mergeSlice(metrics, slice, expr_kind, depth);
+            if (items) |slice| try self.mergeSlice(metrics, slice, kind, depth);
             return;
         }
         if (items.len == 0) return;
@@ -969,21 +980,30 @@ const Validator = struct {
                 },
             },
             else => {
-                const kind = switch (ElemType) {
-                    Block.Statement => "statements",
-                    Expression => expr_kind,
-                    ControlFlow.ForInput => "inputs",
-                    ControlFlow.SwitchCaseItem => "items",
-                    ControlFlow.SwitchProng => "prongs",
-                    FunctionDeclaration.Parameter => "parameters",
-                    else => @compileError("unsupported slice element: " ++ @typeName(ElemType)),
-                };
                 const seg: Segment = .{ .indexed = .{ kind, index } };
                 try self.mergeAt(&slice_metrics, seg, item, child_depth, 0);
             },
         };
         self.finishVisit(token, slice_metrics);
         metrics.merge(slice_metrics, 1);
+    }
+
+    fn structPrefix(comptime ValueType: type) struct { bool, []const u8 } {
+        return switch (ValueType) {
+            ControlFlow.IfExpression => .{ false, "if." },
+            Expression.PointerType => .{ false, "pointer_type." },
+            Expression.Initializer => .{ false, "initializer." },
+            Expression.Postfix.Slice => .{ false, "slice." },
+            Block.Jump => .{ false, "" },
+            Block.Assignment => .{ true, "assignment." },
+            ControlFlow.If => .{ true, "if." },
+            ControlFlow.While => .{ true, "while." },
+            ControlFlow.For => .{ true, "for." },
+            @FieldType(ControlFlow.ForInput, "range"),
+            @FieldType(ControlFlow.SwitchCaseItem, "range"),
+            => .{ true, "range." },
+            else => .{ true, "" },
+        };
     }
 
     fn visitValue(self: *Self, value: anytype, depth: usize) CheckError!Metrics {
@@ -1001,56 +1021,14 @@ const Validator = struct {
         }
         return switch (ValueType) {
             Expression => self.visitExpr(value, depth),
-            Declaration => self.visitDecl(value, false, depth),
-            Declaration.Test => test_blk: {
-                try self.enterDepth(depth);
-                try check.testDeclaration(value, self);
-                if (self.options.validate_token_spellings) try check.testName(value.name, self);
-                var metrics = try self.beginNode(1);
-                try self.mergeChild(&metrics, "body", value.body, depth);
-                break :test_blk metrics;
-            },
-            Block, Block.Assignment, ControlFlow.SwitchProng, Field => struct_blk: {
-                try self.enterDepth(depth);
-                const prefix = if (ValueType == Block.Assignment) "assignment." else "";
-                break :struct_blk self.visitNodeStruct(prefix, value, depth);
-            },
             Block.Statement => self.visitStatement(value, depth),
-            ControlFlow.Body, ControlFlow.ContinueExpression => switch (value) {
+            FunctionDeclaration => self.visitFunction(value, true, depth),
+            ControlFlow.Body,
+            ControlFlow.ContinueExpression,
+            ControlFlow.ForInput,
+            ControlFlow.SwitchCaseItem,
+            => switch (value) {
                 inline else => |payload| self.visitValue(payload, depth),
-            },
-            ControlFlow.IfExpression,
-            Expression.PointerType,
-            Expression.Initializer,
-            Expression.Postfix.Slice,
-            Block.Jump,
-            => sub_blk: {
-                if (ValueType == Expression.PointerType) try check.pointerType(value, self);
-                const prefix = switch (ValueType) {
-                    ControlFlow.IfExpression => "if.",
-                    Expression.PointerType => "pointer_type.",
-                    Expression.Initializer => "initializer.",
-                    Expression.Postfix.Slice => "slice.",
-                    Block.Jump => "",
-                    else => comptime unreachable,
-                };
-                var metrics: Metrics = .{};
-                try self.visitStructFields(&metrics, prefix, value, depth);
-                break :sub_blk metrics;
-            },
-            ControlFlow.If, ControlFlow.While, ControlFlow.For => self
-                .visitControlFlow(value, depth),
-            ControlFlow.Switch => switch_blk: {
-                try self.enterDepth(depth);
-                try check.switchProngs(value.prongs, self);
-                break :switch_blk self.visitNodeStruct("", value, depth);
-            },
-            ControlFlow.ForInput, ControlFlow.SwitchCaseItem => switch (value) {
-                .expression => |expr| self.visitValue(expr, depth),
-                .range => |range| range_blk: {
-                    try self.enterDepth(depth);
-                    break :range_blk self.visitNodeStruct("range.", range, depth);
-                },
             },
             FunctionDeclaration.Parameter => param_blk: {
                 try self.checkName(null, .parameter, value.name);
@@ -1059,37 +1037,34 @@ const Validator = struct {
                 defer self.popPath();
                 break :param_blk self.visitValue(value.type_spec.explicit, depth);
             },
-            Container => self.visitContainer(value, depth),
-            FunctionDeclaration => self.visitFunction(value, true, depth),
-            else => @compileError("unsupported descriptor type: " ++ @typeName(ValueType)),
+            else => struct_blk: {
+                if (@typeInfo(ValueType) != .@"struct")
+                    @compileError("unsupported descriptor type: " ++ @typeName(ValueType));
+                const is_node, const prefix = comptime structPrefix(ValueType);
+                if (is_node) try self.enterDepth(depth);
+                switch (ValueType) {
+                    Declaration => try self.run(check.declaration, .{ value, false, .private }),
+                    Declaration.Test => try self.run(check.testDeclaration, .{value}),
+                    Container => try self.run(check.container, .{ value, true }),
+                    ControlFlow.Switch => try self.run(check.switchProngs, .{value.prongs}),
+                    ControlFlow.If, ControlFlow.While, ControlFlow.For => try self
+                        .run(check.controlFlow, .{value}),
+                    Expression.PointerType => if (value.kind == .c and value.is_allowzero) {
+                        const seg: Segment = .{ .slot = "pointer_type.is_allowzero" };
+                        return self.fail(&.{seg}, error.UnsupportedPointerQualifier);
+                    },
+                    else => {},
+                }
+                const extra_node = ValueType == Container and
+                    value.kind == .@"enum" and value.kind.@"enum".non_exhaustive;
+                var metrics = if (is_node)
+                    try self.beginNode(1 + @as(usize, @intFromBool(extra_node)))
+                else
+                    Metrics{};
+                try self.visitStructFields(&metrics, prefix, value, depth);
+                break :struct_blk metrics;
+            },
         };
-    }
-
-    fn visitDecl(self: *Self, decl: Declaration, local: bool, depth: usize) CheckError!Metrics {
-        try self.enterDepth(depth);
-        try check.declaration(decl, local, .private, self);
-        try self.checkSpelling(.extern_lib, decl.modifier);
-        return self.visitNodeStruct("", decl, depth);
-    }
-
-    fn visitContainer(self: *Self, desc: Container, depth: usize) CheckError!Metrics {
-        try self.enterDepth(depth);
-        try check.container(desc, self);
-        try self.checkSpelling(.doc, desc.doc_comment);
-        const is_non_exhaustive = desc.kind == .@"enum" and desc.kind.@"enum".non_exhaustive;
-        var metrics = try self.beginNode(1 + @as(usize, @intFromBool(is_non_exhaustive)));
-        switch (desc.kind) {
-            inline .@"struct", .@"enum" => |info| {
-                try self.mergeChild(&metrics, "backing_type", info.backing_type, depth);
-            },
-            .@"union" => |tag| switch (tag) {
-                inline else => |payload, name| {
-                    try self.mergeChild(&metrics, "tag_type." ++ @tagName(name), payload, depth);
-                },
-            },
-        }
-        try self.mergeSlice(&metrics, desc.members, "elements", depth);
-        return metrics;
     }
 
     fn visitFunction(
@@ -1099,13 +1074,13 @@ const Validator = struct {
         depth: usize,
     ) CheckError!Metrics {
         try self.enterDepth(depth);
-        try check.functionHeader(&function, is_named, self);
+        try self.run(check.functionHeader, .{ &function, is_named });
         try self.checkSpelling(.doc, function.doc_comment);
         try self.checkSpelling(.extern_lib, function.modifier);
-        _ = try check.functionParams(function.parameters, is_named, self);
+        try self.run(check.functionParams, .{ function.parameters, is_named });
         const cost: usize = if (!is_named or function.modifier == .@"extern") 1 else 2;
         var metrics = try self.beginNode(cost);
-        try self.mergeSlice(&metrics, function.parameters, "elements", depth);
+        try self.mergeSlice(&metrics, function.parameters, "parameters", depth);
         const clauses = .{ "alignment", "addrspace", "linksection", "calling_convention" };
         inline for (clauses ++ .{"return_type"}) |slot|
             try self.mergeChild(&metrics, slot, @field(function, slot), depth);
@@ -1119,38 +1094,21 @@ const Validator = struct {
         return switch (stmt) {
             .declaration => |binding| {
                 try self.checkSlot("declaration.name", .binding, binding.name);
-                return self.visitDecl(binding.declaration, true, depth);
+                try self.run(check.declaration, .{ binding.declaration, true, .private });
+                var metrics = try self.beginNode(1);
+                try self.visitStructFields(&metrics, "", binding.declaration, depth);
+                return metrics;
             },
             inline .@"comptime", .@"defer", .@"errdefer" => |payload, tag| {
                 const slot = @tagName(tag);
-                const sub = check.prefixSink(self, .{ .slot = slot });
-                try check.branchStatement(payload, false, sub);
+                check.branchStatement(payload, false) catch |err|
+                    return self.fail(&.{.{ .slot = slot }}, err);
                 var metrics = try self.beginNode(1);
                 try self.mergeChild(&metrics, slot, payload, depth);
                 return metrics;
             },
             inline else => |payload| self.visitValue(payload, depth),
         };
-    }
-
-    fn visitControlFlow(self: *Self, stmt: anytype, depth: usize) CheckError!Metrics {
-        const StmtType = @TypeOf(stmt);
-        try self.enterDepth(depth);
-        const prefix = switch (StmtType) {
-            ControlFlow.If => "if",
-            ControlFlow.While => "while",
-            ControlFlow.For => "for",
-            else => comptime unreachable,
-        };
-        if (StmtType == ControlFlow.For)
-            try check.forHeader(stmt.inputs.len, stmt.captures.len, self);
-        const body_slot = if (StmtType == ControlFlow.If) "then_body" else "body";
-        const body = if (StmtType == ControlFlow.If) stmt.then_body else stmt.body;
-        const else_body = if (StmtType == ControlFlow.For)
-            stmt.else_body
-        else if (stmt.else_branch) |branch| branch.body else null;
-        try check.controlBranches(prefix, body_slot, body, else_body, self);
-        return self.visitNodeStruct(prefix ++ ".", stmt, depth);
     }
 
     fn visitExpr(self: *Self, expr: Expression, depth: usize) CheckError!Metrics {
@@ -1189,7 +1147,8 @@ const Validator = struct {
                     .slice => {
                         if (comptime ptr.child != u8 and ptr.child != []const u8)
                             @compileError("unhandled expression slice: " ++ @tagName(tag));
-                        if (self.options.validate_token_spellings) try check.exprLeaf(expr, self);
+                        if (self.options.validate_token_spellings)
+                            try self.run(check.exprLeaf, .{expr});
                     },
                     .one => try self.mergeChild(&metrics, @tagName(tag), payload, depth),
                     else => @compileError("unhandled expression pointer: " ++ @tagName(tag)),
