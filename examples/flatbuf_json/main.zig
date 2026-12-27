@@ -4,7 +4,6 @@
 
 const std = @import("std");
 const zast = @import("zast");
-const Ident = zast.Identifier;
 pub const Schema = @import("reflection").Schema;
 
 pub const json = @embedFile("reading.json");
@@ -14,51 +13,47 @@ pub const expected_source = @embedFile("expected.zig");
 /// the caller owns the returned `OwnedAst` and releases it with `deinit(allocator)`.
 /// This lesson maps only UByte enums and objects containing UInt fields.
 pub fn toAst(allocator: std.mem.Allocator, schema: Schema) !zast.AstContext.OwnedAst {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const desc = arena.allocator();
+    var builder = zast.Builder.init(allocator);
+    defer builder.deinit();
     var context = try zast.AstContext.init(allocator);
     defer context.deinit(allocator);
 
     for (schema.enums) |schema_enum| {
         if (schema_enum.is_union or schema_enum.underlying_type.base_type != .UByte)
             return error.UnsupportedEnumBacking;
-        const members = try desc.alloc(zast.Container.Member, schema_enum.values.len);
-        for (schema_enum.values, members) |enum_value, *member| {
+        var enum_desc = builder.enumBuilder(.{
+            .backing_type = zast.Expression.ident("u8"),
+            .non_exhaustive = schema_enum.values.len < 256,
+        });
+        for (schema_enum.values) |enum_value| {
             const value = std.math.cast(u8, enum_value.value) orelse return error.InvalidEnumValue;
-            member.* = .{ .field = .{
-                .name = try Ident.escape(desc, enum_value.name, .{}),
-                .value = try zast.Literal.uint(desc, .decimal, value),
-            } };
+            try enum_desc.enumTag(enum_value.name, value);
         }
-        const decl: zast.Container = .{
-            .kind = .{ .@"enum" = .{
-                .backing_type = .{ .identifier = "u8" },
-                .non_exhaustive = members.len < 256,
-            } },
-            .members = members,
-        };
-        const enum_name = try Ident.escape(desc, schema_enum.name, .{});
-        try context.emitChecked(allocator, decl, enum_name, .public);
+        try context.emitChecked(
+            allocator,
+            try enum_desc.finish(),
+            try builder.escape(schema_enum.name),
+            .public,
+        );
     }
 
     for (schema.objects) |object| {
         if (object.is_struct) return error.UnsupportedObject;
-        const members = try desc.alloc(zast.Container.Member, object.fields.len);
-        for (object.fields, members) |field, *member| {
+        var struct_desc = builder.structBuilder(.{});
+        for (object.fields) |field| {
             if (field.type.base_type != .UInt or field.type.index != -1 or
                 field.optional or field.deprecated or field.required or field.offset64)
                 return error.UnsupportedField;
             const default_val = std.math.cast(u32, field.default_integer) orelse
                 return error.InvalidDefault;
-            member.* = .{ .field = .{
-                .name = try Ident.escape(desc, field.name, .{}),
-                .type_expression = .{ .identifier = "u32" },
-                .value = try zast.Literal.uint(desc, .decimal, default_val),
-            } };
+            try struct_desc.field(field.name, zast.Expression.ident("u32"), default_val, .{});
         }
-        const decl: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = members };
-        try context.emitChecked(allocator, decl, try Ident.escape(desc, object.name, .{}), .public);
+        try context.emitChecked(
+            allocator,
+            try struct_desc.finish(),
+            try builder.escape(object.name),
+            .public,
+        );
     }
     return context.finishOwned(allocator);
 }

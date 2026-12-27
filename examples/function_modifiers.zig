@@ -33,106 +33,86 @@
 const std = @import("std");
 const zast = @import("zast");
 const support = @import("support.zig");
-const ast = support.ast;
-const Bld = support.Bld;
+const Expr = zast.Expression;
 
 pub fn main(init: std.process.Init) !void {
     var builder = zast.Builder.init(init.gpa);
     defer builder.deinit();
-    const bld: Bld = .{ .inner = &builder };
 
-    const byte_type = try builder.identRaw("u8");
-    const half_type = try builder.identRaw("u16");
-    const word_type = try builder.identRaw("u32");
-    const elem_type = try builder.ident("T");
-    const header_type = try builder.ident("PacketHeader");
     const c_callconv = try builder.enumLit("c");
-    const c_lib = (try builder.string("c")).string_literal;
+    const c_lib = Expr.str("c").string_literal;
+    const elem_ty = Expr.ident("T");
+    const header_ty = Expr.ident("PacketHeader");
 
-    const packet_header = try builder.create(zast.Container, .{
-        .kind = .{ .@"struct" = .{ .layout = .@"packed", .backing_type = word_type.* } },
-        .members = &.{
-            ast.fieldMem("version", byte_type.*, null),
-            ast.fieldMem("flags", byte_type.*, null),
-            ast.fieldMem("length", half_type.*, null),
-        },
+    var packet_header = builder.structBuilder(.{
+        .layout = .@"packed",
+        .backing_type = Expr.ident("u32"),
     });
-    const callback_sig = try builder.create(zast.FunctionDeclaration, .{
-        .parameters = &.{Bld.param(null, word_type)},
-        .return_type = word_type.*,
-        .calling_convention = c_callconv.*,
-    });
-    const callback_alias = try builder.create(zast.Declaration, .{ .value = (try bld.ptr(.{
-        .child_type = try builder.expr(.function_type, callback_sig),
-        .is_const = true,
-    })).* });
-    const crc32_step = try builder.create(zast.FunctionDeclaration, .{
+    try packet_header.field("version", Expr.ident("u8"), null, .{});
+    try packet_header.field("flags", Expr.ident("u8"), null, .{});
+    try packet_header.field("length", Expr.ident("u16"), null, .{});
+
+    const callback_alias: zast.Declaration = .{
+        .value = (try builder.typeOf(*const fn (u32) callconv(.c) u32)).*,
+    };
+    const crc32_step = try builder.func(&.{
+        try builder.param("state", Expr.ident("u32"), .{}),
+        try builder.param("byte", Expr.ident("u8"), .{}),
+    }, Expr.ident("u32"), &.{}, .{
         .modifier = .{ .@"extern" = c_lib },
-        .parameters = &.{ Bld.param("state", word_type), Bld.param("byte", byte_type) },
-        .calling_convention = c_callconv.*,
-        .return_type = word_type.*,
+        .calling_convention = c_callconv,
     });
-    const platform_fence = try builder.create(zast.FunctionDeclaration, .{
+    const platform_fence = try builder.func(&.{}, null, &.{}, .{
         .modifier = .{ .@"extern" = null },
     });
 
-    const lane_array = try bld.arr(4, elem_type);
-    const total = try builder.ident("total");
-    const lane = try builder.ident("lane");
-    const dst_lane = try bld.index(try bld.derefIdent("dst"), lane);
-    const src_lane = try bld.index(try bld.derefIdent("src"), lane);
-    const zero = try builder.uint(0);
+    const lane_array = try builder.array(4, elem_ty);
+    const dst_lane = try builder.index(try builder.deref(Expr.ident("dst")), Expr.ident("lane"));
+    const src_lane = try builder.index(try builder.deref(Expr.ident("src")), Expr.ident("lane"));
+    var add_body = builder.blockBuilder(null);
+    const total = try add_body.varDecl("total", elem_ty, 0);
+    try add_body.append(try builder.stmt(.@"for", .{
+        .is_inline = true,
+        .inputs = &.{.{ .range = .{ .start = Expr.int(0), .end = Expr.int(4) } }},
+        .captures = &.{.{ .name = "lane" }},
+        .body = try builder.body(&.{
+            try builder.stmtOpAssign(.add_wrap, dst_lane, src_lane),
+            try builder.stmtOpAssign(.add_wrap, total, dst_lane),
+        }),
+    }));
+    try add_body.ret(total);
 
-    const add_lanes = try builder.create(zast.FunctionDeclaration, .{
+    const add_lanes = try builder.func(&.{
+        try builder.param("T", Expr.ident("type"), .{ .qualifier = .@"comptime" }),
+        try builder.param("src", try builder.ptr(lane_array, .{ .is_const = true }), .{
+            .qualifier = .@"noalias",
+        }),
+        try builder.param("dst", try builder.ptr(lane_array, .{}), .{ .qualifier = .@"noalias" }),
+    }, elem_ty, &add_body, .{
         .modifier = .@"inline",
-        .parameters = &.{
-            ast.qualParam("T", .@"comptime", (try builder.identRaw("type")).*),
-            ast.qualParam("src", .@"noalias", (try bld.ptr(.{
-                .child_type = lane_array,
-                .is_const = true,
-            })).*),
-            ast.qualParam("dst", .@"noalias", (try bld.ptr(.{ .child_type = lane_array })).*),
-        },
         .inferred_error_set = true,
-        .return_type = elem_type.*,
-        .body = .{ .statements = &.{
-            ast.localVar("total", elem_type.*, zero.*),
-            try builder.stmt(.@"for", .{
-                .is_inline = true,
-                .inputs = &.{.{ .range = .{ .start = zero.*, .end = (try builder.uint(4)).* } }},
-                .captures = &.{.{ .name = "lane" }},
-                .body = ast.block(&.{
-                    ast.assign(.add_wrap, dst_lane.*, src_lane.*),
-                    ast.assign(.add_wrap, total.*, dst_lane.*),
-                }),
-            }),
-            ast.retPtr(total),
-        } },
     });
 
-    const header_param = try builder.ident("header");
-    const header_len = try bld.field(header_param, "length");
-    const checksum_call = try builder.expr(.call, .{
-        .callee = try builder.ident("crc32Step"),
-        .arguments = &.{ header_len.*, (try bld.field(header_param, "flags")).* },
+    const header_len = try builder.field(Expr.ident("header"), "length");
+    const checksum_call = try builder.call(Expr.ident("crc32Step"), .{
+        header_len,
+        try builder.field(Expr.ident("header"), "flags"),
     });
-    const compute_checksum = try builder.create(zast.FunctionDeclaration, .{
+    const compute_checksum = try builder.func(&.{
+        try builder.param("header", header_ty, .{}),
+    }, Expr.ident("u32"), &.{try builder.stmtReturn(checksum_call)}, .{
         .modifier = .@"noinline",
-        .parameters = &.{Bld.param("header", header_type)},
-        .alignment = (try builder.uint(16)).*,
-        .return_type = word_type.*,
-        .body = .{ .statements = &.{ast.retPtr(checksum_call)} },
+        .alignment = Expr.intPtr(16),
     });
-    const header_length = try builder.create(zast.FunctionDeclaration, .{
+    const header_length = try builder.func(&.{
+        try builder.param("header", header_ty, .{}),
+    }, Expr.ident("u16"), &.{try builder.stmtReturn(header_len)}, .{
         .modifier = .@"export",
-        .parameters = &.{Bld.param("header", header_type)},
-        .calling_convention = c_callconv.*,
-        .return_type = half_type.*,
-        .body = .{ .statements = &.{ast.retPtr(header_len)} },
+        .calling_convention = c_callconv,
     });
 
     try support.printDeclarations(init, .{
-        .{ packet_header, "PacketHeader", .public },
+        .{ try packet_header.finish(), "PacketHeader", .public },
         .{ callback_alias, "CCallback", .public },
         .{ crc32_step, "crc32Step", .public },
         .{ platform_fence, "platformFence", .private },

@@ -1,9 +1,9 @@
 //! Run with `zig build run-builder`.
-//! `Builder` owns generated descriptors in an arena (`create`, `make`, `expr`,
-//! `stmt`, `reset`, `allocator`), escapes keywords, punctuation, and captures
-//! (`escape`, `escapeCapture`), formats wide typed literals (`bigUintDecimal`,
-//! `bigUintHex`, `int`, `string`, `char`, `boolean`, `undefExpr`), and produces
-//! deterministic fresh names via `NameScope`.
+//! `Builder` owns generated descriptors in an arena (`structBuilder`,
+//! `blockBuilder`, `typeOf`, `reset`), escapes keywords, punctuation, and
+//! captures (`escape`, `escapeCapture`), formats wide typed literals
+//! (`bigUintDecimal`, `bigUintHex`, `int`, `string`, `char`, `boolean`,
+//! `undefExpr`), and produces deterministic fresh names via `NameScope`.
 //!
 //! Expected output:
 //! ```zig
@@ -34,102 +34,73 @@
 const std = @import("std");
 const zast = @import("zast");
 const support = @import("support.zig");
-const ast = support.ast;
-const Bld = support.Bld;
+const Expr = zast.Expression;
 
 pub fn main(init: std.process.Init) !void {
     var builder = zast.Builder.init(init.gpa);
     defer builder.deinit();
-    const bld: Bld = .{ .inner = &builder };
 
-    const byte_type = try builder.identRaw("u8");
-    const word_type = try builder.identRaw("u64");
-    const wide_type = try builder.identRaw("u256");
-    const text_type = try bld.slice(byte_type, true);
-    const min_i64 = try builder.int(std.math.minInt(i64));
-    const literals = try builder.create(zast.Container, .{
-        .kind = .{ .@"struct" = .{} },
-        .members = &.{
-            .{ .field = try builder.make(zast.Field, .{
-                .name = try builder.escape("const"),
-                .type_expression = (try builder.identRaw("bool")).*,
-                .value = zast.Builder.boolean(true).*,
-            }) },
-            ast.fieldMem(try builder.escape("lane-id"), byte_type.*, (try builder.uint(0)).*),
-            Bld.pubConst("prime", word_type, try builder.uintHex(@as(u64, 0xffffffff00000001))),
-            Bld.pubConst(
-                "decimal_wide",
-                wide_type,
-                try builder.bigUintDecimal("123456789012345678901234567890"),
-            ),
-            Bld.pubConst(
-                "wide",
-                wide_type,
-                try builder.bigUintHex("100000000000000000000000000000001"),
-            ),
-            Bld.pubConst("min_signed", try builder.identRaw("i64"), min_i64),
-            Bld.pubConst("label", text_type, try builder.string("line1\nline2")),
-            Bld.pubConst("separator", byte_type, try builder.char('\n')),
-        },
-    });
-    try support.printDeclaration(init, literals, "Literals", .public);
+    var literals = builder.structBuilder(.{});
+    try literals.field("const", Expr.ident("bool"), true, .{});
+    try literals.field("lane-id", Expr.ident("u8"), 0, .{});
+    try literals.pubConst(
+        "prime",
+        Expr.ident("u64"),
+        try builder.uintHex(@as(u64, 0xffffffff00000001)),
+    );
+    try literals.pubConst(
+        "decimal_wide",
+        Expr.ident("u256"),
+        try builder.bigUintDecimal("123456789012345678901234567890"),
+    );
+    try literals.pubConst(
+        "wide",
+        Expr.ident("u256"),
+        try builder.bigUintHex("100000000000000000000000000000001"),
+    );
+    try literals.pubConst("min_signed", Expr.ident("i64"), std.math.minInt(i64));
+    const label_val = try builder.string("line1\nline2");
+    try literals.pubConst("label", try builder.typeOf([]const u8), label_val);
+    try literals.pubConst("separator", Expr.ident("u8"), try builder.char('\n'));
+    try support.printDeclaration(init, try literals.finish(), "Literals", .public);
 
     // Release the previous arena and `NameScope` before building the next declaration.
     _ = builder.reset(.retain_capacity);
 
-    const lane_word = try builder.identRaw("u64");
-    const opt_word = try builder.expr(.optional_type, lane_word);
     // Reserve existing bindings so `freshName` deterministically skips `stage_0`.
     _ = try builder.reserveName("values");
     _ = try builder.reserveName("stage_0");
 
-    const values = try builder.ident("values");
-    const scratch = try builder.ident("scratch");
-    const first_lane = try bld.index(values, try builder.uint(0));
+    const values = Expr.identPtr("values");
+    const first_lane = try builder.index(values, 0);
     const escaped_capture = try builder.escapeCapture("var");
 
-    const arena = builder.allocator();
-    var statements: std.ArrayList(zast.Block.Statement) = .empty;
-    try statements.append(arena, try builder.stmt(.declaration, .{
-        .name = "scratch",
-        .declaration = .{
-            .kind = .variable,
-            .type_expression = lane_word.*,
-            .value = zast.Builder.undefExpr().*,
-        },
-    }));
-    const inv_cap = try builder.expr(.unary, .{
-        .operator = .bit_not,
-        .operand = try builder.identRaw(escaped_capture),
-    });
-    try statements.append(arena, try builder.stmt(.@"if", .{
-        .condition = try builder.ident("seed"),
+    var body = builder.blockBuilder(null);
+    const scratch = try body.varDecl("scratch", Expr.ident("u64"), zast.Builder.undefExpr());
+    const inv_cap = try builder.unary(.bit_not, try builder.identRaw(escaped_capture));
+    try body.append(try builder.stmt(.@"if", .{
+        .condition = Expr.identPtr("seed"),
         .payload_capture = .{ .name = escaped_capture },
-        .then_body = ast.block(&.{ast.assign(null, scratch.*, inv_cap.*)}),
-        .else_branch = .{ .body = ast.block(&.{ast.assign(null, scratch.*, first_lane.*)}) },
+        .then_body = try builder.body(&.{try builder.stmtAssign(scratch, inv_cap)}),
+        .else_branch = .{
+            .body = try builder.body(&.{try builder.stmtAssign(scratch, first_lane)}),
+        },
     }));
 
     var running = scratch;
-    for (1..3) |index| {
-        const step_name = try builder.freshName("stage");
-        const lane = try bld.index(values, try builder.uint(index));
-        const sum = try bld.bin(.add_wrap, running, lane);
-        try statements.append(arena, ast.localVal(step_name, sum.*));
-        running = try builder.identRaw(step_name);
+    for (1..3) |lane_idx| {
+        const lane = try builder.index(values, lane_idx);
+        running = try body.letFresh("stage", try builder.binary(.add_wrap, running, lane));
     }
 
-    // Punctuated fresh names are escaped once; `identRaw` avoids double-escaping.
-    const final_name = try builder.freshName("lane-mix");
-    try statements.appendSlice(arena, &.{
-        ast.localVal(final_name, (try bld.bin(.add_wrap, running, first_lane)).*),
-        ast.retPtr(try builder.identRaw(final_name)),
-    });
+    // Punctuated fresh names are escaped once without double-escaping.
+    const final_sum = try builder.binary(.add_wrap, running, first_lane);
+    const final_ref = try body.letFresh("lane-mix", final_sum);
+    try body.ret(final_ref);
 
-    const input_type = try bld.ptr(.{ .child_type = try bld.arr(3, lane_word), .is_const = true });
-    const mix_lanes = try builder.create(zast.FunctionDeclaration, .{
-        .parameters = &.{ Bld.param("values", input_type), Bld.param("seed", opt_word) },
-        .return_type = lane_word.*,
-        .body = .{ .statements = statements.items },
-    });
+    const mix_lanes = try builder.func(&.{
+        try builder.param("values", try builder.typeOf(*const [3]u64), .{}),
+        try builder.param("seed", try builder.typeOf(?u64), .{}),
+    }, Expr.ident("u64"), &body, .{});
     try support.printDeclaration(init, mix_lanes, "mixLanes", .public);
 }

@@ -153,51 +153,6 @@ pub const ast = struct {
         return .{ .field = .{ .name = name, .type_expression = type_expr, .value = value } };
     }
     pub fn pubConst(name: []const u8, type_expr: ?Expr, value: Expr) Member {
-        return .{ .declaration = .{
-            .name = name,
-            .visibility = .public,
-            .declaration = .{ .type_expression = type_expr, .value = value },
-        } };
-    }
-};
-
-/// Arena-backed `Builder` shorthands bound to a caller-owned `zast.Builder`.
-pub const Bld = struct {
-    inner: *zast.Builder,
-
-    pub fn field(self: Bld, base: Ptr, name: []const u8) !Ptr {
-        return self.inner.expr(.postfix, .{ .base = base, .operation = .{ .field = name } });
-    }
-    pub fn index(self: Bld, base: Ptr, idx: Ptr) !Ptr {
-        return self.inner.expr(.postfix, .{ .base = base, .operation = .{ .index = idx } });
-    }
-    pub fn derefIdent(self: Bld, name: []const u8) !Ptr {
-        const base = try self.inner.ident(name);
-        return self.inner.expr(.postfix, .{ .base = base, .operation = .deref });
-    }
-    pub fn bin(self: Bld, tag: BinOp, left: Ptr, right: Ptr) !Ptr {
-        return self.inner.expr(.binary, .{ .operator = tag, .left = left, .right = right });
-    }
-    pub fn ptr(self: Bld, spec: Expr.PointerType) !Ptr {
-        return self.inner.expr(.pointer_type, &spec);
-    }
-    pub fn slice(self: Bld, child: Ptr, is_const: bool) !Ptr {
-        return self.ptr(.{ .kind = .{ .slice = null }, .child_type = child, .is_const = is_const });
-    }
-    pub fn arr(self: Bld, len: usize, child: Ptr) !Ptr {
-        const count = try self.inner.uint(len);
-        return self.inner.expr(.array_type, .{ .length = count, .child_type = child });
-    }
-    pub fn stmtBody(self: Bld, statement: Stmt) !Body {
-        return .{ .statement = try self.inner.create(Stmt, statement) };
-    }
-    pub fn exprBody(self: Bld, expr: Expr) !Body {
-        return self.stmtBody(.{ .expression = expr });
-    }
-    pub fn param(name: ?[]const u8, type_expr: Ptr) Param {
-        return ast.param(name, type_expr.*);
-    }
-    pub fn pubConst(name: []const u8, type_expr: Ptr, value: Ptr) Member {
-        return ast.pubConst(name, type_expr.*, value.*);
+        return Member.pubConst(name, type_expr, value);
     }
 };

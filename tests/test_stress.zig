@@ -121,55 +121,38 @@ fn emitStraightLineEvaluator(
     const pair_count = statement_count / 2;
     var bld = Builder.init(alloc);
     defer bld.deinit();
-    const ops: Bld = .{ .builder = &bld };
 
     const field_ty = try bld.ident("Field");
     const state_id = try bld.ident("state");
     const out_id = try bld.ident("constraints");
-    const field_add = try ops.field(field_ty, "add");
-    const field_sub = try ops.field(field_ty, "sub");
-    const field_mul = try ops.field(field_ty, "mul");
-    const field_from = try ops.field(field_ty, "fromInt");
+    const field_add = try bld.field(field_ty, "add");
+    const field_sub = try bld.field(field_ty, "sub");
+    const field_mul = try bld.field(field_ty, "mul");
+    const field_from = try bld.field(field_ty, "fromInt");
 
     var slots: [8]*const Expression = undefined;
-    for (&slots, 0..) |*slot, lane| slot.* = try ops.index(state_id, try bld.uint(lane));
+    for (&slots, 0..) |*slot, lane| slot.* = try bld.index(state_id, lane);
 
-    const stmts = try alloc.alloc(Block.Statement, statement_count);
-    defer alloc.free(stmts);
+    var body = bld.blockBuilder(null);
+    try body.list.ensureTotalCapacity(bld.allocator(), statement_count);
     var prev = slots[0];
     for (0..pair_count) |pair_idx| {
-        const step_name = try bld.freshName("step");
-        const prod = try ops.call(field_mul, &.{ prev.*, slots[pair_idx % 8].* });
-        const bias = try ops.call(field_from, &.{(try bld.uint(pair_idx + 1)).*});
-        const next_val = try ops.call(field_add, &.{ prod.*, bias.* });
-        stmts[pair_idx * 2] = try ops.declStmt(.constant, step_name, null, next_val.*);
-
-        const step_ref = try bld.identRaw(step_name);
-        const out_slot = try ops.index(out_id, try bld.uint(pair_idx));
-        const next_slot = slots[(pair_idx + 1) % 8];
-        const residual = try ops.call(field_sub, &.{ step_ref.*, next_slot.* });
-        stmts[pair_idx * 2 + 1] = try ops.setStmt(out_slot.*, residual.*);
+        const prod = try bld.call(field_mul, .{ prev, slots[pair_idx % 8] });
+        const bias = try bld.call(field_from, .{pair_idx + 1});
+        const next_val = try bld.call(field_add, .{ prod, bias });
+        const step_ref = try body.letFresh("step", next_val);
+        const residual = try bld.call(field_sub, .{ step_ref, slots[(pair_idx + 1) % 8] });
+        try body.assign(try bld.index(out_id, pair_idx), residual);
         prev = step_ref;
     }
 
-    const state_ty = try ops.ptrType(.{
-        .kind = .single,
-        .child_type = try ops.arrType(8, field_ty),
-        .is_const = true,
-    });
-    const out_ty = try ops.ptrType(.{
-        .kind = .single,
-        .child_type = try ops.arrType(pair_count, field_ty),
-    });
-    const func_desc = try bld.create(FunctionDeclaration, .{
-        .modifier = .@"inline",
-        .parameters = &.{
-            Bld.param("Field", (try bld.identRaw("type")).*, .@"comptime"),
-            Bld.param("state", state_ty.*, .@"noalias"),
-            Bld.param("constraints", out_ty.*, .@"noalias"),
-        },
-        .body = .{ .statements = stmts },
-    });
+    const state_ty = try bld.ptr(try bld.array(8, field_ty), .{ .is_const = true });
+    const out_ty = try bld.ptr(try bld.array(pair_count, field_ty), .{});
+    const func_desc = try bld.func(&.{
+        try bld.param("Field", Expression.ident("type"), .{ .qualifier = .@"comptime" }),
+        try bld.param("state", state_ty, .{ .qualifier = .@"noalias" }),
+        try bld.param("constraints", out_ty, .{ .qualifier = .@"noalias" }),
+    }, null, &body, .{ .modifier = .@"inline" });
     try ctx.emitChecked(alloc, func_desc, func_name, .public);
 }
 
@@ -177,7 +160,6 @@ fn emitStraightLineEvaluator(
 fn emitWideConstructs(alloc: Allocator, ctx: *AstContext, width: usize) !void {
     var bld = Builder.init(alloc);
     defer bld.deinit();
-    const ops: Bld = .{ .builder = &bld };
 
     const fields = try alloc.alloc(Expression.InitializerField, width);
     defer alloc.free(fields);
@@ -189,17 +171,13 @@ fn emitWideConstructs(alloc: Allocator, ctx: *AstContext, width: usize) !void {
         args[idx] = val;
     }
 
-    const wide_init: Expression.Initializer = .{ .entries = .{ .fields = fields } };
-    const init_decl = try bld.create(Declaration, .{
-        .value = (try bld.expr(.initializer, &wide_init)).*,
-    });
-    try ctx.emitChecked(alloc, init_decl, "wide_struct", .public);
+    const init_val = try bld.structInit(null, fields);
+    try ctx.emitChecked(alloc, Declaration{ .value = init_val.* }, "wide_struct", .public);
 
-    const call_expr = try ops.call(try bld.ident("sink"), args);
-    const wide_func = try bld.create(FunctionDeclaration, .{
-        .parameters = &.{Bld.param("sink", null, .none)},
-        .body = .{ .statements = &.{try ops.setStmt((try bld.identRaw("_")).*, call_expr.*)} },
-    });
+    const call_expr = try bld.call(Expression.ident("sink"), args);
+    const wide_func = try bld.func(&.{
+        try bld.param("sink", null, .{}),
+    }, null, &.{try bld.stmtAssign(Expression.ident("_"), call_expr)}, .{});
     try ctx.emitChecked(alloc, wide_func, "wideCall", .public);
 }
 
@@ -214,22 +192,18 @@ fn emitDeepExpression(
 ) !void {
     var bld = Builder.init(alloc);
     defer bld.deinit();
-    const ops: Bld = .{ .builder = &bld };
 
-    const word_ty = try bld.identRaw("u64");
     const one_lit = try bld.uint(1);
     var cur = try bld.ident("seed");
     for (0..depth) |_| {
         cur = if (associate_right)
-            try ops.bin(.add_wrap, one_lit, cur)
+            try bld.binary(.add_wrap, one_lit, cur)
         else
-            try ops.bin(.add_wrap, cur, one_lit);
+            try bld.binary(.add_wrap, cur, one_lit);
     }
-    const func_desc = try bld.create(FunctionDeclaration, .{
-        .parameters = &.{Bld.param("seed", word_ty.*, .none)},
-        .return_type = word_ty.*,
-        .body = .{ .statements = &.{try ops.retStmt(cur)} },
-    });
+    const func_desc = try bld.func(&.{
+        try bld.param("seed", Expression.ident("u64"), .{}),
+    }, Expression.ident("u64"), &.{try bld.stmtReturn(cur)}, .{});
     const item = .{ .descriptor = func_desc, .name = "deepExpr", .visibility = .public };
     try ctx.emitRoot(alloc, .decl, item, .{ .validation = opts, .diagnostic = diag_out });
 }
