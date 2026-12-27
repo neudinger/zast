@@ -76,6 +76,7 @@ const std = @import("std");
 const check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
 const Block = @import("Block.zig");
+const Container = @import("Container.zig");
 const ControlFlow = @import("ControlFlow.zig");
 const Declaration = @import("Declaration.zig");
 const Expression = @import("Expression.zig").Expression;
@@ -139,6 +140,293 @@ scope: Identifier.NameScope = .empty,
 owned_ptrs: NodeKey.Map(void) = .empty,
 /// Reusable arena-backed per-call memoization table for shared external pointers and slices.
 clone_memo: CloneMemo = .empty,
+
+/// Options for `Builder.structBuilder` (layout, backing type, and container doc comment).
+pub const StructOptions = struct {
+    layout: Container.Layout = .automatic,
+    backing_type: ?Expression = null,
+    doc_comment: ?[]const u8 = null,
+};
+
+/// Options for `Builder.enumBuilder` (backing type, non-exhaustive catch-all, and doc comment).
+pub const EnumOptions = struct {
+    backing_type: ?Expression = null,
+    non_exhaustive: bool = false,
+    doc_comment: ?[]const u8 = null,
+};
+
+/// Stack-allocated statement accumulator backed by a parent `Builder`'s arena.
+///
+/// Requires no separate `deinit`: all appended statements and expressions live in `builder`'s
+/// arena and are released when `builder.deinit()` or `builder.reset(...)` runs.
+pub const BlockBuilder = struct {
+    builder: *Self,
+    label: ?[]const u8 = null,
+    list: std.ArrayList(Block.Statement) = .empty,
+
+    fn appendBinding(
+        self: *BlockBuilder,
+        kind: BindingKind,
+        escaped_name: []const u8,
+        type_expr: anytype,
+        value: anytype,
+    ) BuildError!*const Expression {
+        const decl_stmt = try self.builder.stmtDeclRaw(kind, escaped_name, type_expr, value);
+        try self.list.append(self.builder.allocator(), decl_stmt);
+        return self.builder.identRaw(escaped_name);
+    }
+
+    /// Emit `const <escaped raw_name> = <value>;` and return `*const Expression` referencing it.
+    pub fn let(
+        self: *BlockBuilder,
+        raw_name: []const u8,
+        value: anytype,
+    ) BuildError!*const Expression {
+        return self.appendBinding(.constant, try self.builder.escape(raw_name), null, value);
+    }
+
+    /// Allocate a fresh `{raw_prefix}_{n}` name, emit `const {name} = <value>;`, and return its
+    /// `*const Expression` handle.
+    pub fn letFresh(
+        self: *BlockBuilder,
+        raw_prefix: []const u8,
+        value: anytype,
+    ) (BuildError || errors.IndexError)!*const Expression {
+        return self.appendBinding(.constant, try self.builder.freshName(raw_prefix), null, value);
+    }
+
+    /// Emit `var <escaped raw_name>[: type_expr] = <value>;` and return its `*const Expression`.
+    pub fn varDecl(
+        self: *BlockBuilder,
+        raw_name: []const u8,
+        type_expr: anytype,
+        value: anytype,
+    ) BuildError!*const Expression {
+        return self.appendBinding(.variable, try self.builder.escape(raw_name), type_expr, value);
+    }
+
+    /// Append a plain assignment statement (`target = value;`).
+    pub fn assign(self: *BlockBuilder, target: anytype, value: anytype) BuildError!void {
+        const stmt_val = try self.builder.stmtAssign(target, value);
+        try self.list.append(self.builder.allocator(), stmt_val);
+    }
+
+    /// Append a compound assignment statement (`target <operator>= value;`).
+    pub fn opAssign(
+        self: *BlockBuilder,
+        operator: Block.CompoundAssignOperator,
+        target: anytype,
+        value: anytype,
+    ) BuildError!void {
+        const stmt_val = try self.builder.stmtOpAssign(operator, target, value);
+        try self.list.append(self.builder.allocator(), stmt_val);
+    }
+
+    /// Append a `return;` or `return value;` statement.
+    pub fn ret(self: *BlockBuilder, value: anytype) BuildError!void {
+        const stmt_val = try self.builder.stmtReturn(value);
+        try self.list.append(self.builder.allocator(), stmt_val);
+    }
+
+    /// Validate, deep-clone, and append any `Block.Statement` to this block.
+    pub fn append(self: *BlockBuilder, statement: Block.Statement) BuildError!void {
+        const cloned = try self.builder.cloneAs(Block.Statement, statement);
+        try self.list.append(self.builder.allocator(), cloned);
+    }
+
+    /// Return the accumulated arena-owned statement slice.
+    pub fn statements(self: *const BlockBuilder) []const Block.Statement {
+        return self.list.items;
+    }
+
+    /// Build a `Block` borrowing the accumulated arena-owned statements slice.
+    pub fn finish(self: *const BlockBuilder) Block {
+        return .{ .label = self.label, .statements = self.list.items };
+    }
+
+    /// Wrap `finish()` as a `ControlFlow.Body` (`.block`).
+    pub fn body(self: *const BlockBuilder) ControlFlow.Body {
+        return .{ .block = self.finish() };
+    }
+};
+
+/// Stack-allocated container member accumulator backed by a parent `Builder`'s arena.
+///
+/// Requires no separate `deinit`: call `finish()` to allocate and validate the `*const Container`.
+pub const ContainerBuilder = struct {
+    builder: *Self,
+    kind: Container.Kind,
+    doc_comment: ?[]const u8 = null,
+    members: std.ArrayList(Container.Member) = .empty,
+
+    /// Optional field metadata (`doc_comment`, `is_comptime`, `alignment`).
+    pub const FieldOptions = struct {
+        doc_comment: ?[]const u8 = null,
+        is_comptime: bool = false,
+        alignment: ?*const Expression = null,
+    };
+
+    /// Append a container field, escaping `raw_name`.
+    pub fn field(
+        self: *ContainerBuilder,
+        raw_name: []const u8,
+        type_expr: anytype,
+        default_val: anytype,
+        options: FieldOptions,
+    ) BuildError!void {
+        try check.docComment(options.doc_comment);
+        const doc = if (options.doc_comment) |text| try self.builder.dupeOwned(text) else null;
+        const member: Container.Member = .{ .field = .{
+            .doc_comment = doc,
+            .is_comptime = options.is_comptime,
+            .name = try self.builder.escape(raw_name),
+            .type_expression = try self.builder.toOptExpr(type_expr),
+            .alignment = try self.builder.toOptExpr(options.alignment),
+            .value = try self.builder.toOptExpr(default_val),
+        } };
+        try self.members.append(self.builder.allocator(), member);
+    }
+
+    /// Append an enum tag field (`<escaped raw_name>[ = value],`).
+    pub fn enumTag(
+        self: *ContainerBuilder,
+        raw_name: []const u8,
+        value: anytype,
+    ) BuildError!void {
+        return self.field(raw_name, null, value, .{});
+    }
+
+    fn addConst(
+        self: *ContainerBuilder,
+        visibility: Declaration.Visibility,
+        raw_name: []const u8,
+        type_expr: anytype,
+        value: anytype,
+    ) BuildError!void {
+        const member: Container.Member = .{ .declaration = .{
+            .name = try self.builder.escape(raw_name),
+            .declaration = .{
+                .type_expression = try self.builder.toOptExpr(type_expr),
+                .value = (try self.builder.toExprPtr(value)).*,
+            },
+            .visibility = visibility,
+        } };
+        try self.members.append(self.builder.allocator(), member);
+    }
+
+    /// Append a `pub const <escaped raw_name>[: type_expr] = <value>;` member.
+    pub fn pubConst(
+        self: *ContainerBuilder,
+        raw_name: []const u8,
+        type_expr: anytype,
+        value: anytype,
+    ) BuildError!void {
+        return self.addConst(.public, raw_name, type_expr, value);
+    }
+
+    /// Append a private `const <escaped raw_name>[: type_expr] = <value>;` member.
+    pub fn constDecl(
+        self: *ContainerBuilder,
+        raw_name: []const u8,
+        type_expr: anytype,
+        value: anytype,
+    ) BuildError!void {
+        return self.addConst(.private, raw_name, type_expr, value);
+    }
+
+    fn addMethod(
+        self: *ContainerBuilder,
+        visibility: Declaration.Visibility,
+        raw_name: []const u8,
+        params: []const FunctionDeclaration.Parameter,
+        return_type: anytype,
+        statements: []const Block.Statement,
+        options: FuncOptions,
+    ) (BuildError || errors.DescriptorError)!void {
+        const name = try self.builder.escape(raw_name);
+        const decl = try self.builder.func(params, return_type, statements, options);
+        const member: Container.Member = .{ .function = .{
+            .name = name,
+            .declaration = decl,
+            .visibility = visibility,
+        } };
+        try self.members.append(self.builder.allocator(), member);
+    }
+
+    /// Append a `pub fn <escaped raw_name>(...)` member.
+    pub fn pubMethod(
+        self: *ContainerBuilder,
+        raw_name: []const u8,
+        params: []const FunctionDeclaration.Parameter,
+        return_type: anytype,
+        statements: []const Block.Statement,
+        options: FuncOptions,
+    ) (BuildError || errors.DescriptorError)!void {
+        return self.addMethod(.public, raw_name, params, return_type, statements, options);
+    }
+
+    /// Append a private `fn <escaped raw_name>(...)` member.
+    pub fn method(
+        self: *ContainerBuilder,
+        raw_name: []const u8,
+        params: []const FunctionDeclaration.Parameter,
+        return_type: anytype,
+        statements: []const Block.Statement,
+        options: FuncOptions,
+    ) (BuildError || errors.DescriptorError)!void {
+        return self.addMethod(.private, raw_name, params, return_type, statements, options);
+    }
+
+    /// Validate, deep-clone, and append any `Container.Member` (`field`, `declaration`,
+    /// `function`, or `.@"test"`).
+    pub fn addMember(self: *ContainerBuilder, member: Container.Member) BuildError!void {
+        const cloned = try self.builder.cloneAs(Container.Member, member);
+        try self.members.append(self.builder.allocator(), cloned);
+    }
+
+    /// Finalize, validate, and arena-box the accumulated `Container`.
+    pub fn finish(self: *const ContainerBuilder) BuildError!*const Container {
+        return self.builder.create(Container, .{
+            .doc_comment = self.doc_comment,
+            .kind = self.kind,
+            .members = self.members.items,
+        });
+    }
+};
+
+/// Create a stack-local `BlockBuilder` accumulating statements into this builder's arena.
+pub fn blockBuilder(self: *Self, label: ?[]const u8) BlockBuilder {
+    return .{ .builder = self, .label = label };
+}
+
+/// Create a stack-local `ContainerBuilder` for a `struct` container.
+pub fn structBuilder(self: *Self, options: StructOptions) ContainerBuilder {
+    return .{
+        .builder = self,
+        .doc_comment = options.doc_comment,
+        .kind = .{ .@"struct" = .{
+            .layout = options.layout,
+            .backing_type = options.backing_type,
+        } },
+    };
+}
+
+/// Create a stack-local `ContainerBuilder` for an `enum` container.
+pub fn enumBuilder(self: *Self, options: EnumOptions) ContainerBuilder {
+    return .{
+        .builder = self,
+        .doc_comment = options.doc_comment,
+        .kind = .{ .@"enum" = .{
+            .backing_type = options.backing_type,
+            .non_exhaustive = options.non_exhaustive,
+        } },
+    };
+}
+
+/// Create a stack-local `ContainerBuilder` for a `union` container.
+pub fn unionBuilder(self: *Self, tag: Container.UnionTag) ContainerBuilder {
+    return .{ .builder = self, .kind = .{ .@"union" = tag } };
+}
 
 /// Create a new owning builder backed by `backing_allocator`.
 pub fn init(backing_allocator: Allocator) Self {

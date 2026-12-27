@@ -1288,6 +1288,87 @@ fn combinedRoadmapAllocationScenario(alloc: Allocator) !void {
     try helpers.finishAndRender(alloc, &ctx);
 }
 
+fn scopedBuildersScenario(alloc: Allocator) !void {
+    var bld = Builder.init(alloc);
+    defer bld.deinit();
+
+    const Expr = Expression;
+    var reading = bld.structBuilder(.{ .doc_comment = "Scaled reading." });
+    try reading.field("value", Expr.ident("u32"), 0, .{});
+    try reading.field("const", Expr.ident("bool"), true, .{});
+    try reading.pubConst("limit", Expr.ident("u32"), 100);
+    try reading.constDecl("bias", null, 1);
+
+    var method_body = bld.blockBuilder(null);
+    const cur = try method_body.let("cur", try bld.field(Expr.ident("self"), "value"));
+    const step = try method_body.letFresh("prod", try bld.binary(.mul, cur, Expr.ident("factor")));
+    const acc = try method_body.varDecl("acc", Expr.ident("u32"), step);
+    try method_body.opAssign(.add_wrap, acc, Expr.ident("bias"));
+    try method_body.assign(acc, acc);
+    try method_body.ret(acc);
+
+    const self_ptr = try bld.ptr(Expr.ident("Reading"), .{ .is_const = true });
+    try reading.pubMethod("scaled", &.{
+        try bld.param("self", self_ptr, .{}),
+        try bld.param("factor", Expr.ident("u32"), .{}),
+    }, Expr.ident("u32"), method_body.statements(), .{});
+    try reading.method("noop", &.{}, null, &.{}, .{});
+    try reading.addMember(.{ .@"test" = .{ .name = .{ .string = "\"smoke\"" } } });
+
+    var status = bld.enumBuilder(.{
+        .backing_type = Expr.ident("u8"),
+        .non_exhaustive = true,
+    });
+    try status.enumTag("ok", 0);
+    try status.enumTag("const", 1);
+
+    var payload = bld.unionBuilder(.inferred);
+    try payload.field("none", null, null, .{});
+    try payload.field("count", Expr.ident("u32"), null, .{});
+
+    var ctx = try AstContext.init(alloc);
+    defer ctx.deinit(alloc);
+    try ctx.emitChecked(alloc, try reading.finish(), "Reading", .public);
+    try ctx.emitChecked(alloc, try status.finish(), "Status", .public);
+    try ctx.emitChecked(alloc, try payload.finish(), "Payload", .public);
+    const rendered = try ctx.finishRenderAlloc(alloc);
+    defer alloc.free(rendered);
+    try testing.expectEqualStrings(
+        \\pub const Reading = struct {
+        \\    //! Scaled reading.
+        \\    value: u32 = 0,
+        \\    @"const": bool = true,
+        \\    pub const limit: u32 = 100;
+        \\    const bias = 1;
+        \\    pub fn scaled(self: *const Reading, factor: u32) u32 {
+        \\        const cur = self.value;
+        \\        const prod_0 = cur * factor;
+        \\        var acc: u32 = prod_0;
+        \\        acc +%= bias;
+        \\        acc = acc;
+        \\        return acc;
+        \\    }
+        \\    fn noop() void {}
+        \\    test "smoke" {}
+        \\};
+        \\pub const Status = enum(u8) {
+        \\    ok = 0,
+        \\    @"const" = 1,
+        \\    _,
+        \\};
+        \\pub const Payload = union(enum) {
+        \\    none,
+        \\    count: u32,
+        \\};
+        \\
+    , rendered);
+}
+
+test "BlockBuilder and ContainerBuilder accumulate SSA statements and members across OOM" {
+    try scopedBuildersScenario(testing.allocator);
+    try helpers.checkAllocationFailures(scopedBuildersScenario, .{});
+}
+
 test "Builder combinators normalize operands, build types/calls/inits, and validate inputs" {
     const alloc = testing.allocator;
     var bld = Builder.init(alloc);
