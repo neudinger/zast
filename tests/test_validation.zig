@@ -33,12 +33,12 @@ const Ast = std.zig.Ast;
 const AstContext = zast.AstContext;
 const Block = zast.Block;
 const Container = zast.Container;
-const ControlFlow = zast.ControlFlow;
-const Declaration = zast.Declaration;
-const Diagnostics = zast.Diagnostics;
-const Expression = zast.Expression;
-const FunctionDeclaration = zast.FunctionDeclaration;
-const Validation = zast.Validation;
+const Ctrl = zast.ControlFlow;
+const Decl = zast.Declaration;
+const Diag = zast.Diagnostics;
+const Expr = zast.Expression;
+const FnDecl = zast.FunctionDeclaration;
+const Val = zast.Validation;
 const rejVal = helpers.expectValidationRejected;
 const rejValOpts = helpers.expectValidationRejectedOpts;
 const rejBoth = helpers.expectRejectedBoth;
@@ -51,24 +51,23 @@ const CustomRootEmitter = struct {
         alloc: Allocator,
         ctx: *AstContext,
         name: []const u8,
-        vis: Declaration.Visibility,
+        vis: Decl.Visibility,
     ) !void {
         if (self.fail_after_write) {
             const out = ctx.emitter(alloc);
             _ = try out.addNode(.identifier, try out.token(.keyword_const, null), undefined);
             return error.CustomEmitBoom;
         }
-        const decl: Declaration = .{ .value = dsl.intLit("7") };
-        try helpers.emitUncheckedDecl(alloc, ctx, decl, name, vis);
+        try helpers.emitUncheckedDecl(alloc, ctx, Decl{ .value = Expr.int(7) }, name, vis);
     }
 };
 
 fn expectDeclFail(
-    target: Validation.Target,
+    target: Val.Target,
     name: []const u8,
-    opts: Validation.Options,
+    opts: Val.Options,
     err: anyerror,
-    code: Diagnostics.Code,
+    code: Diag.Code,
     path: []const u8,
 ) !void {
     var named = opts;
@@ -76,141 +75,116 @@ fn expectDeclFail(
     try rejValOpts(target, named, err, code, path);
 }
 
-fn expectEmitRootFail(
-    ctx: *AstContext,
-    desc: anytype,
-    name: []const u8,
-    vis: Declaration.Visibility,
-    err: anyerror,
-    code: Diagnostics.Code,
-    path: []const u8,
-) !void {
-    const alloc = testing.allocator;
-    var diag: ?Validation.Diagnostic = null;
-    defer if (diag) |*item| item.deinit(alloc);
-    const item = .{ .descriptor = desc, .name = name, .visibility = vis };
-    try testing.expectError(err, ctx.emitRoot(alloc, .decl, item, .{ .diagnostic = &diag }));
-    const info = diag orelse return error.TestExpectedDiagnostic;
-    try testing.expectEqual(code, info.code);
-    try testing.expect(info.detail.len > 0);
-    try testing.expectEqualStrings(path, info.path);
+fn expectMetrics(rep: Val.Report, unique: usize, depth: usize, est: usize) !void {
+    try testing.expectEqual(unique, rep.unique_nodes);
+    try testing.expectEqual(depth, rep.max_depth_seen);
+    try testing.expectEqual(est, rep.estimated_emitted_nodes);
 }
 
 test "shared pointer and call-slice DAGs report exact unique, depth, and expanded metrics" {
     const alloc = testing.allocator;
-    const leaf = dsl.ident("wire");
-    const mid: Expression = .{ .binary = .{ .operator = .add, .left = &leaf, .right = &leaf } };
-    const top: Expression = .{ .binary = .{ .operator = .mul, .left = &mid, .right = &mid } };
+    const leaf = Expr.ident("wire");
+    const mid: Expr = .{ .binary = .{ .operator = .add, .left = &leaf, .right = &leaf } };
+    const top: Expr = .{ .binary = .{ .operator = .mul, .left = &mid, .right = &mid } };
 
-    var diag: ?Validation.Diagnostic = null;
+    var diag: ?Val.Diagnostic = null;
     defer if (diag) |*item| item.deinit(alloc);
-    const report = try Validation.validate(alloc, .{ .expression = &top }, .{}, &diag);
-    try testing.expectEqual(@as(?Validation.Diagnostic, null), diag);
-    try testing.expectEqual(@as(usize, 3), report.unique_nodes);
-    try testing.expectEqual(@as(usize, 2), report.max_depth_seen);
-    try testing.expectEqual(@as(usize, 7), report.estimated_emitted_nodes);
+    const report = try Val.validate(alloc, .{ .expression = &top }, .{}, &diag);
+    try testing.expectEqual(@as(?Val.Diagnostic, null), diag);
+    try expectMetrics(report, 3, 2, 7);
     try testing.expectEqual(@as(usize, 0), report.opaque_nodes_seen);
 
-    const decl: Declaration = .{ .value = top };
-    const decl_rep = try Validation.validate(alloc, .{ .declaration = &decl }, .{}, null);
+    const decl: Decl = .{ .value = top };
+    const decl_rep = try Val.validate(alloc, .{ .declaration = &decl }, .{}, null);
     try testing.expectEqual(@as(usize, 8), decl_rep.estimated_emitted_nodes);
 
-    const callee = dsl.ident("mix");
-    const shared_args = [_]Expression{ mid, leaf };
-    const call_node: Expression = .{ .call = .{ .callee = &callee, .arguments = &shared_args } };
-    const combined: Expression = .{ .binary = .{
-        .operator = .add,
-        .left = &call_node,
-        .right = &call_node,
-    } };
-    const slice_rep = try Validation.validate(alloc, .{ .expression = &combined }, .{}, null);
-    try testing.expectEqual(@as(usize, 6), slice_rep.unique_nodes);
-    try testing.expectEqual(@as(usize, 3), slice_rep.max_depth_seen);
-    try testing.expectEqual(@as(usize, 13), slice_rep.estimated_emitted_nodes);
+    const callee = Expr.ident("mix");
+    const shared_args = [_]Expr{ mid, leaf };
+    const call_node: Expr = .{ .call = .{ .callee = &callee, .arguments = &shared_args } };
+    const combined: Expr = .{
+        .binary = .{ .operator = .add, .left = &call_node, .right = &call_node },
+    };
+    try expectMetrics(try Val.validate(alloc, .{ .expression = &combined }, .{}, null), 6, 3, 13);
 
     // P2 regression: single-counted metrics on break/continue/block/switch & clean switch paths.
-    const else_one = [_]ControlFlow.SwitchProng{.{ .items = null, .body = dsl.exprBody(dsl.one) }};
-    for ([_]struct { Expression, usize, usize, usize }{
+    const else_one = [_]Ctrl.SwitchProng{.{ .items = null, .body = dsl.exprBody(dsl.one) }};
+    const ok_sw: Ctrl.Switch = .{ .condition = Expr.identPtr("tag"), .prongs = &else_one };
+    for ([_]struct { Expr, usize, usize, usize }{
         .{ .{ .@"break" = dsl.ref(Block.Jump{ .label = "ok_blk" }) }, 1, 0, 1 },
         .{ .{ .@"continue" = dsl.ref(Block.Jump{ .label = "ok_blk" }) }, 1, 0, 1 },
         .{ .{ .block = dsl.ref(Block{}) }, 1, 0, 1 },
-        .{ .{ .@"switch" = dsl.ref(ControlFlow.Switch{
-            .condition = dsl.ref(dsl.ident("tag")),
-            .prongs = &else_one,
-        }) }, 4, 2, 4 },
-    }) |case| {
-        const rep = try Validation.validate(alloc, .{ .expression = &case[0] }, .{}, null);
-        try testing.expectEqual(case[1], rep.unique_nodes);
-        try testing.expectEqual(case[2], rep.max_depth_seen);
-        try testing.expectEqual(case[3], rep.estimated_emitted_nodes);
-    }
-    const bad_sw_cond: ControlFlow.Switch = .{
-        .condition = dsl.ref(dsl.ident("bad id")),
-        .prongs = &else_one,
-    };
-    const bad_sw_lbl: ControlFlow.Switch = .{
+        .{ .{ .@"switch" = &ok_sw }, 4, 2, 4 },
+    }) |case| try expectMetrics(
+        try Val.validate(alloc, .{ .expression = &case[0] }, .{}, null),
+        case[1],
+        case[2],
+        case[3],
+    );
+    const bad_ident: Expr = .{ .identifier = "bad id" };
+    const bad_sw_cond: Ctrl.Switch = .{ .condition = &bad_ident, .prongs = &else_one };
+    const bad_sw_lbl: Ctrl.Switch = .{
         .label = "bad lbl",
-        .condition = dsl.ref(dsl.ident("tag")),
+        .condition = Expr.identPtr("tag"),
         .prongs = &else_one,
     };
-    const bad_cont: Block.Jump = .{ .value = dsl.ident("bad id") };
-    for ([_]struct { Expression, []const u8 }{
+    const bad_cont: Block.Jump = .{ .value = bad_ident };
+    for ([_]struct { Expr, []const u8 }{
         .{ .{ .@"switch" = &bad_sw_cond }, "switch -> condition" },
         .{ .{ .@"switch" = &bad_sw_lbl }, "switch -> label" },
         .{ .{ .@"break" = dsl.ref(Block.Jump{ .label = "bad lbl" }) }, "break -> label" },
         .{ .{ .@"continue" = &bad_cont }, "continue -> value" },
     }) |case| {
-        const tgt: Validation.Target = .{ .expression = &case[0] };
+        const tgt: Val.Target = .{ .expression = &case[0] };
         try rejVal(tgt, error.InvalidIdentifier, .invalid_identifier, case[1]);
     }
 }
 
 test "40-level exponential pointer and slice diamond DAGs fail with NodeBudgetExceeded" {
     const alloc = testing.allocator;
-    var ptr_chain: [41]Expression = undefined;
-    ptr_chain[0] = dsl.ident("seed");
+    var ptr_chain: [41]Expr = undefined;
+    ptr_chain[0] = Expr.ident("seed");
     for (1..ptr_chain.len) |idx| ptr_chain[idx] = .{ .binary = .{
         .operator = .add,
         .left = &ptr_chain[idx - 1],
         .right = &ptr_chain[idx - 1],
     } };
 
-    const callee = dsl.ident("step");
-    var slice_args: [40][2]Expression = undefined;
-    var slice_chain: [41]Expression = undefined;
-    slice_chain[0] = dsl.ident("seed");
+    const callee = Expr.ident("step");
+    var slice_args: [40][2]Expr = undefined;
+    var slice_chain: [41]Expr = undefined;
+    slice_chain[0] = Expr.ident("seed");
     for (1..slice_chain.len) |idx| {
         const prev = slice_chain[idx - 1];
         slice_args[idx - 1] = .{ prev, prev };
         slice_chain[idx] = .{ .call = .{ .callee = &callee, .arguments = &slice_args[idx - 1] } };
     }
-    for ([_]*const Expression{ &ptr_chain[40], &slice_chain[40] }) |root_expr| {
-        var diag: ?Validation.Diagnostic = null;
+    for ([_]*const Expr{ &ptr_chain[40], &slice_chain[40] }) |root_expr| {
+        var diag: ?Val.Diagnostic = null;
         defer if (diag) |*item| item.deinit(alloc);
         try testing.expectError(
             error.NodeBudgetExceeded,
-            Validation.validate(alloc, .{ .expression = root_expr }, .{}, &diag),
+            Val.validate(alloc, .{ .expression = root_expr }, .{}, &diag),
         );
-        try testing.expectEqual(Diagnostics.Code.node_budget_exceeded, diag.?.code);
+        try testing.expectEqual(Diag.Code.node_budget_exceeded, diag.?.code);
         try testing.expect(diag.?.path.len > 0);
     }
 }
 
 test "direct, indirect, slice, block, statement, and control-flow cycles fail with CycleDetected" {
     const alloc = testing.allocator;
-    const leaf = dsl.ident("leaf");
-    const flag = dsl.ident("flag");
+    const leaf = Expr.ident("leaf");
+    const flag = Expr.ident("flag");
 
-    var self_cycle = dsl.ident("placeholder");
+    var self_cycle = Expr.ident("placeholder");
     self_cycle = .{ .unary = .{ .operator = .negation, .operand = &self_cycle } };
-    var node_a = dsl.ident("placeholder");
-    var node_b = dsl.ident("placeholder");
-    var node_c: Expression = .{ .unary = .{ .operator = .bool_not, .operand = &node_a } };
+    var node_a = Expr.ident("placeholder");
+    var node_b = Expr.ident("placeholder");
+    var node_c: Expr = .{ .unary = .{ .operator = .bool_not, .operand = &node_a } };
     node_b = .{ .binary = .{ .operator = .add, .left = &leaf, .right = &node_c } };
     node_a = .{ .binary = .{ .operator = .mul, .left = &node_b, .right = &leaf } };
 
-    const callee = dsl.ident("recurse");
-    var cyclic_args = [_]Expression{dsl.ident("placeholder")};
+    const callee = Expr.ident("recurse");
+    var cyclic_args = [_]Expr{Expr.ident("placeholder")};
     cyclic_args[0] = .{ .call = .{ .callee = &callee, .arguments = &cyclic_args } };
 
     var cyclic_block: Block = .{};
@@ -218,7 +192,7 @@ test "direct, indirect, slice, block, statement, and control-flow cycles fail wi
     cyclic_block.statements = &block_stmts;
 
     var cyclic_stmt = dsl.contStmt(null, null);
-    const cyclic_if_stmt: ControlFlow.If = .{
+    const cyclic_if_stmt: Ctrl.If = .{
         .condition = &flag,
         .then_body = .{ .block = .{} },
         .else_branch = .{ .body = .{ .statement = &cyclic_stmt } },
@@ -226,25 +200,25 @@ test "direct, indirect, slice, block, statement, and control-flow cycles fail wi
     cyclic_stmt = .{ .@"if" = &cyclic_if_stmt };
     const wrapper: Block = .{ .statements = &.{cyclic_stmt} };
 
-    var cyclic_if: ControlFlow.IfExpression = .{
+    var cyclic_if: Ctrl.IfExpression = .{
         .condition = &flag,
         .then_expression = &leaf,
         .else_expression = &leaf,
     };
-    const if_val: Expression = .{ .@"if" = &cyclic_if };
+    const if_val: Expr = .{ .@"if" = &cyclic_if };
     cyclic_if.else_expression = &if_val;
 
-    var cyclic_cont: ControlFlow.ContinueExpression = .{ .expression = leaf };
+    var cyclic_cont: Ctrl.ContinueExpression = .{ .expression = leaf };
     const while_blk: Block = .{ .statements = &.{.{ .@"while" = &.{
         .condition = &flag,
         .continue_expression = &cyclic_cont,
         .body = .{ .block = .{} },
     } }} };
-    const ok_while = try Validation.validate(alloc, .{ .block = &while_blk }, .{}, null);
+    const ok_while = try Val.validate(alloc, .{ .block = &while_blk }, .{}, null);
     try testing.expectEqual(@as(usize, 5), ok_while.estimated_emitted_nodes);
     cyclic_cont = .{ .expression = self_cycle };
 
-    for ([_]struct { Validation.Target, []const u8 }{
+    for ([_]struct { Val.Target, []const u8 }{
         .{ .{ .expression = &self_cycle }, "unary.operand" },
         .{ .{ .expression = &node_a }, "binary.left -> binary.right -> unary.operand" },
         .{ .{ .expression = &cyclic_args[0] }, "arguments[0]" },
@@ -259,11 +233,11 @@ test "direct, indirect, slice, block, statement, and control-flow cycles fail wi
 }
 
 test "linear chains and deeper shared-subgraph references enforce max_depth" {
-    var chain: [5]Expression = undefined;
-    chain[0] = dsl.ident("base");
+    var chain: [5]Expr = undefined;
+    chain[0] = Expr.ident("base");
     for (1..chain.len) |idx|
         chain[idx] = .{ .unary = .{ .operator = .negation, .operand = &chain[idx - 1] } };
-    const ok_rep = try Validation.validate(
+    const ok_rep = try Val.validate(
         testing.allocator,
         .{ .expression = &chain[4] },
         .{ .max_depth = 4 },
@@ -278,12 +252,10 @@ test "linear chains and deeper shared-subgraph references enforce max_depth" {
         "unary.operand -> unary.operand -> unary.operand -> unary.operand",
     );
 
-    const deeper_wrap: Expression = .{ .grouped = &chain[2] };
-    const root_expr: Expression = .{ .binary = .{
-        .operator = .add,
-        .left = &chain[2],
-        .right = &deeper_wrap,
-    } };
+    const deeper_wrap: Expr = .{ .grouped = &chain[2] };
+    const root_expr: Expr = .{
+        .binary = .{ .operator = .add, .left = &chain[2], .right = &deeper_wrap },
+    };
     try rejValOpts(
         .{ .expression = &root_expr },
         .{ .max_depth = 3 },
@@ -295,7 +267,7 @@ test "linear chains and deeper shared-subgraph references enforce max_depth" {
 
 test "token spelling checks report exact pinned paths and support opt-out" {
     const alloc = testing.allocator;
-    const valid_decl: Declaration = .{ .value = dsl.one };
+    const valid_decl: Decl = .{ .value = dsl.one };
     for ([_]struct { []const u8, anyerror, []const u8 }{
         .{ "", error.EmptyIdentifier, "declaration(\"\")" },
         .{ "foo bar", error.InvalidIdentifier, "declaration(\"foo bar\")" },
@@ -303,34 +275,34 @@ test "token spelling checks report exact pinned paths and support opt-out" {
         .{ "_", error.InvalidIdentifier, "declaration(\"_\")" },
         .{ "u32", error.InvalidIdentifier, "declaration(\"u32\")" },
     }) |entry| {
-        const tgt: Validation.Target = .{ .declaration = &valid_decl };
+        const tgt: Val.Target = .{ .declaration = &valid_decl };
         try expectDeclFail(tgt, entry[0], .{}, entry[1], .invalid_identifier, entry[2]);
     }
 
-    const good_id = dsl.ident("ok");
-    const bad_id = dsl.ident("bad id");
-    const bad_ptr_sent: Expression.PointerType = .{
+    const good_id = Expr.ident("ok");
+    const bad_id: Expr = .{ .identifier = "bad id" };
+    const bad_ptr_sent: Expr.PointerType = .{
         .child_type = &good_id,
         .kind = .{ .slice = &bad_id },
     };
-    const bad_slice: Expression.Postfix.Slice = .{ .start = &bad_id };
-    const bad_init: Expression.Initializer = .{ .type_expression = &bad_id };
-    const bad_if: ControlFlow.IfExpression = .{
+    const bad_slice: Expr.Postfix.Slice = .{ .start = &bad_id };
+    const bad_init: Expr.Initializer = .{ .type_expression = &bad_id };
+    const bad_if: Ctrl.IfExpression = .{
         .condition = &good_id,
         .then_expression = &bad_id,
         .else_expression = &good_id,
     };
-    const no_spell: Validation.Options = .{ .validate_token_spellings = false };
-    for ([_]struct { Expression, []const u8 }{
+    const no_spell: Val.Options = .{ .validate_token_spellings = false };
+    const slice_expr: Expr = .{
+        .postfix = .{ .base = &good_id, .operation = .{ .slice = &bad_slice } },
+    };
+    for ([_]struct { Expr, []const u8 }{
         .{ .{ .identifier = "a + 1" }, "<root>" },
         .{ .{ .enum_literal = "const" }, "<root>" },
         .{ dsl.field(good_id, "bad field"), "postfix.field" },
         .{ dsl.deref(bad_id), "postfix.base" },
         .{ dsl.index(good_id, bad_id), "postfix.index" },
-        .{
-            .{ .postfix = .{ .base = &good_id, .operation = .{ .slice = &bad_slice } } },
-            "slice.start",
-        },
+        .{ slice_expr, "slice.start" },
         .{ .{ .pointer_type = &bad_ptr_sent }, "pointer_type.kind" },
         .{ .{ .initializer = &bad_init }, "initializer.type_expression" },
         .{ .{ .@"if" = &bad_if }, "if.then_expression" },
@@ -338,21 +310,21 @@ test "token spelling checks report exact pinned paths and support opt-out" {
         .{ .{ .error_set_type = &.{ "ValidErr", "bad err" } }, "error_set[1]" },
     }) |entry| {
         errdefer std.debug.print("bad expr path: {s}\n", .{entry[1]});
-        const target: Validation.Target = .{ .expression = &entry[0] };
+        const target: Val.Target = .{ .expression = &entry[0] };
         try rejVal(target, error.InvalidIdentifier, .invalid_identifier, entry[1]);
-        _ = try Validation.validate(alloc, target, no_spell, null);
+        _ = try Val.validate(alloc, target, no_spell, null);
     }
-    for ([_]Expression{
+    for ([_]Expr{
         .{ .integer_literal = "12xyz" }, .{ .integer_literal = "01" },
         .{ .integer_literal = "1.5" },   .{ .string_literal = "\"unterminated" },
         .{ .char_literal = "'\xc3'" },
     }) |expr| {
-        const target: Validation.Target = .{ .expression = &expr };
+        const target: Val.Target = .{ .expression = &expr };
         try rejVal(target, error.InvalidLiteral, .invalid_literal, "<root>");
-        _ = try Validation.validate(alloc, target, no_spell, null);
+        _ = try Val.validate(alloc, target, no_spell, null);
     }
 
-    const cond = dsl.ident("maybe");
+    const cond = Expr.ident("maybe");
     const bad_label_blk: Block = .{ .label = "bad label" };
     const bad_ret_blk: Block = .{ .statements = &.{dsl.retStmt(bad_id)} };
     const bad_for_blk: Block = .{ .statements = &.{dsl.forStmt(
@@ -361,8 +333,8 @@ test "token spelling checks report exact pinned paths and support opt-out" {
         .{ .block = .{} },
         null,
     )} };
-    const bad_param_fn: FunctionDeclaration = .{ .parameters = &.{dsl.param("u32", dsl.u32_ty)} };
-    for ([_]struct { Validation.Target, Diagnostics.Code, []const u8 }{
+    const bad_param_fn: FnDecl = .{ .parameters = &.{dsl.param("u32", dsl.u32_ty)} };
+    for ([_]struct { Val.Target, Diag.Code, []const u8 }{
         .{ .{ .block = &bad_label_blk }, .invalid_identifier, "label" },
         .{ .{ .block = &bad_ret_blk }, .invalid_identifier, "statements[0] -> return" },
         .{ .{ .block = &bad_for_blk }, .invalid_capture, "statements[0] -> captures[0]" },
@@ -375,10 +347,10 @@ test "token spelling checks report exact pinned paths and support opt-out" {
         .{ .block = .{} },
         null,
     )} };
-    _ = try Validation.validate(alloc, .{ .block = &ok_for_blk }, .{}, null);
+    _ = try Val.validate(alloc, .{ .block = &ok_for_blk }, .{}, null);
 
-    const sum = dsl.bin(.add, good_id, dsl.ident("foo bar"));
-    const func: FunctionDeclaration = .{
+    const sum = dsl.bin(.add, good_id, .{ .identifier = "foo bar" });
+    const func: FnDecl = .{
         .parameters = &.{dsl.param("_", dsl.u32_ty)},
         .body = .{ .statements = &.{dsl.setStmt(good_id, sum)} },
     };
@@ -396,55 +368,40 @@ test "token spelling checks report exact pinned paths and support opt-out" {
 test "structural validation covers pointers, containers, functions, control flow, and BUG-2" {
     const alloc = testing.allocator;
 
-    const bad_c_ptr = dsl.ptrType(.{
-        .child_type = dsl.ref(dsl.u8_ty),
-        .kind = .c,
-        .is_allowzero = true,
-    });
+    const u8_ptr = Expr.identPtr("u8");
+    const bad_c_ptr = dsl.ptrType(.{ .child_type = u8_ptr, .kind = .c, .is_allowzero = true });
     try rejVal(
         .{ .expression = &bad_c_ptr },
         error.UnsupportedPointerQualifier,
         .unsupported_descriptor,
         "pointer_type.is_allowzero",
     );
-    for ([_]Expression{
-        dsl.ptrType(.{ .child_type = dsl.ref(dsl.u8_ty), .kind = .c, .is_const = true }),
-        dsl.ptrType(.{
-            .child_type = dsl.ref(dsl.u8_ty),
-            .kind = .{ .many = null },
-            .is_allowzero = true,
-        }),
-    }) |ok_ptr| _ = try Validation.validate(alloc, .{ .expression = &ok_ptr }, .{}, null);
+    for ([_]Expr{
+        dsl.ptrType(.{ .child_type = u8_ptr, .kind = .c, .is_const = true }),
+        dsl.ptrType(.{ .child_type = u8_ptr, .kind = .{ .many = null }, .is_allowzero = true }),
+    }) |ok_ptr| _ = try Val.validate(alloc, .{ .expression = &ok_ptr }, .{}, null);
 
     // Container structural errors + struct NonContiguousFields (union/enum covered in test_container).
+    const bad_enum_ty = dsl.enumOf(dsl.u8_ty, &.{dsl.fieldMem("bad", dsl.u8_ty, null)});
+    const bad_enum_val = dsl.enumOf(null, &.{dsl.fieldMem("ok", null, dsl.one)});
+    const bad_union = dsl.unionOf(.untagged, &.{dsl.tagMem("empty")});
+    const split_struct = dsl.structOf(&.{
+        dsl.fieldMem("first", dsl.u8_ty, null),
+        dsl.declMem("flag", .private, &.{ .value = Expr.ident("true") }),
+        dsl.fieldMem("late", dsl.u8_ty, null),
+    });
     for ([_]struct { Container, anyerror, []const u8 }{
-        .{
-            dsl.enumOf(dsl.u8_ty, &.{dsl.fieldMem("bad", dsl.u8_ty, null)}),
-            error.UnexpectedEnumFieldType,
-            "fields[0]",
-        },
-        .{
-            dsl.enumOf(null, &.{dsl.fieldMem("ok", null, dsl.one)}),
-            error.MissingBackingType,
-            "fields[0]",
-        },
-        .{
-            dsl.unionOf(.untagged, &.{dsl.tagMem("empty")}),
-            error.MissingFieldType,
-            "field(\"empty\")",
-        },
-        .{ dsl.structOf(&.{
-            dsl.fieldMem("first", dsl.u8_ty, null),
-            dsl.declMem("flag", .private, &.{ .value = dsl.ident("true") }),
-            dsl.fieldMem("late", dsl.u8_ty, null),
-        }), error.NonContiguousFields, "members[2]" },
+        .{ bad_enum_ty, error.UnexpectedEnumFieldType, "fields[0]" },
+        .{ bad_enum_val, error.MissingBackingType, "fields[0]" },
+        .{ bad_union, error.MissingFieldType, "field(\"empty\")" },
+        .{ split_struct, error.NonContiguousFields, "members[2]" },
     }) |case| {
-        const tgt: Validation.Target = .{ .container = &case[0] };
+        const tgt: Val.Target = .{ .container = &case[0] };
         try rejBoth(tgt, case[0], "BadBox", case[1], .invalid_descriptor, case[2]);
     }
 
     // Member order parity between raw emitRoot and Validation.validate.
-    const broken_fn: FunctionDeclaration = .{ .parameters = &.{dsl.param(null, dsl.u8_ty)} };
+    const broken_fn: FnDecl = .{ .parameters = &.{dsl.param(null, dsl.u8_ty)} };
     const mixed = dsl.structOf(&.{
         dsl.fnMem("broken", &broken_fn, .private),
         dsl.tagMem("missing"),
@@ -464,17 +421,11 @@ test "structural validation covers pointers, containers, functions, control flow
     );
 
     const local_decl = comptime dsl.constDecl("tmp", null, dsl.one);
+    const bad_if_stmt = dsl.ifStmt(Expr.ident("cond"), .{ .statement = &local_decl }, null);
+    const empty_for = dsl.forStmt(&.{}, &.{}, .{ .block = .{} }, null);
     for ([_]struct { Block.Statement, anyerror, []const u8 }{
-        .{
-            dsl.ifStmt(dsl.ident("cond"), .{ .statement = &local_decl }, null),
-            error.InvalidBranchStatement,
-            "statements[0] -> if.then_body",
-        },
-        .{
-            dsl.forStmt(&.{}, &.{}, .{ .block = .{} }, null),
-            error.EmptyForInputs,
-            "statements[0] -> for.inputs",
-        },
+        .{ bad_if_stmt, error.InvalidBranchStatement, "statements[0] -> if.then_body" },
+        .{ empty_for, error.EmptyForInputs, "statements[0] -> for.inputs" },
     }) |case| {
         const blk: Block = .{ .statements = &.{case[0]} };
         try rejVal(.{ .block = &blk }, case[1], .invalid_descriptor, case[2]);
@@ -485,273 +436,206 @@ test "W6 validation rejects bad docs, tests, decl/fn/field qualifiers, and liter
     const alloc = testing.allocator;
     const inv_decl = error.InvalidDeclaration;
     const bad_lit = error.InvalidLiteral;
+    const inv_desc = Diag.Code.invalid_descriptor;
 
     // T1.1: Doc comments reject control bytes, local declarations, and anonymous function types.
     for ([_][]const u8{
         "bad\rline", "bad\tline", "bad\x00line", "bad\x07line", "bad\x7fline",
     }) |bad_doc| {
-        var ctx = try AstContext.init(alloc);
-        defer ctx.deinit(alloc);
-        var diag: ?Validation.Diagnostic = null;
-        defer if (diag) |*item| item.deinit(alloc);
-        try testing.expectError(
-            error.InvalidLiteral,
-            ctx.emitRoot(alloc, .doc, bad_doc, .{ .diagnostic = &diag }),
-        );
-        try testing.expectEqual(Diagnostics.Code.invalid_literal, diag.?.code);
-        try testing.expectEqualStrings("doc_comment", diag.?.path);
-        try testing.expectEqual(AstContext.LifecycleState.building, ctx.state);
-        try helpers.expectUntouchedContext(&ctx);
+        try helpers.expectDocRejected(bad_doc, bad_lit, .invalid_literal, "doc_comment");
 
-        const bad_decl: Declaration = .{ .doc_comment = bad_doc, .value = dsl.one };
+        const bad_decl: Decl = .{ .doc_comment = bad_doc, .value = dsl.one };
         const bad_box: Container = .{ .doc_comment = bad_doc, .kind = .{ .@"struct" = .{} } };
         const bad_fld = dsl.structOf(&.{.{ .field = .{
             .doc_comment = bad_doc,
             .name = "value",
             .type_expression = dsl.u32_ty,
         } }});
-        const bad_fn: FunctionDeclaration = .{ .doc_comment = bad_doc };
-        try helpers.expectCheckedRejected(bad_decl, "bad", error.InvalidLiteral);
-        for ([_]struct { Validation.Target, []const u8 }{
+        const bad_fn: FnDecl = .{ .doc_comment = bad_doc };
+        try helpers.expectCheckedRejected(bad_decl, "bad", bad_lit);
+        for ([_]struct { Val.Target, []const u8 }{
             .{ .{ .declaration = &bad_decl }, "doc_comment" },
             .{ .{ .container = &bad_box }, "doc_comment" },
             .{ .{ .container = &bad_fld }, "field(\"value\") -> doc_comment" },
             .{ .{ .function = &bad_fn }, "doc_comment" },
-        }) |case| try rejVal(case[0], error.InvalidLiteral, .invalid_literal, case[1]);
+        }) |case| try rejVal(case[0], bad_lit, .invalid_literal, case[1]);
     }
 
     // Global-only qualifiers are unrepresentable on Declaration.Local at compile time,
     // and local-only `is_comptime` is unrepresentable on global Declaration.
     comptime {
-        std.debug.assert(!@hasField(Declaration, "is_comptime"));
+        std.debug.assert(!@hasField(Decl, "is_comptime"));
         for ([_][]const u8{
             "doc_comment", "modifier", "is_threadlocal", "addrspace", "linksection",
-        }) |global_only| std.debug.assert(!@hasField(Declaration.Local, global_only));
+        }) |global_only| std.debug.assert(!@hasField(Decl.Local, global_only));
     }
 
-    const doc_sig: FunctionDeclaration = .{
+    const doc_sig: FnDecl = .{
         .doc_comment = "not allowed on fn type",
         .return_type = dsl.void_ty,
     };
-    const fn_doc_alias: Declaration = .{ .value = .{ .function_type = &doc_sig } };
+    const fn_doc_alias: Decl = .{ .value = .{ .function_type = &doc_sig } };
     try rejBoth(
         .{ .declaration = &fn_doc_alias },
         fn_doc_alias,
         "BadFnDoc",
         error.InvalidFunctionModifier,
-        .invalid_descriptor,
+        inv_desc,
         "value -> doc_comment",
     );
 
     // T1.2: Declaration.Test validation (labeled blocks, bad string/identifier names).
-    const labeled_test: Declaration.Test = .{
+    const labeled_test: Decl.Test = .{
         .name = .{ .string = "\"labeled\"" },
         .body = .{ .label = "bad_lbl" },
     };
-    try helpers.expectCheckedTestRejected(
-        labeled_test,
-        error.InvalidDeclaration,
-        .invalid_descriptor,
-        "body.label",
-    );
+    const rejTest = helpers.expectCheckedTestRejected;
+    try rejTest(labeled_test, inv_decl, inv_desc, "body.label");
     {
         var raw_ctx = try AstContext.init(alloc);
         defer raw_ctx.deinit(alloc);
-        try testing.expectError(
-            error.InvalidDeclaration,
-            raw_ctx.emitRoot(alloc, .@"test", labeled_test, .{ .validation = null }),
-        );
+        const res = raw_ctx.emitRoot(alloc, .@"test", labeled_test, .{ .validation = null });
+        try testing.expectError(inv_decl, res);
     }
-    for ([_]struct { Declaration.Test.Name, anyerror, Diagnostics.Code }{
-        .{ .{ .string = "unquoted" }, error.InvalidLiteral, .invalid_literal },
-        .{ .{ .string = "\"unterminated" }, error.InvalidLiteral, .invalid_literal },
-        .{ .{ .string = "\"\"" }, error.InvalidLiteral, .invalid_literal },
-        .{ .{ .string = "\"a\\x00b\"" }, error.InvalidLiteral, .invalid_literal },
-        .{ .{ .string = "123" }, error.InvalidLiteral, .invalid_literal },
-        .{ .{ .identifier = "" }, error.EmptyIdentifier, .invalid_identifier },
-        .{ .{ .identifier = "_" }, error.InvalidIdentifier, .invalid_identifier },
-        .{ .{ .identifier = "u32" }, error.InvalidIdentifier, .invalid_identifier },
-        .{ .{ .identifier = "const" }, error.InvalidIdentifier, .invalid_identifier },
-        .{ .{ .identifier = "a-b" }, error.InvalidIdentifier, .invalid_identifier },
-        .{ .{ .identifier = "a + b" }, error.InvalidIdentifier, .invalid_identifier },
-    }) |case| try helpers.expectCheckedTestRejected(.{ .name = case[0] }, case[1], case[2], "name");
-    for ([_]Declaration.Test.Name{
-        .{ .identifier = "@\"_\"" },
-        .{ .identifier = "@\"u32\"" },
-    }) |name| {
-        const decl: Declaration.Test = .{ .name = name };
-        _ = try Validation.validate(alloc, .{ .@"test" = &decl }, .{}, null);
+    for ([_][]const u8{ "unquoted", "\"unterminated", "\"\"", "\"a\\x00b\"", "123" }) |bad_str|
+        try rejTest(.{ .name = .{ .string = bad_str } }, bad_lit, .invalid_literal, "name");
+    const empty_test: Decl.Test = .{ .name = .{ .identifier = "" } };
+    try rejTest(empty_test, error.EmptyIdentifier, .invalid_identifier, "name");
+    for ([_][]const u8{ "_", "u32", "const", "a-b", "a + b" }) |bad_name| {
+        const bad_t: Decl.Test = .{ .name = .{ .identifier = bad_name } };
+        try rejTest(bad_t, error.InvalidIdentifier, .invalid_identifier, "name");
+    }
+    for ([_]Decl.Test.Name{ .{ .identifier = "@\"_\"" }, .{ .identifier = "@\"u32\"" } }) |name| {
+        const decl: Decl.Test = .{ .name = name };
+        _ = try Val.validate(alloc, .{ .@"test" = &decl }, .{}, null);
     }
 
     // T1.3: Declaration qualifiers (root, local, extern lib literals).
-    try testing.expectEqual(
-        Diagnostics.Code.invalid_descriptor,
-        Diagnostics.codeFromError(error.InvalidDeclaration),
-    );
-    try testing.expect(Diagnostics.errorDetail(error.InvalidDeclaration).len > 0);
-    for ([_]struct { Declaration, []const u8 }{
-        .{ .{
-            .kind = .variable,
-            .modifier = .{ .@"extern" = null },
-            .type_expression = dsl.ident("i32"),
-            .value = dsl.one,
-        }, "value" },
-        .{ .{ .kind = .variable, .modifier = .{ .@"extern" = null } }, "type_expression" },
+    try testing.expectEqual(inv_desc, Diag.codeFromError(inv_decl));
+    try testing.expect(Diag.errorDetail(inv_decl).len > 0);
+    const ext_none: Decl.Modifier = .{ .@"extern" = null };
+    const ext_with_val: Decl = .{
+        .kind = .variable,
+        .modifier = ext_none,
+        .type_expression = Expr.ident("i32"),
+        .value = dsl.one,
+    };
+    for ([_]struct { Decl, []const u8 }{
+        .{ ext_with_val, "value" },
+        .{ .{ .kind = .variable, .modifier = ext_none }, "type_expression" },
         .{ .{ .kind = .constant, .type_expression = dsl.u32_ty }, "value" },
         .{ .{ .kind = .variable, .modifier = .@"export", .type_expression = dsl.u32_ty }, "value" },
         .{ .{ .kind = .constant, .is_threadlocal = true, .value = dsl.zero }, "is_threadlocal" },
     }) |case| {
-        const target: Validation.Target = .{ .declaration = &case[0] };
-        try rejBoth(target, case[0], "bad_decl", inv_decl, .invalid_descriptor, case[1]);
+        const tgt: Val.Target = .{ .declaration = &case[0] };
+        try rejBoth(tgt, case[0], "bad_decl", inv_decl, inv_desc, case[1]);
     }
-    for ([_]struct { Declaration.Local, anyerror, Diagnostics.Code, []const u8 }{
-        .{
-            .{ .name = "local", .type_expression = Expression.identPtr("u32") },
-            inv_decl,
-            .invalid_descriptor,
-            "value",
-        },
+    const u32_ptr = Expr.identPtr("u32");
+    const one_ptr = Expr.intPtr(1);
+    const inv_comp = error.InvalidComptimeDeclaration;
+    const inv_id_err = error.InvalidIdentifier;
+    const inv_id_code = Diag.Code.invalid_identifier;
+    const loc_cases = [_]struct { Decl.Local, anyerror, Diag.Code, []const u8 }{
+        .{ .{ .name = "local", .type_expression = u32_ptr }, inv_decl, inv_desc, "value" },
         .{
             .{ .name = "local", .kind = .variable, .is_comptime = true },
             inv_decl,
-            .invalid_descriptor,
+            inv_desc,
             "value",
         },
         .{
-            .{ .name = "local", .is_comptime = true, .value = Expression.intPtr(1) },
-            error.InvalidComptimeDeclaration,
-            .invalid_descriptor,
+            .{ .name = "local", .is_comptime = true, .value = one_ptr },
+            inv_comp,
+            inv_desc,
             "is_comptime",
         },
-        .{
-            .{ .name = "_", .value = Expression.intPtr(1) },
-            error.InvalidIdentifier,
-            .invalid_identifier,
-            "declaration.name",
-        },
-    }) |case| {
-        const wrap_fn: FunctionDeclaration = .{
-            .body = .{ .statements = &.{.{ .declaration = case[0] }} },
-        };
+        .{ .{ .name = "_", .value = one_ptr }, inv_id_err, inv_id_code, "declaration.name" },
+    };
+    for (loc_cases) |case| {
+        const wrap_fn: FnDecl = .{ .body = .{ .statements = &.{.{ .declaration = case[0] }} } };
         const path = try std.fmt.allocPrint(alloc, "body -> statements[0] -> {s}", .{case[3]});
         defer alloc.free(path);
-        const target: Validation.Target = .{ .function = &wrap_fn };
-        if (case[2] == .invalid_descriptor)
+        const target: Val.Target = .{ .function = &wrap_fn };
+        if (case[2] == inv_desc)
             try rejBoth(target, wrap_fn, "badFn", case[1], case[2], path)
         else
             try rejVal(target, case[1], case[2], path);
     }
     for ([_][]const u8{ "unquoted", "\"\"", "\"a\\x00b\"" }) |bad_lib| {
-        const bad_ext: Declaration = .{
+        const bad_ext: Decl = .{
             .kind = .variable,
             .modifier = .{ .@"extern" = bad_lib },
-            .type_expression = dsl.ident("c_int"),
+            .type_expression = Expr.ident("c_int"),
         };
-        const target: Validation.Target = .{ .declaration = &bad_ext };
-        try rejBoth(target, bad_ext, "bad_ext", bad_lit, .invalid_literal, "modifier.extern");
+        const tgt: Val.Target = .{ .declaration = &bad_ext };
+        try rejBoth(tgt, bad_ext, "bad_ext", bad_lit, .invalid_literal, "modifier.extern");
     }
 
     // T1.4: multiline_string_literal and error_value validation.
-    const empty_ml: Expression = .{ .multiline_string_literal = &.{} };
-    const empty_decl: Declaration = .{ .value = empty_ml };
-    const empty_target: Validation.Target = .{ .expression = &empty_ml };
-    try rejBoth(empty_target, empty_decl, "empty_ml", bad_lit, .invalid_literal, "<root>");
-    {
-        var raw_ctx = try AstContext.init(alloc);
-        defer raw_ctx.deinit(alloc);
-        const res = raw_ctx.emitChild(alloc, .node, empty_ml);
-        try testing.expectError(error.InvalidAstInvariant, res);
-    }
+    const empty_ml: Expr = .{ .multiline_string_literal = &.{} };
+    const ml_decl: Decl = .{ .value = empty_ml };
+    const ml_tgt: Val.Target = .{ .expression = &empty_ml };
+    try rejBoth(ml_tgt, ml_decl, "empty_ml", bad_lit, .invalid_literal, "<root>");
+    try helpers.expectChildRejected(.node, empty_ml, error.InvalidAstInvariant);
     for ([_][]const u8{
         "line\nbreak", "line\rcarriage", "line\ttab", "line\x00nul", "line\x7fdel",
     }) |bad_line| {
-        const expr: Expression = .{ .multiline_string_literal = &.{ "valid", bad_line } };
-        const ml_path = "multiline_string_literal[1]";
-        try rejVal(.{ .expression = &expr }, error.InvalidLiteral, .invalid_literal, ml_path);
+        const expr: Expr = .{ .multiline_string_literal = &.{ "valid", bad_line } };
+        const tgt: Val.Target = .{ .expression = &expr };
+        try rejVal(tgt, bad_lit, .invalid_literal, "multiline_string_literal[1]");
     }
     for ([_]struct { []const u8, anyerror }{
         .{ "", error.EmptyIdentifier },      .{ "const", error.InvalidIdentifier },
         .{ "a-b", error.InvalidIdentifier }, .{ "a + b", error.InvalidIdentifier },
     }) |case| {
-        const expr: Expression = .{ .error_value = case[0] };
+        const expr: Expr = .{ .error_value = case[0] };
         try rejVal(.{ .expression = &expr }, case[1], .invalid_identifier, "<root>");
     }
 
     // T2.3: Field comptime & align qualifier validation (authoritative copy; deduped from test_container).
-    try testing.expectEqual(
-        Diagnostics.Code.invalid_descriptor,
-        Diagnostics.codeFromError(error.InvalidFieldQualifier),
-    );
-    try testing.expect(Diagnostics.errorDetail(error.InvalidFieldQualifier).len > 0);
-    for ([_]struct { []const u8, Container, []const u8 }{
-        .{
-            "enum comptime",
-            dsl.enumOf(null, &.{.{ .field = .{ .is_comptime = true, .name = "first" } }}),
-            "field(\"first\")",
-        },
-        .{ "union comptime", dsl.unionOf(.inferred, &.{.{ .field = .{
-            .is_comptime = true,
-            .name = "slot",
-            .type_expression = dsl.u32_ty,
-        } }}), "field(\"slot\")" },
-        .{
-            "enum align",
-            dsl.enumOf(null, &.{.{
-                .field = .{ .name = "first", .alignment = Expression.intPtr(4) },
-            }}),
-            "field(\"first\")",
-        },
-        .{
-            "union untyped align",
-            dsl.unionOf(.inferred, &.{.{
-                .field = .{ .name = "empty", .alignment = Expression.intPtr(4) },
-            }}),
-            "field(\"empty\")",
-        },
-        .{
-            "struct comptime without default",
-            dsl.structOf(&.{.{ .field = .{
-                .is_comptime = true,
-                .name = "tag",
-                .type_expression = dsl.u8_ty,
-            } }}),
-            "field(\"tag\")",
-        },
-        .{
-            "packed struct comptime",
-            dsl.packedStruct(null, &.{.{ .field = .{
-                .is_comptime = true,
-                .name = "tag",
-                .type_expression = dsl.u8_ty,
-                .value = dsl.one,
-            } }}),
-            "field(\"tag\")",
-        },
-        .{
-            "extern struct comptime",
-            .{ .kind = .{ .@"struct" = .{ .layout = .@"extern" } }, .members = &.{.{ .field = .{
-                .is_comptime = true,
-                .name = "tag",
-                .type_expression = dsl.u8_ty,
-                .value = dsl.one,
-            } }} },
-            "field(\"tag\")",
-        },
-        .{
-            "packed struct align",
-            dsl.packedStruct(null, &.{.{ .field = .{
-                .name = "bits",
-                .type_expression = dsl.u8_ty,
-                .alignment = Expression.intPtr(4),
-            } }}),
-            "field(\"bits\")",
-        },
-    }) |case| {
-        errdefer std.debug.print("field qualifier case: {s}\n", .{case[0]});
-        const inv_qual = error.InvalidFieldQualifier;
-        const target: Validation.Target = .{ .container = &case[1] };
-        try rejBoth(target, case[1], "BadFieldQual", inv_qual, .invalid_descriptor, case[2]);
-    }
+    try testing.expectEqual(inv_desc, Diag.codeFromError(error.InvalidFieldQualifier));
+    try testing.expect(Diag.errorDetail(error.InvalidFieldQualifier).len > 0);
+    const qField = struct {
+        fn make(
+            is_comp: bool,
+            name: []const u8,
+            typ: ?Expr,
+            align_p: ?*const Expr,
+            val: ?Expr,
+        ) Container.Member {
+            return .{ .field = .{
+                .is_comptime = is_comp,
+                .name = name,
+                .type_expression = typ,
+                .alignment = align_p,
+                .value = val,
+            } };
+        }
+    }.make;
+    const checkQual = struct {
+        fn run(label: []const u8, kind: Container.Kind, mem: Container.Member) !void {
+            errdefer std.debug.print("field qualifier case: {s}\n", .{label});
+            const box: Container = .{ .kind = kind, .members = &.{mem} };
+            var buf: [32]u8 = undefined;
+            const path = try std.fmt.bufPrint(&buf, "field(\"{s}\")", .{mem.field.name});
+            const err = error.InvalidFieldQualifier;
+            try rejBoth(.{ .container = &box }, box, "BadFieldQual", err, inv_desc, path);
+        }
+    }.run;
+    const align4 = Expr.intPtr(4);
+    const enum_k: Container.Kind = .{ .@"enum" = .{} };
+    const union_k: Container.Kind = .{ .@"union" = .inferred };
+    const struct_k: Container.Kind = .{ .@"struct" = .{} };
+    const packed_k: Container.Kind = .{ .@"struct" = .{ .layout = .@"packed" } };
+    const extern_k: Container.Kind = .{ .@"struct" = .{ .layout = .@"extern" } };
+    try checkQual("enum comptime", enum_k, qField(true, "first", null, null, null));
+    try checkQual("union comptime", union_k, qField(true, "slot", dsl.u32_ty, null, null));
+    try checkQual("enum align", enum_k, qField(false, "first", null, align4, null));
+    try checkQual("union untyped align", union_k, qField(false, "empty", null, align4, null));
+    try checkQual("struct comptime", struct_k, qField(true, "tag", dsl.u8_ty, null, null));
+    try checkQual("packed comptime", packed_k, qField(true, "tag", dsl.u8_ty, null, dsl.one));
+    try checkQual("extern comptime", extern_k, qField(true, "tag", dsl.u8_ty, null, dsl.one));
+    try checkQual("packed struct align", packed_k, qField(false, "bits", dsl.u8_ty, align4, null));
 }
 
 test "opaque descriptors honor allow_trusted and reject policies" {
@@ -766,33 +650,30 @@ test "opaque descriptors honor allow_trusted and reject policies" {
         }
     };
     const opaque_type: OpaqueType = .{};
-    const opaque_expr = Expression.fromType(&opaque_type);
-    const pair: Expression = .{
-        .initializer = &.{ .entries = .{ .elements = &.{ opaque_expr, opaque_expr } } },
-    };
+    const opaque_expr = Expr.fromType(&opaque_type);
+    const elems = [_]Expr{ opaque_expr, opaque_expr };
+    const pair: Expr = .{ .initializer = &.{ .entries = .{ .elements = &elems } } };
+    const rej_opts: Val.Options = .{ .opaque_policy = .reject };
+    const opq_err = error.OpaqueDescriptorUnchecked;
 
-    const trusted = try Validation.validate(alloc, .{ .expression = &pair }, .{}, null);
+    const trusted = try Val.validate(alloc, .{ .expression = &pair }, .{}, null);
     try testing.expectEqual(@as(usize, 2), trusted.opaque_nodes_seen);
     try rejValOpts(
         .{ .expression = &pair },
-        .{ .opaque_policy = .reject },
-        error.OpaqueDescriptorUnchecked,
+        rej_opts,
+        opq_err,
         .opaque_descriptor_unchecked,
         "elements[0]",
     );
 
-    const trusted_root = try Validation.validate(
-        alloc,
-        .opaque_custom,
-        .{ .declaration_name = "customValue" },
-        null,
-    );
+    const custom_opts: Val.Options = .{ .declaration_name = "customValue" };
+    const trusted_root = try Val.validate(alloc, .opaque_custom, custom_opts, null);
     try testing.expectEqual(@as(usize, 1), trusted_root.opaque_nodes_seen);
     try expectDeclFail(
         .opaque_custom,
         "customValue",
-        .{ .opaque_policy = .reject },
-        error.OpaqueDescriptorUnchecked,
+        rej_opts,
+        opq_err,
         .opaque_descriptor_unchecked,
         "declaration(\"customValue\")",
     );
@@ -802,85 +683,66 @@ test "container and function_type expressions validate cycles, structure, and me
     const alloc = testing.allocator;
 
     var cyclic_struct = dsl.structOf(&.{});
-    const cyclic_field = [_]Container.Member{
-        dsl.fieldMem("self", .{ .container = &cyclic_struct }, null),
-    };
+    const cyc_field = dsl.fieldMem("self", .{ .container = &cyclic_struct }, null);
+    const cyclic_field = [_]Container.Member{cyc_field};
     cyclic_struct.members = &cyclic_field;
-    try testing.expectError(
-        error.CycleDetected,
-        Validation.validate(alloc, .{ .container = &cyclic_struct }, .{}, null),
-    );
+    const cyc_res = Val.validate(alloc, .{ .container = &cyclic_struct }, .{}, null);
+    try testing.expectError(error.CycleDetected, cyc_res);
 
-    var cyclic_fn: FunctionDeclaration = .{};
+    var cyclic_fn: FnDecl = .{};
     cyclic_fn.return_type = .{ .function_type = &cyclic_fn };
-    const cyclic_fn_expr: Expression = .{ .function_type = &cyclic_fn };
-    try testing.expectError(
-        error.CycleDetected,
-        Validation.validate(alloc, .{ .expression = &cyclic_fn_expr }, .{}, null),
-    );
+    const cyclic_fn_expr: Expr = .{ .function_type = &cyclic_fn };
+    const cyc_fn_res = Val.validate(alloc, .{ .expression = &cyclic_fn_expr }, .{}, null);
+    try testing.expectError(error.CycleDetected, cyc_fn_res);
 
     var ctx = try AstContext.init(alloc);
     defer ctx.deinit(alloc);
-    const bad_fn_ty: FunctionDeclaration = .{ .modifier = .@"inline", .return_type = dsl.void_ty };
-    for ([_]struct { Expression, []const u8, anyerror }{
-        .{
-            .{ .container = dsl.ref(dsl.structOf(&.{dsl.fieldMem("bad name", dsl.u32_ty, null)})) },
-            "BadSpell",
-            error.InvalidIdentifier,
-        },
-        .{
-            .{ .container = dsl.ref(dsl.structOf(&.{dsl.tagMem("value")})) },
-            "MissingType",
-            error.MissingFieldType,
-        },
-        .{
-            .{ .container = dsl.ref(dsl.enumOf(null, &.{dsl.fieldMem("alpha", dsl.u8_ty, null)})) },
-            "BadEnum",
-            error.UnexpectedEnumFieldType,
-        },
+    const bad_fn_ty: FnDecl = .{ .modifier = .@"inline", .return_type = dsl.void_ty };
+    const bad_spell_box = dsl.structOf(&.{dsl.fieldMem("bad name", dsl.u32_ty, null)});
+    const bad_type_box = dsl.structOf(&.{dsl.tagMem("value")});
+    const bad_enum_box = dsl.enumOf(null, &.{dsl.fieldMem("alpha", dsl.u8_ty, null)});
+    for ([_]struct { Expr, []const u8, anyerror }{
+        .{ .{ .container = &bad_spell_box }, "BadSpell", error.InvalidIdentifier },
+        .{ .{ .container = &bad_type_box }, "MissingType", error.MissingFieldType },
+        .{ .{ .container = &bad_enum_box }, "BadEnum", error.UnexpectedEnumFieldType },
         .{ .{ .function_type = &bad_fn_ty }, "BadFnType", error.InvalidFunctionModifier },
-    }) |case| try testing.expectError(
-        case[2],
-        ctx.emitChecked(alloc, Declaration{ .value = case[0] }, case[1], .public),
-    );
+    }) |case| {
+        const decl: Decl = .{ .value = case[0] };
+        try testing.expectError(case[2], ctx.emitChecked(alloc, decl, case[1], .public));
+    }
     try testing.expectEqual(AstContext.LifecycleState.building, ctx.state);
     try helpers.expectUntouchedContext(&ctx);
 
-    const fn_bad_body: FunctionDeclaration = .{
+    const fn_bad_body: FnDecl = .{
         .parameters = &.{dsl.param(null, dsl.u32_ty)},
         .return_type = dsl.u32_ty,
-        .body = .{ .statements = &.{dsl.retStmt(dsl.ident("bad ident"))} },
+        .body = .{ .statements = &.{dsl.retStmt(.{ .identifier = "bad ident" })} },
     };
-    const fn_ty_decl: Declaration = .{ .value = .{ .function_type = &fn_bad_body } };
-    const report = try Validation.validate(
-        alloc,
-        .{ .declaration = &fn_ty_decl },
-        .{ .opaque_policy = .reject },
-        null,
-    );
+    const fn_ty_decl: Decl = .{ .value = .{ .function_type = &fn_bad_body } };
+    const rej_opts: Val.Options = .{ .opaque_policy = .reject };
+    const report = try Val.validate(alloc, .{ .declaration = &fn_ty_decl }, rej_opts, null);
     try testing.expectEqual(@as(usize, 0), report.opaque_nodes_seen);
 
     const dual_box = dsl.structOf(&.{
         dsl.declMem("Callback", .private, &.{ .value = .{ .function_type = &fn_bad_body } }),
         dsl.fnMem("impl", &fn_bad_body, .private),
     });
-    try testing.expectError(
-        error.MissingParameterName,
-        Validation.validate(alloc, .{ .container = &dual_box }, .{}, null),
-    );
+    const dual_res = Val.validate(alloc, .{ .container = &dual_box }, .{}, null);
+    try testing.expectError(error.MissingParameterName, dual_res);
 }
 
 test "checked emitRoot preserves context on preflight failure and poisons on emit failure" {
     const alloc = testing.allocator;
-    const good_decl: Declaration = .{ .value = dsl.intLit("42") };
+    const good_decl: Decl = .{ .value = Expr.int(42) };
+    const Vis = Decl.Visibility;
 
     var no_root: AstContext = .{};
     defer no_root.deinit(alloc);
-    try expectEmitRootFail(
+    try helpers.expectEmitRootRejected(
         &no_root,
-        good_decl,
-        "answer",
-        .public,
+        .decl,
+        .{ .descriptor = good_decl, .name = "answer", .visibility = Vis.public },
+        .{},
         error.MissingRootNode,
         .invalid_lifecycle,
         "declaration(\"answer\")",
@@ -889,37 +751,40 @@ test "checked emitRoot preserves context on preflight failure and poisons on emi
 
     var ctx = try AstContext.init(alloc);
     defer ctx.deinit(alloc);
-    var cyclic = dsl.ident("placeholder");
+    var cyclic = Expr.ident("placeholder");
     cyclic = .{ .unary = .{ .operator = .negation, .operand = &cyclic } };
-    try expectEmitRootFail(
+    try helpers.expectEmitRootRejected(
         &ctx,
-        Declaration{ .value = cyclic },
-        "badCycle",
-        .public,
+        .decl,
+        .{ .descriptor = Decl{ .value = cyclic }, .name = "badCycle", .visibility = Vis.public },
+        .{},
         error.CycleDetected,
         .cycle_detected,
         "declaration(\"badCycle\") -> value -> unary.operand -> unary.operand",
     );
     try helpers.expectUntouchedContext(&ctx);
 
-    var diag: ?Validation.Diagnostic = null;
+    var diag: ?Val.Diagnostic = null;
     defer if (diag) |*item| item.deinit(alloc);
     const ok_item = .{ .descriptor = good_decl, .name = "answer", .visibility = .public };
     try ctx.emitRoot(alloc, .decl, ok_item, .{ .diagnostic = &diag });
-    try testing.expectEqual(@as(?Validation.Diagnostic, null), diag);
-    var owned = try ctx.finishOwned(alloc);
-    defer owned.deinit(alloc);
-    const rendered = try owned.renderAlloc(alloc);
+    try testing.expectEqual(@as(?Val.Diagnostic, null), diag);
+    const rendered = try ctx.finishRenderAlloc(alloc);
     defer alloc.free(rendered);
     try testing.expectEqualStrings("pub const answer = 42;\n", rendered);
 
     var failing_ctx = try AstContext.init(alloc);
     defer failing_ctx.deinit(alloc);
-    try expectEmitRootFail(
+    const boom_item = .{
+        .descriptor = CustomRootEmitter{ .fail_after_write = true },
+        .name = "broken",
+        .visibility = Vis.private,
+    };
+    try helpers.expectEmitRootRejected(
         &failing_ctx,
-        CustomRootEmitter{ .fail_after_write = true },
-        "broken",
-        .private,
+        .decl,
+        boom_item,
+        .{},
         error.CustomEmitBoom,
         .invalid_descriptor,
         "declaration(\"broken\")",
@@ -934,9 +799,9 @@ test "validateAstInvariants and finishOwned reject corrupt AST buffers before re
 
     var empty: AstContext = .{};
     defer empty.deinit(alloc);
-    try testing.expectError(error.MissingRootNode, Validation.validateAstInvariants(&empty));
+    try testing.expectError(error.MissingRootNode, Val.validateAstInvariants(&empty));
     _ = try empty.emitter(alloc).addNode(.identifier, 0, undefined);
-    try testing.expectError(error.InvalidRootNode, Validation.validateAstInvariants(&empty));
+    try testing.expectError(error.InvalidRootNode, Val.validateAstInvariants(&empty));
 
     const Corruption = enum {
         root_main_token,
@@ -1003,25 +868,25 @@ test "validateAstInvariants and finishOwned reject corrupt AST buffers before re
                 } });
             },
             .oob_orelse_rhs => {
-                const lhs = try ctx.emitChild(alloc, .node, dsl.ident("maybe"));
+                const lhs = try ctx.emitChild(alloc, .node, Expr.ident("maybe"));
                 _ = try out.addNode(.@"orelse", try out.token(.keyword_orelse, null), .{
                     .node_and_node = .{ lhs, @fromBackingInt(99) },
                 });
             },
             .zero_destructure => {
-                const rhs = try ctx.emitChild(alloc, .node, dsl.ident("pair"));
+                const rhs = try ctx.emitChild(alloc, .node, Expr.ident("pair"));
                 _ = try out.addNode(.assign_destructure, try out.token(.equal, null), .{
                     .extra_and_node = .{ try out.addExtra(&.{0}), rhs },
                 });
             },
             .oob_switch_subrange => {
-                const cond = try ctx.emitChild(alloc, .node, dsl.ident("tag"));
+                const cond = try ctx.emitChild(alloc, .node, Expr.ident("tag"));
                 _ = try out.addNode(.@"switch", try out.token(.keyword_switch, null), .{
                     .node_and_extra = .{ cond, try out.addExtra(&.{ 10, 20 }) },
                 });
             },
         }
-        try testing.expectError(error.InvalidAstInvariant, Validation.validateAstInvariants(&ctx));
+        try testing.expectError(error.InvalidAstInvariant, Val.validateAstInvariants(&ctx));
         try testing.expectError(error.InvalidAstInvariant, ctx.finishOwned(alloc));
         try testing.expectEqual(AstContext.LifecycleState.building, ctx.state);
     }
@@ -1039,20 +904,20 @@ test "trusted custom fromType emitters using extra Zig AST tags pass finalizatio
     const OrelseEmitter = struct {
         pub fn emitType(_: *const @This(), mem: Allocator, ctx: *AstContext) !Ast.Node.Index {
             const out = ctx.emitter(mem);
-            const lhs = try ctx.emitChild(mem, .node, dsl.ident("maybe"));
+            const lhs = try ctx.emitChild(mem, .node, Expr.ident("maybe"));
             const tok = try out.token(.keyword_orelse, null);
-            const rhs = try ctx.emitChild(mem, .node, dsl.ident("fallback"));
+            const rhs = try ctx.emitChild(mem, .node, Expr.ident("fallback"));
             return out.addNode(.@"orelse", tok, .{ .node_and_node = .{ lhs, rhs } });
         }
     };
 
     const unreach: UnreachableEmitter = .{};
     const orelse_emit: OrelseEmitter = .{};
-    for ([_]struct { Expression, []const u8 }{
-        .{ Expression.fromType(&unreach), "pub const value = unreachable;\n" },
-        .{ Expression.fromType(&orelse_emit), "pub const value = maybe orelse fallback;\n" },
+    for ([_]struct { Expr, []const u8 }{
+        .{ Expr.fromType(&unreach), "pub const value = unreachable;\n" },
+        .{ Expr.fromType(&orelse_emit), "pub const value = maybe orelse fallback;\n" },
     }) |case| {
-        const decl: Declaration = .{ .value = case[0] };
+        const decl: Decl = .{ .value = case[0] };
         const checked_out = try helpers.renderNamedDescription(alloc, decl, "value", .public);
         defer alloc.free(checked_out);
         try testing.expectEqualStrings(case[1], checked_out);
@@ -1164,29 +1029,29 @@ test "validateAstInvariants accepts parsed Zig 0.17.0 corpus across AST node lay
     try ctx.extra_data.appendSlice(alloc, tree.extra_data);
     for (tree.rootDecls()) |decl_node| try ctx.declarations.append(alloc, @backingInt(decl_node));
     try testing.expectEqual(std.meta.tags(Ast.Node.Tag).len, seen_tags.count());
-    try Validation.validateAstInvariants(&ctx);
+    try Val.validateAstInvariants(&ctx);
 }
 
 test "Validation.Diagnostics formatting, escaping, aliases, and errorDetail cover every domain" {
     const alloc = testing.allocator;
-    try comptime testing.expect(Validation.Diagnostics == zast.Diagnostics);
-    try comptime testing.expect(Validation.Diagnostic == Diagnostics.Diagnostic);
-    try comptime testing.expect(Validation.Code == Diagnostics.Code);
+    try comptime testing.expect(Val.Diagnostics == zast.Diagnostics);
+    try comptime testing.expect(Val.Diagnostic == Diag.Diagnostic);
+    try comptime testing.expect(Val.Code == Diag.Code);
 
     try testing.expectEqualStrings(
         "opaque Expression.fromType descriptor cannot be validated under reject policy",
-        Diagnostics.errorDetail(error.OpaqueDescriptorUnchecked),
+        Diag.errorDetail(error.OpaqueDescriptorUnchecked),
     );
     try testing.expectEqualStrings(
         "container fields must be one contiguous group",
-        Diagnostics.errorDetail(error.NonContiguousFields),
+        Diag.errorDetail(error.NonContiguousFields),
     );
 
     const rich_path =
         "declaration(\"bad\\\"name\") -> member(\"init\") -> members[1] -> field(\"val\") -> " ++
         "fields[2] -> parameters[3] -> statements[4] -> arguments[5] -> elements[6] -> " ++
         "inputs[7] -> captures[8] -> error_set[9] -> prongs[10] -> items[11] -> binary.right";
-    for ([_]struct { Validation.Code, []const u8, []const u8, []const u8 }{
+    for ([_]struct { Val.Code, []const u8, []const u8, []const u8 }{
         .{
             .invalid_ast_invariant,
             "",
@@ -1200,7 +1065,7 @@ test "Validation.Diagnostics formatting, escaping, aliases, and errorDetail cove
             "[invalid_identifier] " ++ rich_path ++ ": bad token",
         },
     }) |case| {
-        var diag = try Validation.Diagnostic.init(alloc, case[0], case[1], case[2]);
+        var diag = try Val.Diagnostic.init(alloc, case[0], case[1], case[2]);
         defer diag.deinit(alloc);
         const rendered = try diag.formatAlloc(alloc);
         defer alloc.free(rendered);
@@ -1209,15 +1074,15 @@ test "Validation.Diagnostics formatting, escaping, aliases, and errorDetail cove
 
     inline for (@typeInfo(zast.Error).error_set.error_names.?) |err_name| {
         const err_val = @field(zast.Error, err_name);
-        _ = Diagnostics.codeFromError(err_val);
-        try testing.expect(Diagnostics.errorDetail(err_val).len > 0);
+        _ = Diag.codeFromError(err_val);
+        try testing.expect(Diag.errorDetail(err_val).len > 0);
     }
 }
 
 fn allocationScenario(alloc: Allocator) !void {
-    const leaf = dsl.ident("val");
-    const shared: Expression = .{ .binary = .{ .operator = .add, .left = &leaf, .right = &leaf } };
-    const ok_fn: FunctionDeclaration = .{
+    const leaf = Expr.ident("val");
+    const shared: Expr = .{ .binary = .{ .operator = .add, .left = &leaf, .right = &leaf } };
+    const ok_fn: FnDecl = .{
         .parameters = &.{dsl.param("val", dsl.u32_ty)},
         .return_type = dsl.u32_ty,
         .body = .{ .statements = &.{.{ .expression = .{ .@"return" = &shared } }} },
@@ -1225,11 +1090,11 @@ fn allocationScenario(alloc: Allocator) !void {
 
     var ctx = try AstContext.init(alloc);
     defer ctx.deinit(alloc);
-    var diag: ?Validation.Diagnostic = null;
+    var diag: ?Val.Diagnostic = null;
     defer if (diag) |*item| item.deinit(alloc);
 
     const bad_item = .{
-        .descriptor = Declaration{ .value = .{ .identifier = "bad id" } },
+        .descriptor = Decl{ .value = .{ .identifier = "bad id" } },
         .name = "broken",
         .visibility = .public,
     };
@@ -1238,8 +1103,7 @@ fn allocationScenario(alloc: Allocator) !void {
     } else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidIdentifier => {
-            const text = try diag.?.formatAlloc(alloc);
-            alloc.free(text);
+            alloc.free(try diag.?.formatAlloc(alloc));
             diag.?.deinit(alloc);
             diag = null;
         },

@@ -20,49 +20,40 @@
 
 const std = @import("std");
 const zast = @import("zast");
-const printDeclaration = @import("support.zig").printDeclaration;
+const support = @import("support.zig");
+const ast = support.ast;
+const Expr = zast.Expression;
+const Param = zast.FunctionDeclaration.Parameter;
+const Stmt = zast.Block.Statement;
 
 pub fn main(init: std.process.Init) !void {
-    const value_type: zast.Expression = .{ .identifier = "u32" };
-    const parameters = [_]zast.FunctionDeclaration.Parameter{
-        .{ .name = "self", .type_spec = .{ .explicit = .{ .pointer_type = &.{
-            .child_type = &.{ .builtin_call = .{ .name = "@This" } },
-        } } } },
-        .{ .name = "value", .type_spec = .{ .explicit = value_type } },
+    const value_type = Expr.ident("u32");
+    const self_ptr = Expr.ptrTo(&.{ .builtin_call = .{ .name = "@This" } });
+    const parameters = [_]Param{
+        Param.typed("self", self_ptr),
+        Param.typed("value", value_type),
     };
-    const self: zast.Expression = .{ .identifier = "self" };
-    const value: zast.Expression = .{ .identifier = "value" };
+    const self = Expr.ident("self");
     const setter: zast.FunctionDeclaration = .{
         .parameters = &parameters,
         .body = .{ .statements = &.{
             .{ .expression = .{ .block = &.{ .statements = &.{
-                .{ .declaration = .{ .name = "next", .value = &value } },
-                .{ .expression = .{ .call = .{
-                    .callee = &.{ .postfix = .{
-                        .base = &self,
-                        .operation = .{ .field = "store" },
-                    } },
-                    .arguments = &.{.{ .identifier = "next" }},
-                } } },
+                Stmt.let("next", Expr.identPtr("value")),
+                .{ .expression = ast.methodCall(self, "store", &.{Expr.ident("next")}) },
             } } } },
-            .{ .expression = .{ .@"return" = null } },
+            Stmt.ret(null),
         } },
     };
     const store: zast.FunctionDeclaration = .{
         .parameters = &parameters,
-        .body = .{ .statements = &.{.{ .assignment = .{
-            .target = .{ .postfix = .{ .base = &self, .operation = .{ .field = "value" } } },
-            .value = value,
-        } }} },
+        .body = .{ .statements = &.{
+            Stmt.assign(ast.field(self, "value"), Expr.ident("value")),
+        } },
     };
     const state: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
-        .{ .field = .{
-            .name = "value",
-            .type_expression = value_type,
-            .value = .{ .integer_literal = "0" },
-        } },
+        ast.fieldMem("value", value_type, Expr.int(0)),
         .{ .function = .{ .name = "set", .visibility = .public, .declaration = &setter } },
         .{ .function = .{ .name = "store", .declaration = &store } },
     } };
-    try printDeclaration(init, &state, "State", .public);
+    try support.printDeclaration(init, &state, "State", .public);
 }

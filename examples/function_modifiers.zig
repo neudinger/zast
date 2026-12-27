@@ -36,15 +36,14 @@ const support = @import("support.zig");
 const Expr = zast.Expression;
 
 pub fn main(init: std.process.Init) !void {
-    var builder = zast.Builder.init(init.gpa);
-    defer builder.deinit();
+    var bld = zast.Builder.init(init.gpa);
+    defer bld.deinit();
 
-    const c_callconv = try builder.enumLit("c");
-    const c_lib = Expr.str("c").string_literal;
+    const c_callconv = Expr.tagPtr("c");
     const elem_ty = Expr.ident("T");
     const header_ty = Expr.ident("PacketHeader");
 
-    var packet_header = builder.containerBuilder(.{ .@"struct" = .{
+    var packet_header = bld.containerBuilder(.{ .@"struct" = .{
         .layout = .@"packed",
         .backing_type = Expr.ident("u32"),
     } }, null);
@@ -52,72 +51,63 @@ pub fn main(init: std.process.Init) !void {
     try packet_header.field("flags", Expr.ident("u8"), null, .{});
     try packet_header.field("length", Expr.ident("u16"), null, .{});
 
-    const callback_alias: zast.Declaration = .{
-        .value = (try builder.typeOf(*const fn (u32) callconv(.c) u32)).*,
-    };
-    const crc32_step = try builder.func(&.{
-        try builder.param("state", Expr.ident("u32"), .{}),
-        try builder.param("byte", Expr.ident("u8"), .{}),
-    }, Expr.ident("u32"), &.{}, .{
-        .modifier = .{ .@"extern" = c_lib },
-        .calling_convention = c_callconv,
-    });
-    const platform_fence = try builder.func(&.{}, null, &.{}, .{
-        .modifier = .{ .@"extern" = null },
-    });
-
-    const lane_array = try builder.array(4, elem_ty);
-    const dst_lane = try builder.index(try builder.deref(Expr.ident("dst")), Expr.ident("lane"));
-    const src_lane = try builder.index(try builder.deref(Expr.ident("src")), Expr.ident("lane"));
-    var add_body = builder.blockBuilder(null);
+    const lane_array = try bld.array(4, elem_ty);
+    const dst_lane = try bld.index(try bld.deref(Expr.ident("dst")), Expr.ident("lane"));
+    const src_lane = try bld.index(try bld.deref(Expr.ident("src")), Expr.ident("lane"));
+    var add_body = bld.blockBuilder(null);
     const total = try add_body.varDecl("total", elem_ty, 0);
-    try add_body.append(try builder.stmt(.@"for", &.{
+    try add_body.append(try bld.stmt(.@"for", &.{
         .is_inline = true,
         .inputs = &.{.{ .range = .{ .start = Expr.int(0), .end = Expr.int(4) } }},
         .captures = &.{.{ .name = "lane" }},
-        .body = try builder.body(&.{
-            try builder.stmtOpAssign(.add_wrap, dst_lane, src_lane),
-            try builder.stmtOpAssign(.add_wrap, total, dst_lane),
+        .body = try bld.body(.{
+            try bld.stmtOpAssign(.add_wrap, dst_lane, src_lane),
+            try bld.stmtOpAssign(.add_wrap, total, dst_lane),
         }),
     }));
     try add_body.ret(total);
 
-    const add_lanes = try builder.func(&.{
-        try builder.param("T", Expr.ident("type"), .{ .qualifier = .@"comptime" }),
-        try builder.param("src", try builder.ptr(lane_array, .{ .is_const = true }), .{
-            .qualifier = .@"noalias",
-        }),
-        try builder.param("dst", try builder.ptr(lane_array, .{}), .{ .qualifier = .@"noalias" }),
-    }, elem_ty, &add_body, .{
-        .modifier = .@"inline",
-        .inferred_error_set = true,
-    });
-
-    const header_len = try builder.field(Expr.ident("header"), "length");
-    const checksum_call = try builder.call(Expr.ident("crc32Step"), .{
+    const header_len = try bld.field(Expr.ident("header"), "length");
+    const checksum_call = try bld.call(Expr.ident("crc32Step"), .{
         header_len,
-        try builder.field(Expr.ident("header"), "flags"),
+        try bld.field(Expr.ident("header"), "flags"),
     });
-    const compute_checksum = try builder.func(&.{
-        try builder.param("header", header_ty, .{}),
-    }, Expr.ident("u32"), &.{try builder.stmtReturn(checksum_call)}, .{
-        .modifier = .@"noinline",
-        .alignment = Expr.intPtr(16),
-    });
-    const header_length = try builder.func(&.{
-        try builder.param("header", header_ty, .{}),
-    }, Expr.ident("u16"), &.{try builder.stmtReturn(header_len)}, .{
-        .modifier = .@"export",
-        .calling_convention = c_callconv,
-    });
+    const header_param = [_]zast.FunctionDeclaration.Parameter{
+        try bld.param("header", header_ty, .{}),
+    };
+    const callback_decl: zast.Declaration = .{
+        .value = Expr.typeOf(*const fn (u32) callconv(.c) u32),
+    };
+    const fence_fn = try bld.func(&.{}, null, &.{}, .{ .modifier = .{ .@"extern" = null } });
 
     try support.printDeclarations(init, .{
         .{ try packet_header.finish(), "PacketHeader", .public },
-        .{ callback_alias, "CCallback", .public },
-        .{ crc32_step, "crc32Step", .public },
-        .{ platform_fence, "platformFence", .private },
-        .{ add_lanes, "addLanes", .public },
-        .{ compute_checksum, "computeChecksum", .public },
-        .{ header_length, "headerLength", .public },
+        .{ callback_decl, "CCallback", .public },
+        .{ try bld.func(&.{
+            try bld.param("state", Expr.ident("u32"), .{}),
+            try bld.param("byte", Expr.ident("u8"), .{}),
+        }, Expr.ident("u32"), &.{}, .{
+            .modifier = .{ .@"extern" = Expr.str("c").string_literal },
+            .calling_convention = c_callconv,
+        }), "crc32Step", .public },
+        .{ fence_fn, "platformFence", .private },
+        .{ try bld.func(&.{
+            try bld.param("T", Expr.ident("type"), .{ .qualifier = .@"comptime" }),
+            try bld.param("src", try bld.ptr(lane_array, .{ .is_const = true }), .{
+                .qualifier = .@"noalias",
+            }),
+            try bld.param("dst", try bld.ptr(lane_array, .{}), .{ .qualifier = .@"noalias" }),
+        }, elem_ty, &add_body, .{
+            .modifier = .@"inline",
+            .inferred_error_set = true,
+        }), "addLanes", .public },
+        .{ try bld.func(&header_param, Expr.ident("u32"), .{try bld.stmtReturn(checksum_call)}, .{
+            .modifier = .@"noinline",
+            .alignment = Expr.intPtr(16),
+        }), "computeChecksum", .public },
+        .{ try bld.func(&header_param, Expr.ident("u16"), .{try bld.stmtReturn(header_len)}, .{
+            .modifier = .@"export",
+            .calling_convention = c_callconv,
+        }), "headerLength", .public },
     });
 }

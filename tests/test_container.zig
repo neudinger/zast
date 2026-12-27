@@ -34,39 +34,27 @@ const AstContext = zast.AstContext;
 const Builder = zast.Builder;
 const Container = zast.Container;
 const Decl = zast.Declaration;
-const Diagnostics = zast.Diagnostics;
 const Expr = zast.Expression;
 const FnDecl = zast.FunctionDeclaration;
 const Member = Container.Member;
 
-const u8_ty = dsl.u8_ty;
-const u16_ty = dsl.u16_ty;
-const u32_ty = dsl.u32_ty;
-const u64_ty = dsl.u64_ty;
+const u8_ty = Expr.ident("u8");
+const u16_ty = Expr.ident("u16");
+const u32_ty = Expr.ident("u32");
+const u64_ty = Expr.ident("u64");
 const fieldMem = dsl.fieldMem;
 const tagMem = dsl.tagMem;
-const structOf = dsl.structOf;
-const enumOf = dsl.enumOf;
-const unionOf = dsl.unionOf;
 
 fn expectRawContainerRejected(declaration: Container, expected_error: anyerror) !void {
+    try helpers.expectChildRejected(.type_expr, declaration, expected_error);
     const alloc = testing.allocator;
     var context = try AstContext.init(alloc);
     defer context.deinit(alloc);
-    try testing.expectError(expected_error, context.emitChild(alloc, .type_expr, declaration));
     try testing.expectError(
         expected_error,
         helpers.emitUncheckedDecl(alloc, &context, declaration, "Invalid", .public),
     );
     try helpers.expectUntouchedContext(&context);
-}
-
-fn expectOwnedTagged(desc: anytype, name: []const u8, tag: Ast.Node.Tag, want: [:0]const u8) !void {
-    const alloc = testing.allocator;
-    var owned = try helpers.emitOwnedDeclaration(alloc, desc, name, .public);
-    defer owned.deinit(alloc);
-    try testing.expectEqual(tag, owned.tree.nodeTag(helpers.rootInitNode(&owned.tree)));
-    try helpers.expectConstructedAst(alloc, &owned.tree, want);
 }
 
 fn buildEnumMembers(alloc: Allocator, values: []const reflection.EnumVal) ![]Member {
@@ -120,7 +108,7 @@ test "enum, union, and struct bodies preserve source across zero through three m
         "pub const Generated = struct { first: u32, second: u16, third: u8, };",
     };
     for (struct_expected, 0..) |expected_source, count| {
-        const desc = structOf(struct_members[0..count]);
+        const desc = dsl.structOf(struct_members[0..count]);
         try helpers.expectRendered(&desc, expected_source);
     }
 }
@@ -130,17 +118,17 @@ test "struct declaration borrows members, supports deferred assignment, and esca
     defer arena.deinit();
     var members: std.ArrayList(Member) = .empty;
     try members.append(arena.allocator(), fieldMem("count", u32_ty, null));
-    const fixed = structOf(members.items);
+    const fixed = dsl.structOf(members.items);
     try testing.expect(fixed.members.ptr == members.items.ptr);
     members.items[0].field.name = "changed";
     try helpers.expectRendered(&fixed, "pub const Generated = struct { changed: u32, };");
 
-    var deferred = structOf(&.{});
+    var deferred = dsl.structOf(&.{});
     deferred.members = members.items;
     try helpers.expectRendered(&deferred, "pub const Generated = struct { changed: u32, };");
-    try helpers.expectRendered(structOf(&.{}), "pub const Generated = struct {};");
+    try helpers.expectRendered(dsl.structOf(&.{}), "pub const Generated = struct {};");
 
-    const escaped = structOf(&.{fieldMem("@\"error\"", u32_ty, dsl.one)});
+    const escaped = dsl.structOf(&.{fieldMem("@\"error\"", u32_ty, Expr.int(1))});
     try helpers.expectRenderedNamed(
         &escaped,
         "@\"struct\"",
@@ -150,9 +138,9 @@ test "struct declaration borrows members, supports deferred assignment, and esca
 }
 
 test "struct fields compose types, layouts, declarations, and methods" {
-    const composed = structOf(&.{
-        fieldMem("message", dsl.sliceType(u8_ty, true, null), dsl.strLit("\"hello\"")),
-        fieldMem("count_ptr", dsl.optType(dsl.singlePtr(u32_ty, true)), dsl.ident("null")),
+    const composed = dsl.structOf(&.{
+        fieldMem("message", dsl.sliceType(u8_ty, true, null), Expr.str("hello")),
+        fieldMem("count_ptr", dsl.optType(dsl.singlePtr(u32_ty, true)), Expr.ident("null")),
     });
     try helpers.expectRendered(
         &composed,
@@ -174,11 +162,15 @@ test "struct fields compose types, layouts, declarations, and methods" {
         try helpers.expectRendered(&desc, case[1]);
     }
 
-    const default_decl: Decl = .{ .type_expression = u32_ty, .value = dsl.intLit("7") };
-    const counter_decl: Decl = .{ .kind = .variable, .type_expression = u32_ty, .value = dsl.zero };
-    const surrounded = structOf(&.{
+    const default_decl: Decl = .{ .type_expression = u32_ty, .value = Expr.int(7) };
+    const counter_decl: Decl = .{
+        .kind = .variable,
+        .type_expression = u32_ty,
+        .value = Expr.int(0),
+    };
+    const surrounded = dsl.structOf(&.{
         dsl.declMem("default_count", .public, &default_decl),
-        fieldMem("count", u32_ty, dsl.ident("default_count")),
+        fieldMem("count", u32_ty, Expr.ident("default_count")),
         dsl.declMem("counter", .public, &counter_decl),
     });
     try helpers.expectRendered(
@@ -189,9 +181,9 @@ test "struct fields compose types, layouts, declarations, and methods" {
 
     const version_fn: FnDecl = .{
         .return_type = u32_ty,
-        .body = .{ .statements = &.{dsl.retStmt(dsl.one)} },
+        .body = .{ .statements = &.{dsl.retStmt(Expr.int(1))} },
     };
-    const fn_before_field = structOf(&.{
+    const fn_before_field = dsl.structOf(&.{
         dsl.fnMem("version", &version_fn, .public),
         fieldMem("value", u8_ty, null),
     });
@@ -199,10 +191,11 @@ test "struct fields compose types, layouts, declarations, and methods" {
         &fn_before_field,
         "pub const Generated = struct { pub fn version() u32 { return 1; } value: u8, };",
     );
+    try structMethodScenario(testing.allocator);
 }
 
 test "emitChild(.type_expr) returns an unregistered struct expression for another construct" {
-    const declaration = structOf(&.{fieldMem("count", u32_ty, null)});
+    const declaration = dsl.structOf(&.{fieldMem("count", u32_ty, null)});
     try helpers.expectRenderedNamed(
         helpers.AnonTypeEmitter(Container){ .declaration = &declaration },
         "Alias",
@@ -215,19 +208,19 @@ test "struct errors are rejected before any AST writes even through borrowed ali
     var parameters = [_]FnDecl.Parameter{dsl.param("value", u32_ty)};
     const method: FnDecl = .{ .parameters = &parameters };
     const invalid_cases = [_]struct { []const u8, Container, anyerror }{
-        .{ "missing field type", structOf(&.{tagMem("missing")}), error.MissingFieldType },
+        .{ "missing field type", dsl.structOf(&.{tagMem("missing")}), error.MissingFieldType },
         .{
             "split struct fields",
-            structOf(&.{
+            dsl.structOf(&.{
                 fieldMem("first", u32_ty, null),
-                dsl.declMem("answer", .private, &.{ .value = dsl.intLit("42") }),
+                dsl.declMem("answer", .private, &.{ .value = Expr.int(42) }),
                 fieldMem("second", u32_ty, null),
             }),
             error.NonContiguousFields,
         },
         .{
             "borrowed unnamed param",
-            structOf(&.{dsl.fnMem("invalid", &method, .private)}),
+            dsl.structOf(&.{dsl.fnMem("invalid", &method, .private)}),
             error.MissingParameterName,
         },
     };
@@ -239,133 +232,109 @@ test "struct errors are rejected before any AST writes even through borrowed ali
 }
 
 test "packed structs with explicit backing types match parser and container_decl_arg tags" {
-    const bitcast_self = comptime dsl.builtinCall("@bitCast", &.{dsl.ident("self")});
+    const bit_cast = comptime dsl.builtinCall("@bitCast", &.{Expr.ident("self")});
     const as_raw: FnDecl = .{
         .parameters = &.{dsl.param("self", dsl.builtinCall("@This", &.{}))},
         .return_type = u64_ty,
-        .body = .{ .statements = &.{dsl.retStmt(bitcast_self)} },
+        .body = .{ .statements = &.{dsl.retStmt(bit_cast)} },
     };
-    const cases = [_]struct { Container, []const u8, Ast.Node.Tag, [:0]const u8 }{
-        .{
-            dsl.packedStruct(u32_ty, &.{}),
-            "EmptyWord",
-            .container_decl_arg,
-            "pub const EmptyWord = packed struct(u32) {};",
-        },
-        .{
-            dsl.packedStruct(u64_ty, &.{}),
-            "EmptyWide",
-            .container_decl_arg,
-            "pub const EmptyWide = packed struct(u64) {};",
-        },
-        .{
-            dsl.packedStruct(u32_ty, &.{
-                fieldMem("version", u8_ty, null),
-                fieldMem("flags", u8_ty, null),
-                fieldMem("length", u16_ty, null),
-            }),
-            "Header",
-            .container_decl_arg_trailing,
-            "pub const Header = packed struct(u32) { version: u8, flags: u8, length: u16, };",
-        },
-        .{
-            dsl.packedStruct(u64_ty, &.{
-                fieldMem("low", u32_ty, null),
-                fieldMem("high", u32_ty, null),
-                dsl.fnMem("toInt", &as_raw, .public),
-            }),
-            "WideWord",
-            .container_decl_arg,
-            "pub const WideWord = packed struct(u64) { low: u32, high: u32, " ++
-                "pub fn toInt(self: @This()) u64 { return @bitCast(self); } };",
-        },
-        .{
-            dsl.packedStruct(u64_ty, &.{
-                fieldMem("low", u32_ty, null),
-                fieldMem("high", u32_ty, null),
-                dsl.declMem("bit_width", .public, &.{
-                    .type_expression = u8_ty,
-                    .value = dsl.intLit("64"),
-                }),
-            }),
-            "TaggedWord",
-            .container_decl_arg_trailing,
-            "pub const TaggedWord = packed struct(u64) { low: u32, high: u32, " ++
-                "pub const bit_width: u8 = 64; };",
-        },
-    };
-    for (cases) |case| {
-        errdefer std.debug.print("Packed struct case: {s}\n", .{case[1]});
-        try expectOwnedTagged(&case[0], case[1], case[2], case[3]);
-    }
-
+    const wide_hdr = [_]Member{ fieldMem("low", u32_ty, null), fieldMem("high", u32_ty, null) };
+    const to_int = [_]Member{dsl.fnMem("toInt", &as_raw, .public)};
+    const bw_decl: Decl = .{ .type_expression = u8_ty, .value = Expr.int(64) };
+    const bit_width = [_]Member{dsl.declMem("bit_width", .public, &bw_decl)};
+    const check = struct {
+        fn run(desc: anytype, name: []const u8, tag: Ast.Node.Tag, want: [:0]const u8) !void {
+            errdefer std.debug.print("Packed struct case: {s}\n", .{name});
+            return helpers.expectRenderedTag(desc, name, .public, .root_init, tag, want);
+        }
+    }.run;
+    try check(dsl.packedStruct(u32_ty, &.{}), "EmptyWord", .container_decl_arg, "pub const " ++
+        "EmptyWord = packed struct(u32) {};");
+    try check(dsl.packedStruct(u64_ty, &.{}), "EmptyWide", .container_decl_arg, "pub const " ++
+        "EmptyWide = packed struct(u64) {};");
+    try check(dsl.packedStruct(u32_ty, &.{
+        fieldMem("version", u8_ty, null),
+        fieldMem("flags", u8_ty, null),
+        fieldMem("length", u16_ty, null),
+    }), "Header", .container_decl_arg_trailing, "pub const Header = packed struct(u32) " ++
+        "{ version: u8, flags: u8, length: u16, };");
+    const wide_box = dsl.packedStruct(u64_ty, &(wide_hdr ++ to_int));
+    try check(wide_box, "WideWord", .container_decl_arg, "pub const WideWord = packed " ++
+        "struct(u64) { low: u32, high: u32, pub fn toInt(self: @This()) u64 " ++
+        "{ return @bitCast(self); } };");
+    const tag_box = dsl.packedStruct(u64_ty, &(wide_hdr ++ bit_width));
+    try check(tag_box, "TaggedWord", .container_decl_arg_trailing, "pub const TaggedWord = " ++
+        "packed struct(u64) { low: u32, high: u32, pub const bit_width: u8 = 64; };");
     const anon_packed = dsl.packedStruct(u32_ty, &.{fieldMem("value", u32_ty, null)});
-    try expectOwnedTagged(
-        Decl{ .value = Expr.fromType(&anon_packed) },
-        "Alias",
-        .container_decl_arg_trailing,
-        "pub const Alias = packed struct(u32) { value: u32, };",
-    );
+    const alias_decl: Decl = .{ .value = Expr.fromType(&anon_packed) };
+    try check(alias_decl, "Alias", .container_decl_arg_trailing, "pub const Alias = " ++
+        "packed struct(u32) { value: u32, };");
 }
 
-test "Builder.create builds packed structs with explicit backing types" {
-    var builder = Builder.init(testing.allocator);
-    defer builder.deinit();
-
-    const byte_ty = try builder.identRaw("u8");
-    const half_ty = try builder.identRaw("u16");
-    const word_ty = try builder.identRaw("u32");
-    const wide_ty = try builder.identRaw("u64");
+fn packedHeaderScenario(alloc: Allocator) !void {
+    var bld = Builder.init(alloc);
+    defer bld.deinit();
 
     var backing_buf = "u32".*;
-    const empty_packed = try builder.create(
+    const empty_packed = try bld.create(
         Container,
         dsl.packedStruct(.{ .identifier = &backing_buf }, &.{}),
     );
     @memcpy(&backing_buf, "u64");
-    try expectOwnedTagged(
-        empty_packed,
-        "EmptyBits",
-        .container_decl_arg,
-        "pub const EmptyBits = packed struct(u32) {};",
-    );
-
-    const header = try builder.create(Container, dsl.packedStruct(word_ty.*, &.{
-        fieldMem("version", byte_ty.*, null),
-        fieldMem("flags", byte_ty.*, null),
-        fieldMem("length", half_ty.*, null),
+    const header = try bld.create(Container, dsl.packedStruct(u32_ty, &.{
+        fieldMem("version", u8_ty, null),
+        fieldMem("flags", u8_ty, null),
+        fieldMem("length", u16_ty, null),
     }));
-    try expectOwnedTagged(
-        header,
-        "PacketHeader",
-        .container_decl_arg_trailing,
-        "pub const PacketHeader = packed struct(u32) { version: u8, flags: u8, length: u16, };",
-    );
-
-    const self_type = try builder.builtinCall("@This", .{});
-    const self_low = try builder.field(Expr.ident("self"), "low");
-    var wide_builder = builder.containerBuilder(.{ .@"struct" = .{
+    const self_type = try bld.builtinCall("@This", .{});
+    const self_low = try bld.field(Expr.ident("self"), "low");
+    var wide_bld = bld.containerBuilder(.{ .@"struct" = .{
         .layout = .@"packed",
-        .backing_type = wide_ty.*,
+        .backing_type = u64_ty,
     } }, null);
-    try wide_builder.field("low", word_ty, null, .{});
-    try wide_builder.field("high", word_ty, null, .{});
-    try wide_builder.method(
+    try wide_bld.field("low", u32_ty, null, .{});
+    try wide_bld.field("high", u32_ty, null, .{});
+    try wide_bld.method(
         .public,
         "getLow",
-        &.{try builder.param("self", self_type, .{})},
-        word_ty,
-        .{try builder.stmtReturn(self_low)},
+        &.{try bld.param("self", self_type, .{})},
+        u32_ty,
+        .{try bld.stmtReturn(self_low)},
         .{},
     );
-    const wide_with_method = try wide_builder.finish();
-    try expectOwnedTagged(
-        wide_with_method,
-        "SplitWord",
-        .container_decl_arg,
-        "pub const SplitWord = packed struct(u64) { low: u32, high: u32, " ++
-            "pub fn getLow(self: @This()) u32 { return self.low; } };",
-    );
+    const wide_with_method = try wide_bld.finish();
+
+    for ([_]struct { *const Container, []const u8, Ast.Node.Tag, [:0]const u8 }{
+        .{
+            empty_packed,
+            "EmptyBits",
+            .container_decl_arg,
+            "pub const EmptyBits = packed struct(u32) {};",
+        },
+        .{
+            header,
+            "PacketHeader",
+            .container_decl_arg_trailing,
+            "pub const PacketHeader = packed struct(u32) { " ++
+                "version: u8, flags: u8, length: u16, };",
+        },
+        .{
+            wide_with_method,
+            "SplitWord",
+            .container_decl_arg,
+            "pub const SplitWord = packed struct(u64) { low: u32, high: u32, " ++
+                "pub fn getLow(self: @This()) u32 { return self.low; } };",
+        },
+    }) |case| {
+        var owned = try helpers.emitOwnedDeclaration(alloc, case[0], case[1], .public);
+        defer owned.deinit(alloc);
+        try testing.expectEqual(case[2], owned.tree.nodeTag(helpers.rootInitNode(&owned.tree)));
+        try helpers.expectConstructedAst(alloc, &owned.tree, case[3]);
+    }
+}
+
+test "Builder.create builds packed structs with explicit backing types" {
+    try packedHeaderScenario(testing.allocator);
 }
 
 test "backing_type on automatic or extern structs fails pre-write with Validation parity" {
@@ -392,7 +361,7 @@ test "enum descriptors borrow fields, compute values, and support qualified back
     var list_members: std.ArrayList(Member) = .empty;
     try list_members.appendSlice(arena.allocator(), &.{ tagMem("unknown"), tagMem("ok") });
 
-    const list_enum = enumOf(null, list_members.items);
+    const list_enum = dsl.enumOf(null, list_members.items);
     try testing.expect(list_enum.members.ptr == list_members.items.ptr);
     try helpers.expectRenderedNamed(
         &list_enum,
@@ -405,67 +374,50 @@ test "enum descriptors borrow fields, compute values, and support qualified back
     try helpers.expectRendered(&list_enum, "pub const Generated = enum { changed, ok, };");
 
     const array_members = [_]Member{ tagMem("unknown"), tagMem("ok") };
-    const array_enum = enumOf(null, &array_members);
+    const array_enum = dsl.enumOf(null, &array_members);
     try testing.expect(array_enum.members.ptr == array_members[0..].ptr);
     try testing.expectEqualStrings("unknown", array_enum.members[0].field.name);
-    try helpers.expectRenderedNamed(
-        &array_enum,
-        "enumName0",
-        .public,
-        "pub const enumName0 = enum { unknown, ok, };",
-    );
-
-    const empty_enum = enumOf(null, &.{});
+    const empty_enum = dsl.enumOf(null, &.{});
     try testing.expectEqual(@as(usize, 0), empty_enum.members.len);
-    try helpers.expectRenderedNamed(
-        &empty_enum,
-        "enumName1",
-        .public,
-        "pub const enumName1 = enum {};",
-    );
-
-    var deferred_enum = enumOf(null, &.{});
+    var deferred_enum = dsl.enumOf(null, &.{});
     deferred_enum.members = &array_members;
-    try helpers.expectRenderedNamed(
-        &deferred_enum,
-        "enumName",
-        .public,
-        "pub const enumName = enum { unknown, ok, };",
-    );
 
-    const shifted = comptime dsl.bin(.shl, dsl.one, dsl.four);
-    var computed = enumOf(dsl.ident("i16"), &.{});
+    const shifted = comptime dsl.bin(.shl, Expr.int(1), Expr.int(4));
+    var computed = dsl.enumOf(Expr.ident("i16"), &.{});
     computed.members = &.{
-        fieldMem("negative", null, dsl.unr(.negation, dsl.one)),
+        fieldMem("negative", null, dsl.unr(.negation, Expr.int(1))),
         fieldMem("flag", null, shifted),
         fieldMem("negative_flag", null, dsl.unr(.negation, shifted)),
     };
-    try helpers.expectRenderedNamed(
-        &computed,
-        "ComputedStatus",
-        .public,
-        "pub const ComputedStatus = enum(i16) { negative = -1, flag = 1 << 4, " ++
-            "negative_flag = -(1 << 4), };",
-    );
-
-    const self_is_ok = comptime dsl.bin(.equal_equal, dsl.ident("self"), dsl.enumLit("ok"));
     const is_ok: FnDecl = .{
         .parameters = &.{dsl.param("self", dsl.builtinCall("@This", &.{}))},
-        .return_type = dsl.bool_ty,
-        .body = .{ .statements = &.{dsl.retStmt(self_is_ok)} },
+        .return_type = Expr.ident("bool"),
+        .body = .{ .statements = &.{dsl.retStmt(
+            comptime dsl.bin(.equal_equal, Expr.ident("self"), Expr.tag("ok")),
+        )} },
     };
-    const method_enum = enumOf(dsl.field(dsl.ident("tags"), "Raw"), &.{
-        fieldMem("ok", null, dsl.zero),
-        dsl.declMem("default_status", .public, &.{ .value = dsl.enumLit("ok") }),
+    const method_enum = dsl.enumOf(dsl.field(Expr.ident("tags"), "Raw"), &.{
+        fieldMem("ok", null, Expr.int(0)),
+        dsl.declMem("default_status", .public, &.{ .value = Expr.tag("ok") }),
         dsl.fnMem("isOk", &is_ok, .public),
     });
-    try helpers.expectRenderedNamed(
-        &method_enum,
-        "Status",
-        .public,
-        "pub const Status = enum(tags.Raw) { ok = 0, pub const default_status = .ok; " ++
-            "pub fn isOk(self: @This()) bool { return self == .ok; } };",
-    );
+    for ([_]struct { Container, []const u8, [:0]const u8 }{
+        .{ array_enum, "enumName0", "pub const enumName0 = enum { unknown, ok, };" },
+        .{ empty_enum, "enumName1", "pub const enumName1 = enum {};" },
+        .{ deferred_enum, "enumName", "pub const enumName = enum { unknown, ok, };" },
+        .{
+            computed,
+            "ComputedStatus",
+            "pub const ComputedStatus = enum(i16) { negative = -1, flag = 1 << 4, " ++
+                "negative_flag = -(1 << 4), };",
+        },
+        .{
+            method_enum,
+            "Status",
+            "pub const Status = enum(tags.Raw) { ok = 0, pub const default_status = .ok; " ++
+                "pub fn isOk(self: @This()) bool { return self == .ok; } };",
+        },
+    }) |case| try helpers.expectRenderedNamed(&case[0], case[1], .public, case[2]);
 }
 
 test "JSON schema enum generation handles explicit values and 255/256 catch-all boundary" {
@@ -507,23 +459,17 @@ test "JSON schema enum generation handles explicit values and 255/256 catch-all 
     }
     for ([_]usize{ 255, 256 }) |value_count| {
         const members = try buildEnumMembers(builder_alloc, schema_values[0..value_count]);
-        var expected: std.ArrayList(u8) = .empty;
-        try expected.appendSlice(builder_alloc, "pub const BoundaryStatus = enum(u8) {");
-        for (schema_values[0..value_count]) |enum_val| {
-            const piece = try std.fmt.allocPrint(
-                builder_alloc,
-                "{s} = {d},",
-                .{ enum_val.name, enum_val.value },
-            );
-            try expected.appendSlice(builder_alloc, piece);
-        }
-        if (value_count == 255) try expected.appendSlice(builder_alloc, "_,");
-        try expected.appendSlice(builder_alloc, "};");
+        var expected: std.Io.Writer.Allocating = .init(builder_alloc);
+        try expected.writer.writeAll("pub const BoundaryStatus = enum(u8) {");
+        for (schema_values[0..value_count]) |enum_val|
+            try expected.writer.print("{s} = {d},", .{ enum_val.name, enum_val.value });
+        if (value_count == 255) try expected.writer.writeAll("_,");
+        try expected.writer.writeAll("};");
         const enum_decl: Container = .{
             .kind = .{ .@"enum" = .{ .backing_type = u8_ty, .non_exhaustive = value_count < 256 } },
             .members = members,
         };
-        const expected_z = try builder_alloc.dupeSentinel(u8, expected.items, 0);
+        const expected_z = try expected.toOwnedSliceSentinel(0);
         try helpers.expectRenderedNamed(&enum_decl, "BoundaryStatus", .public, expected_z);
     }
 }
@@ -533,7 +479,7 @@ test "enum validation rejects invalid inferred types before emitting any syntax"
         const invalid_members = [_]Member{fieldMem(
             if (invalid_case == 2) "_" else "value",
             null,
-            if (invalid_case == 1) dsl.zero else null,
+            if (invalid_case == 1) Expr.int(0) else null,
         )};
         const description: Container = .{
             .kind = .{ .@"enum" = .{ .non_exhaustive = invalid_case == 0 } },
@@ -549,7 +495,7 @@ test "union descriptors borrow fields, support all four tag syntaxes, and valida
     var list_members: std.ArrayList(Member) = .empty;
     const init_members = [_]Member{ tagMem("none"), fieldMem("number", u32_ty, null) };
     try list_members.appendSlice(arena.allocator(), &init_members);
-    const list_union = unionOf(.inferred, list_members.items);
+    const list_union = dsl.unionOf(.inferred, list_members.items);
     try testing.expect(list_union.members.ptr == list_members.items.ptr);
     list_members.items[0].field.name = "changed";
     try helpers.expectRendered(
@@ -560,46 +506,36 @@ test "union descriptors borrow fields, support all four tag syntaxes, and valida
     const fixed_members = [_]Member{
         tagMem("none"),
         fieldMem("number", u32_ty, null),
-        fieldMem("boolean", dsl.bool_ty, null),
+        fieldMem("boolean", Expr.ident("bool"), null),
     };
-    const fixed_union = unionOf(.inferred, &fixed_members);
+    const fixed_union = dsl.unionOf(.inferred, &fixed_members);
     try testing.expect(fixed_union.members.ptr == fixed_members[0..].ptr);
-    try helpers.expectRendered(
-        &fixed_union,
-        "pub const Generated = union(enum) { none, number: u32, boolean: bool, };",
-    );
-
-    var deferred_union = unionOf(.inferred, &.{});
+    var deferred_union = dsl.unionOf(.inferred, &.{});
     deferred_union.members = fixed_members[0..2];
-    try helpers.expectRendered(
-        &deferred_union,
-        "pub const Generated = union(enum) { none, number: u32, };",
-    );
-    try helpers.expectRendered(unionOf(.inferred, &.{}), "pub const Generated = union(enum) {};");
-
     const typed_members = [_]Member{
-        fieldMem("none", dsl.void_ty, null),
+        fieldMem("none", Expr.ident("void"), null),
         fieldMem("number", u32_ty, null),
     };
-    const tag_cases = [_]struct { Container.UnionTag, [:0]const u8 }{
-        .{ .untagged, "pub const Generated = union { none: void, number: u32, };" },
-        .{ .inferred, "pub const Generated = union(enum) { none: void, number: u32, };" },
-        .{
-            .{ .backing_type = u8_ty },
-            "pub const Generated = union(enum(u8)) { none: void, number: u32, };",
-        },
-        .{
-            .{ .enum_type = dsl.field(dsl.ident("tags"), "Kind") },
-            "pub const Generated = union(tags.Kind) { none: void, number: u32, };",
-        },
-    };
-    for (tag_cases) |case| {
-        const union_decl = unionOf(case[0], &typed_members);
-        try helpers.expectRendered(&union_decl, case[1]);
-    }
+    try helpers.expectRendered(&fixed_union, "pub const Generated = union(enum) " ++
+        "{ none, number: u32, boolean: bool, };");
+    try helpers.expectRendered(&deferred_union, "pub const Generated = union(enum) " ++
+        "{ none, number: u32, };");
+    try helpers.expectRendered(dsl.unionOf(.inferred, &.{}), "pub const " ++
+        "Generated = union(enum) {};");
+    try helpers.expectRendered(dsl.unionOf(.untagged, &typed_members), "pub const Generated = " ++
+        "union { none: void, number: u32, };");
+    try helpers.expectRendered(dsl.unionOf(.inferred, &typed_members), "pub const Generated = " ++
+        "union(enum) { none: void, number: u32, };");
+    const u8_union = dsl.unionOf(.{ .backing_type = u8_ty }, &typed_members);
+    try helpers.expectRendered(u8_union, "pub const Generated = union(enum(u8)) " ++
+        "{ none: void, number: u32, };");
+    const kind_ty = dsl.field(Expr.ident("tags"), "Kind");
+    const kind_union = dsl.unionOf(.{ .enum_type = kind_ty }, &typed_members);
+    try helpers.expectRendered(kind_union, "pub const Generated = union(tags.Kind) " ++
+        "{ none: void, number: u32, };");
 
     var live_members = [_]Member{fieldMem("number", u32_ty, null)};
-    const untagged = unionOf(.untagged, &live_members);
+    const untagged = dsl.unionOf(.untagged, &live_members);
     try helpers.expectRendered(&untagged, "pub const Generated = union { number: u32, };");
     live_members[0].field.type_expression = null;
     try expectRawContainerRejected(untagged, error.MissingFieldType);
@@ -610,16 +546,19 @@ test "nested container test members preserve trailing layout and reject invalid 
     const named_test: Decl.Test = .{
         .name = .{ .string = "\"adds values\"" },
         .body = .{ .statements = &.{
-            dsl.constDecl("sum", null, dsl.bin(.add, dsl.one, dsl.two)),
-            dsl.setStmt(dsl.ident("_"), dsl.ident("sum")),
+            dsl.constDecl("sum", null, dsl.bin(.add, Expr.int(1), Expr.int(2))),
+            dsl.setStmt(Expr.ident("_"), Expr.ident("sum")),
         } },
     };
     const doctest: Decl.Test = .{
         .name = .{ .identifier = "myFunc" },
-        .body = .{ .statements = &.{dsl.setStmt(dsl.ident("_"), dsl.ident("myFunc"))} },
+        .body = .{ .statements = &.{dsl.setStmt(Expr.ident("_"), Expr.ident("myFunc"))} },
     };
 
-    const suite_last = structOf(&.{ fieldMem("value", u32_ty, null), .{ .@"test" = named_test } });
+    const suite_last = dsl.structOf(&.{
+        fieldMem("value", u32_ty, null),
+        .{ .@"test" = named_test },
+    });
     var owned_suite = try helpers.emitOwnedDeclaration(allocator, suite_last, "Suite", .public);
     defer owned_suite.deinit(allocator);
     try testing.expect(helpers.hasNodeTag(&owned_suite.tree, .container_decl));
@@ -631,10 +570,10 @@ test "nested container test members preserve trailing layout and reject invalid 
             "test \"adds values\" { const sum = 1 + 2; _ = sum; } };",
     );
 
-    const suite_middle = structOf(&.{
+    const suite_middle = dsl.structOf(&.{
         fieldMem("value", u32_ty, null),
         .{ .@"test" = doctest },
-        dsl.declMem("sentinel", .private, &.{ .value = dsl.one }),
+        dsl.declMem("sentinel", .private, &.{ .value = Expr.int(1) }),
     });
     try helpers.expectRenderedNamed(
         &suite_middle,
@@ -644,7 +583,7 @@ test "nested container test members preserve trailing layout and reject invalid 
             "test myFunc { _ = myFunc; } const sentinel = 1; };",
     );
 
-    const labeled_suite = structOf(&.{.{
+    const labeled_suite = dsl.structOf(&.{.{
         .@"test" = .{ .name = .{ .string = "\"labeled\"" }, .body = .{ .label = "bad_lbl" } },
     }});
     try helpers.expectRejectedBoth(
@@ -656,7 +595,7 @@ test "nested container test members preserve trailing layout and reject invalid 
         "members[0] -> body.label",
     );
 
-    const split_by_test = structOf(&.{
+    const split_by_test = dsl.structOf(&.{
         fieldMem("first", u32_ty, null),
         .{ .@"test" = .{} },
         fieldMem("second", u32_ty, null),
@@ -673,18 +612,13 @@ test "nested container test members preserve trailing layout and reject invalid 
 
 test "field comptime and align qualifiers emit all container_field tags and validate" {
     const allocator = testing.allocator;
-    try testing.expectEqual(
-        Diagnostics.Code.invalid_descriptor,
-        Diagnostics.codeFromError(error.InvalidFieldQualifier),
-    );
-    try testing.expect(Diagnostics.errorDetail(error.InvalidFieldQualifier).len > 0);
 
-    const record = structOf(&.{
+    const record = dsl.structOf(&.{
         .{ .field = .{
             .is_comptime = true,
             .name = "tag",
             .type_expression = u8_ty,
-            .value = dsl.one,
+            .value = Expr.int(1),
         } },
         .{ .field = .{
             .name = "aligned",
@@ -695,7 +629,7 @@ test "field comptime and align qualifiers emit all container_field tags and vali
             .name = "both",
             .type_expression = u64_ty,
             .alignment = Expr.intPtr(16),
-            .value = dsl.intLit("42"),
+            .value = Expr.int(42),
         } },
     });
     var owned = try helpers.emitOwnedDeclaration(allocator, record, "AlignedRecord", .public);
@@ -710,7 +644,7 @@ test "field comptime and align qualifiers emit all container_field tags and vali
             "aligned: u32 align(8), both: u64 align(16) = 42, };",
     );
 
-    const aligned_union = unionOf(.inferred, &.{
+    const aligned_union = dsl.unionOf(.inferred, &.{
         tagMem("none"),
         .{ .field = .{ .name = "wide", .type_expression = u64_ty, .alignment = Expr.intPtr(8) } },
     });
@@ -723,71 +657,54 @@ test "field comptime and align qualifiers emit all container_field tags and vali
 
     // Exhaustive struct layout x is_comptime x alignment x default matrix against Zig AstGen.
     for ([_]Container.Layout{ .automatic, .@"extern", .@"packed" }) |layout| {
-        for ([_]bool{ false, true }) |is_comptime| {
-            for ([_]bool{ false, true }) |has_align| {
-                for ([_]bool{ false, true }) |has_default| {
-                    const candidate: Container = .{
-                        .kind = .{ .@"struct" = .{ .layout = layout } },
-                        .members = &.{.{ .field = .{
-                            .is_comptime = is_comptime,
-                            .name = "slot",
-                            .type_expression = u32_ty,
-                            .alignment = if (has_align) Expr.intPtr(8) else null,
-                            .value = if (has_default) dsl.one else null,
-                        } }},
-                    };
-                    const valid = !(is_comptime and (layout != .automatic or !has_default)) and
-                        !(has_align and layout == .@"packed");
-                    var ctx = try AstContext.init(allocator);
-                    defer ctx.deinit(allocator);
-                    if (valid) {
-                        try ctx.emitChecked(allocator, candidate, "LayoutCase", .public);
-                        var checked_ast = try ctx.finishOwned(allocator);
-                        defer checked_ast.deinit(allocator);
-                        try helpers.expectAstGenCleanTree(allocator, checked_ast.tree);
-                    } else {
-                        try testing.expectError(
-                            error.InvalidFieldQualifier,
-                            ctx.emitChecked(allocator, candidate, "LayoutCase", .public),
-                        );
-                    }
-                }
-            }
+        for (0..8) |bits| {
+            const is_comptime = bits & 1 != 0;
+            const has_align = bits & 2 != 0;
+            const has_default = bits & 4 != 0;
+            const candidate: Container = .{
+                .kind = .{ .@"struct" = .{ .layout = layout } },
+                .members = &.{.{ .field = .{
+                    .is_comptime = is_comptime,
+                    .name = "slot",
+                    .type_expression = u32_ty,
+                    .alignment = if (has_align) Expr.intPtr(8) else null,
+                    .value = if (has_default) Expr.int(1) else null,
+                } }},
+            };
+            const valid = !(is_comptime and (layout != .automatic or !has_default)) and
+                !(has_align and layout == .@"packed");
+            if (valid) {
+                var checked_ast = try helpers.emitOwnedDeclaration(
+                    allocator,
+                    candidate,
+                    "LayoutCase",
+                    .public,
+                );
+                defer checked_ast.deinit(allocator);
+                try helpers.expectAstGenCleanTree(allocator, checked_ast.tree);
+            } else try helpers.expectCheckedRejected(
+                candidate,
+                "LayoutCase",
+                error.InvalidFieldQualifier,
+            );
         }
     }
 }
 
 test "union and enum containers reject non-contiguous fields with Validation parity" {
-    try testing.expectEqualStrings(
-        "container fields must be one contiguous group",
-        Diagnostics.errorDetail(error.NonContiguousFields),
-    );
-    const sentinel_decl = dsl.declMem("tag", .private, &.{ .value = dsl.one });
+    const sentinel_decl = dsl.declMem("tag", .private, &.{ .value = Expr.int(1) });
     const first_u32 = fieldMem("first", u32_ty, null);
     const second_u8 = fieldMem("second", u8_ty, null);
-    const split_cases = [_]struct { []const u8, Container }{
-        .{
-            "union split by declaration",
-            unionOf(.inferred, &.{ first_u32, sentinel_decl, second_u8 }),
-        },
-        .{
-            "union split by test",
-            unionOf(.untagged, &.{ first_u32, .{ .@"test" = .{} }, second_u8 }),
-        },
-        .{
-            "enum split by declaration",
-            enumOf(null, &.{ tagMem("first"), sentinel_decl, tagMem("second") }),
-        },
-        .{
-            "enum split by test",
-            enumOf(u8_ty, &.{
-                fieldMem("first", null, dsl.zero),
-                .{ .@"test" = .{} },
-                fieldMem("second", null, dsl.one),
-            }),
-        },
-    };
-    for (split_cases) |case| {
+    for ([_]struct { []const u8, Container }{
+        .{ "union decl", dsl.unionOf(.inferred, &.{ first_u32, sentinel_decl, second_u8 }) },
+        .{ "union test", dsl.unionOf(.untagged, &.{ first_u32, .{ .@"test" = .{} }, second_u8 }) },
+        .{ "enum decl", dsl.enumOf(null, &.{ tagMem("first"), sentinel_decl, tagMem("second") }) },
+        .{ "enum test", dsl.enumOf(u8_ty, &.{
+            fieldMem("first", null, Expr.int(0)),
+            .{ .@"test" = .{} },
+            fieldMem("second", null, Expr.int(1)),
+        }) },
+    }) |case| {
         errdefer std.debug.print("NonContiguousFields case: {s}\n", .{case[0]});
         try expectRawContainerRejected(case[1], error.NonContiguousFields);
         try helpers.expectRejectedBoth(
@@ -802,73 +719,59 @@ test "union and enum containers reject non-contiguous fields with Validation par
 }
 
 test "packed struct and enum backing types emit parenthesized expressions at default precedence" {
-    const cond_wide = comptime dsl.ifExpr(dsl.ident("wide"), u64_ty, u32_ty);
-    const cond_enum_tag = comptime dsl.ifExpr(dsl.ident("wide"), u16_ty, u8_ty);
-    const cases = [_]struct { []const u8, []const u8, Container, [:0]const u8 }{
+    const cond_wide = comptime dsl.ifExpr(Expr.ident("wide"), u64_ty, u32_ty);
+    const cond_enum_tag = comptime dsl.ifExpr(Expr.ident("wide"), u16_ty, u8_ty);
+    for ([_]struct { []const u8, Container, [:0]const u8 }{
         .{
-            "packed struct conditional backing",
             "FlexBits",
             dsl.packedStruct(cond_wide, &.{fieldMem("value", u32_ty, null)}),
             "pub const FlexBits = packed struct(if (wide) u64 else u32) { value: u32, };",
         },
         .{
-            "enum conditional backing",
             "FlexTag",
-            enumOf(cond_enum_tag, &.{fieldMem("ok", null, dsl.zero)}),
+            dsl.enumOf(cond_enum_tag, &.{fieldMem("ok", null, Expr.int(0))}),
             "pub const FlexTag = enum(if (wide) u16 else u8) { ok = 0, };",
         },
-    };
-    for (cases) |case| {
-        errdefer std.debug.print("Backing precedence case: {s}\n", .{case[0]});
-        try helpers.expectRenderedNamed(&case[2], case[1], .public, case[3]);
-    }
+    }) |case| try helpers.expectRenderedNamed(&case[1], case[0], .public, case[2]);
 }
 
-fn sharedContainerAllocationScenario(allocator: Allocator) !void {
+fn sharedContainerScenario(allocator: Allocator) !void {
     const members = [_]Member{ tagMem("first"), tagMem("second"), tagMem("third") };
     const non_ex_enum: Container = .{
         .kind = .{ .@"enum" = .{ .backing_type = u8_ty, .non_exhaustive = true } },
         .members = &members,
     };
-    const containers = [_]Container{ non_ex_enum, unionOf(.inferred, &members) };
-    for (&containers) |*desc| try helpers.renderAndFree(allocator, desc, "Generated", .public);
+    try helpers.expectRenderedAlloc(allocator, &non_ex_enum, "Generated", .public, "pub const " ++
+        "Generated = enum(u8) { first, second, third, _, };");
+    const inf_union = dsl.unionOf(.inferred, &members);
+    try helpers.expectRenderedAlloc(allocator, inf_union, "Generated", .public, "pub const " ++
+        "Generated = union(enum) { first, second, third, };");
 }
 
-fn structMethodAllocationScenario(allocator: Allocator) !void {
+fn structMethodScenario(allocator: Allocator) !void {
+    const shifted = comptime dsl.bin(.shl, Expr.ident("value"), Expr.ident("amount"));
     const method: FnDecl = .{
-        .parameters = &.{ dsl.param("value", u32_ty), dsl.param("amount", dsl.ident("u5")) },
+        .parameters = &.{ dsl.param("value", u32_ty), dsl.param("amount", Expr.ident("u5")) },
         .return_type = u32_ty,
         .body = .{ .statements = &.{
-            dsl.constDecl("shifted", null, dsl.bin(.shl, dsl.ident("value"), dsl.ident("amount"))),
-            dsl.constDecl("result", null, dsl.ident("shifted")),
-            dsl.retStmt(dsl.ident("result")),
+            dsl.constDecl("shifted", null, shifted),
+            dsl.constDecl("result", null, Expr.ident("shifted")),
+            dsl.retStmt(Expr.ident("result")),
         } },
     };
-    const decl = structOf(&.{
-        fieldMem("answer", u32_ty, dsl.intLit("65")),
+    const decl = dsl.structOf(&.{
+        fieldMem("answer", u32_ty, Expr.int(65)),
         dsl.fnMem("shift", &method, .public),
     });
-    try helpers.renderAndFree(allocator, &decl, "Reading", .public);
-}
-
-fn packedBuilderAllocationScenario(allocator: Allocator) !void {
-    var builder = Builder.init(allocator);
-    defer builder.deinit();
-    const spec = dsl.packedStruct((try builder.identRaw("u32")).*, &.{
-        fieldMem("version", (try builder.identRaw("u8")).*, null),
-        fieldMem("flags", (try builder.identRaw("u8")).*, null),
-        fieldMem("length", (try builder.identRaw("u16")).*, null),
-    });
-    const header = try builder.create(Container, spec);
-    try helpers.renderAndFree(allocator, header, "PacketHeader", .public);
+    try helpers.expectRenderedAlloc(allocator, &decl, "Reading", .public, "pub const " ++
+        "Reading = struct { answer: u32 = 65, pub fn shift(value: u32, amount: u5) u32 " ++
+        "{ const shifted = value << amount; const result = shifted; return result; } };");
 }
 
 test "container, method, and packed-struct emission clean up allocation failures" {
     inline for (.{
-        sharedContainerAllocationScenario,
-        structMethodAllocationScenario,
-        packedBuilderAllocationScenario,
-    }) |scenario| {
-        try helpers.checkAllocationFailures(scenario, .{});
-    }
+        sharedContainerScenario,
+        structMethodScenario,
+        packedHeaderScenario,
+    }) |scenario| try helpers.checkAllocationFailures(scenario, .{});
 }

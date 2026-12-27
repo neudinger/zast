@@ -118,15 +118,11 @@ pub fn main(init: std.process.Init) !void {
                 .name = "invalid",
                 .value = Expr.int(1),
             } },
-            .{ .declaration = .{
-                .name = "default",
-                .visibility = .public,
-                .declaration = &.{
-                    .doc_comment = "Default status returned on reset.",
-                    .type_expression = status_type,
-                    .value = ready_lit,
-                },
-            } },
+            zast.Container.Member.pubConst("default", &.{
+                .doc_comment = "Default status returned on reset.",
+                .type_expression = status_type,
+                .value = ready_lit,
+            }),
             .{ .function = .{ .name = "check", .declaration = &check_fn, .visibility = .public } },
             .{ .@"test" = .{ .body = .{ .statements = &.{
                 Stmt.let("code", ast.ref(ast.unary(.@"try", check_call))),

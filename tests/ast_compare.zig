@@ -96,15 +96,6 @@ fn serializeTree(
     return .{ .bytes = exact.buffered(), .owned = heap_buf };
 }
 
-const Item = union(enum) {
-    flag: bool,
-    node: Ast.Node.Index,
-    optional: Ast.Node.OptionalIndex,
-    nodes: []const Ast.Node.Index,
-    capture: ?Ast.TokenIndex,
-    text: ?[]const u8,
-};
-
 const CanonicalWriter = struct {
     tree: *const Ast,
     writer: *std.Io.Writer,
@@ -166,30 +157,34 @@ const CanonicalWriter = struct {
         try self.writer.writeByte(' ');
         try self.writeNode(child);
     }
-    fn writeItems(self: *CanonicalWriter, items: []const Item) WriteError!void {
-        for (items) |item| switch (item) {
-            .flag => |val| try self.writer.writeAll(if (val) " true" else " false"),
-            .node => |child| try self.writeNodeSpaced(child),
-            .optional => |opt_node| if (opt_node.unwrap()) |child|
+    fn writeField(self: *CanonicalWriter, val: anytype) WriteError!void {
+        const FieldType = @TypeOf(val);
+        if (FieldType == bool) {
+            try self.writer.writeAll(if (val) " true" else " false");
+        } else if (FieldType == Ast.Node.Index) {
+            try self.writeNodeSpaced(val);
+        } else if (FieldType == Ast.Node.OptionalIndex) {
+            if (val.unwrap()) |child|
                 try self.writeNodeSpaced(child)
             else
-                try self.writer.writeAll(" null"),
-            .nodes => |nodes| {
-                try self.writer.writeAll(" [");
-                for (nodes) |child| try self.writeNodeSpaced(child);
-                try self.writer.writeByte(']');
-            },
-            .capture => |opt_tok| try self.writeCaptures(opt_tok),
-            .text => |val| try self.writeText(val),
-        };
+                try self.writer.writeAll(" null");
+        } else if (FieldType == []const Ast.Node.Index) {
+            try self.writer.writeAll(" [");
+            for (val) |child| try self.writeNodeSpaced(child);
+            try self.writer.writeByte(']');
+        } else if (FieldType == ?Ast.TokenIndex) {
+            try self.writeCaptures(val);
+        } else if (FieldType == []const u8 or FieldType == ?[]const u8) {
+            try self.writeText(val);
+        } else @compileError("unsupported canonical AST field type: " ++ @typeName(FieldType));
     }
-    fn writeRecord(self: *CanonicalWriter, name: []const u8, items: []const Item) WriteError!void {
+    fn writeFields(self: *CanonicalWriter, fields: anytype) WriteError!void {
+        inline for (fields) |val| try self.writeField(val);
+    }
+    fn writeRecord(self: *CanonicalWriter, name: []const u8, fields: anytype) WriteError!void {
         try self.writer.print("({s}", .{name});
-        try self.writeItems(items);
+        try self.writeFields(fields);
         try self.writer.writeByte(')');
-    }
-    fn writeUnary(self: *CanonicalWriter, tag: Ast.Node.Tag, node: Ast.Node.Index) WriteError!void {
-        return self.writeRecord(@tagName(tag), &.{.{ .node = self.tree.nodeData(node).node }});
     }
     fn writeTokenList(
         self: *CanonicalWriter,
@@ -198,12 +193,11 @@ const CanonicalWriter = struct {
         end: Ast.TokenIndex,
         only_ident: bool,
     ) std.Io.Writer.Error!void {
-        const tree = self.tree;
         try self.writer.print("({s} [", .{name});
         for (start..end) |tok_idx| {
             const idx: Ast.TokenIndex = @intCast(tok_idx);
-            if (!only_ident or tree.tokenTag(idx) == .identifier)
-                try self.writeText(tree.tokenSlice(idx));
+            if (!only_ident or self.tree.tokenTag(idx) == .identifier)
+                try self.writeText(self.tree.tokenSlice(idx));
         }
         try self.writer.writeAll("])");
     }
@@ -218,6 +212,7 @@ const CanonicalWriter = struct {
         defer self.depth -= 1;
 
         const tag = tree.nodeTag(node);
+        const data = tree.nodeData(node);
         switch (tag) {
             // Checked before full* accessors because some shared accessors cover rejected tags.
             .assign_destructure, .ptr_type_bit_range => return error.UnsupportedNodeTag,
@@ -226,220 +221,176 @@ const CanonicalWriter = struct {
             .@"asm", .asm_output, .asm_input => return error.UnsupportedNodeTag,
 
             // Handled before fullContainerDecl and fullFnProto, which also accept them.
-            .root => return self.writeRecord("root", &.{.{ .nodes = tree.rootDecls() }}),
-            .fn_decl => {
-                const proto, const body = tree.nodeData(node).node_and_node;
-                return self.writeRecord("fn_decl", &.{ .{ .node = proto }, .{ .node = body } });
-            },
+            .root => return self.writeRecord("root", .{tree.rootDecls()}),
+            .fn_decl => return self.writeRecord("fn_decl", data.node_and_node),
+            .for_range => return self.writeRecord("for_range", data.node_and_opt_node),
+            .@"return" => return self.writeRecord("return", .{data.opt_node}),
+            .unreachable_literal => return self.writer.writeAll("(unreachable)"),
             .test_decl => {
-                const name_tok, const body = tree.nodeData(node).opt_token_and_node;
-                return self.writeRecord("test_decl", &.{
-                    .{ .text = self.tokTag(name_tok.unwrap()) },
-                    .{ .text = self.tokText(name_tok.unwrap()) },
-                    .{ .node = body },
+                const name_tok, const body = data.opt_token_and_node;
+                const tok = name_tok.unwrap();
+                return self.writeRecord("test_decl", .{
+                    self.tokTag(tok), self.tokText(tok), body,
                 });
             },
             .@"catch" => {
-                const lhs, const rhs = tree.nodeData(node).node_and_node;
+                const lhs, const rhs = data.node_and_node;
                 const tok = tree.nodeMainToken(node);
                 const cap: ?Ast.TokenIndex = if (tree.tokenTag(tok + 1) == .pipe) tok + 2 else null;
-                return self.writeRecord("catch", &.{
-                    .{ .node = lhs }, .{ .capture = cap }, .{ .node = rhs },
-                });
+                return self.writeRecord("catch", .{ lhs, cap, rhs });
             },
             .field_access => {
-                const base, const tok = tree.nodeData(node).node_and_token;
-                return self.writeRecord("field_access", &.{
-                    .{ .node = base }, .{ .text = tree.tokenSlice(tok) },
-                });
+                const base, const tok = data.node_and_token;
+                return self.writeRecord("field_access", .{ base, tree.tokenSlice(tok) });
             },
             .unwrap_optional, .grouped_expression => {
-                const child, _ = tree.nodeData(node).node_and_token;
-                return self.writeRecord(@tagName(tag), &.{.{ .node = child }});
-            },
-            .for_range => {
-                const beg, const end = tree.nodeData(node).node_and_opt_node;
-                return self.writeRecord("for_range", &.{ .{ .node = beg }, .{ .optional = end } });
+                return self.writeRecord(@tagName(tag), .{data.node_and_token[0]});
             },
             .@"continue", .@"break" => {
-                const tok, const val = tree.nodeData(node).opt_token_and_opt_node;
-                return self.writeRecord(@tagName(tag), &.{
-                    .{ .text = self.tokText(tok.unwrap()) }, .{ .optional = val },
-                });
+                const tok, const val = data.opt_token_and_opt_node;
+                return self.writeRecord(@tagName(tag), .{ self.tokText(tok.unwrap()), val });
             },
-            .@"return" => return self.writeRecord("return", &.{
-                .{ .optional = tree.nodeData(node).opt_node },
-            }),
-            .unreachable_literal => return self.writer.writeAll("(unreachable)"),
-            .error_value => return self.writeRecord("error_value", &.{
-                .{ .text = tree.tokenSlice(tree.nodeMainToken(node) + 2) },
+            .error_value => return self.writeRecord("error_value", .{
+                tree.tokenSlice(tree.nodeMainToken(node) + 2),
             }),
             .error_set_decl => {
-                const open_tok, const close_tok = tree.nodeData(node).token_and_token;
+                const open_tok, const close_tok = data.token_and_token;
                 return self.writeTokenList("error_set_decl", open_tok + 1, close_tok, true);
             },
             .multiline_string_literal => {
-                const beg, const end = tree.nodeData(node).token_and_token;
+                const beg, const end = data.token_and_token;
                 return self.writeTokenList("multiline_string_literal", beg, end + 1, false);
             },
             .char_literal, .number_literal, .identifier, .enum_literal, .string_literal => {
-                return self.writeRecord(@tagName(tag), &.{
-                    .{ .text = tree.tokenSlice(tree.nodeMainToken(node)) },
-                });
+                const slice = tree.tokenSlice(tree.nodeMainToken(node));
+                return self.writeRecord(@tagName(tag), .{slice});
             },
-            .bool_not, .negation, .bit_not, .negation_wrap => return self.writeUnary(tag, node),
-            .address_of, .@"try", .optional_type, .deref => return self.writeUnary(tag, node),
-            .@"comptime", .@"defer", .@"errdefer" => return self.writeUnary(tag, node),
+            .bool_not, .negation, .bit_not, .negation_wrap, .address_of, .@"try" => {
+                return self.writeRecord(@tagName(tag), .{data.node});
+            },
+            .optional_type, .deref, .@"comptime", .@"defer", .@"errdefer" => {
+                return self.writeRecord(@tagName(tag), .{data.node});
+            },
             else => {},
         }
 
         var node_buf: [2]Ast.Node.Index = undefined;
-        if (tree.fullVarDecl(node)) |decl| {
-            const name = tree.tokenSlice(decl.ast.mut_token + 1);
-            const has_tl = decl.threadlocal_token != null;
-            const ext_tag = self.tokTag(decl.extern_export_token);
-            const lib_txt = self.tokText(decl.lib_name);
-            const mut_tag = self.tokTag(decl.ast.mut_token);
-            return self.writeRecord("var_decl", &.{
-                .{ .flag = decl.visib_token != null },    .{ .flag = has_tl },
-                .{ .flag = decl.comptime_token != null }, .{ .text = ext_tag },
-                .{ .text = lib_txt },                     .{ .text = mut_tag },
-                .{ .text = name },                        .{ .optional = decl.ast.type_node },
-                .{ .optional = decl.ast.align_node },     .{ .optional = decl.ast.addrspace_node },
-                .{ .optional = decl.ast.section_node },   .{ .optional = decl.ast.init_node },
-            });
-        }
-        if (tree.fullArrayType(node)) |arr| return self.writeRecord("array_type", &.{
-            .{ .node = arr.ast.elem_count }, .{ .optional = arr.ast.sentinel },
-            .{ .node = arr.ast.elem_type },
+        if (tree.fullVarDecl(node)) |decl| return self.writeRecord("var_decl", .{
+            decl.visib_token != null,                decl.threadlocal_token != null,
+            decl.comptime_token != null,             self.tokTag(decl.extern_export_token),
+            self.tokText(decl.lib_name),             self.tokTag(decl.ast.mut_token),
+            tree.tokenSlice(decl.ast.mut_token + 1), decl.ast.type_node,
+            decl.ast.align_node,                     decl.ast.addrspace_node,
+            decl.ast.section_node,                   decl.ast.init_node,
+        });
+        if (tree.fullArrayType(node)) |arr| return self.writeRecord("array_type", .{
+            arr.ast.elem_count, arr.ast.sentinel, arr.ast.elem_type,
         });
         if (tree.fullPtrType(node)) |ptr| {
             try self.writer.print("(ptr_type {s}", .{@tagName(ptr.size)});
             try self.writePointerQualifiers(ptr);
-            try self.writeItems(&.{
-                .{ .optional = ptr.ast.sentinel },       .{ .optional = ptr.ast.align_node },
-                .{ .optional = ptr.ast.addrspace_node }, .{ .node = ptr.ast.child_type },
+            try self.writeFields(.{
+                ptr.ast.sentinel, ptr.ast.align_node, ptr.ast.addrspace_node, ptr.ast.child_type,
             });
             return self.writer.writeByte(')');
         }
-        if (tree.fullSlice(node)) |slc| return self.writeRecord("slice", &.{
-            .{ .node = slc.ast.sliced },  .{ .node = slc.ast.start },
-            .{ .optional = slc.ast.end }, .{ .optional = slc.ast.sentinel },
+        if (tree.fullSlice(node)) |slc| return self.writeRecord("slice", .{
+            slc.ast.sliced, slc.ast.start, slc.ast.end, slc.ast.sentinel,
         });
-        if (tree.fullArrayInit(&node_buf, node)) |arr| return self.writeRecord("array_init", &.{
-            .{ .optional = arr.ast.type_expr }, .{ .nodes = arr.ast.elements },
-        });
+        if (tree.fullArrayInit(&node_buf, node)) |arr|
+            return self.writeRecord("array_init", .{ arr.ast.type_expr, arr.ast.elements });
         if (tree.fullStructInit(&node_buf, node)) |struct_init| {
             try self.writer.writeAll("(struct_init");
-            try self.writeItems(&.{.{ .optional = struct_init.ast.type_expr }});
+            try self.writeField(struct_init.ast.type_expr);
             try self.writer.writeAll(" [");
-            for (struct_init.ast.fields) |field_node| {
+            for (struct_init.ast.fields) |fld_node| {
                 try self.writer.writeByte(' ');
-                try self.writeRecord("field", &.{
-                    .{ .text = tree.tokenSlice(tree.firstToken(field_node) - 2) },
-                    .{ .node = field_node },
+                try self.writeRecord("field", .{
+                    tree.tokenSlice(tree.firstToken(fld_node) - 2), fld_node,
                 });
             }
             return self.writer.writeAll("])");
         }
-        if (tree.fullCall(node_buf[0..1], node)) |call_info| return self.writeRecord("call", &.{
-            .{ .node = call_info.ast.fn_expr }, .{ .nodes = call_info.ast.params },
+        if (tree.fullCall(node_buf[0..1], node)) |call_info|
+            return self.writeRecord("call", .{ call_info.ast.fn_expr, call_info.ast.params });
+        if (tree.builtinCallParams(&node_buf, node)) |params| return self.writeRecord(
+            "builtin_call",
+            .{ tree.tokenSlice(tree.nodeMainToken(node)), params },
+        );
+        if (tree.fullSwitch(node)) |sw_info| return self.writeRecord("switch", .{
+            self.tokText(sw_info.label_token), sw_info.ast.condition, sw_info.ast.cases,
         });
-        if (tree.builtinCallParams(&node_buf, node)) |params| {
-            return self.writeRecord("builtin_call", &.{
-                .{ .text = tree.tokenSlice(tree.nodeMainToken(node)) }, .{ .nodes = params },
-            });
-        }
-        if (tree.fullSwitch(node)) |sw_info| return self.writeRecord("switch", &.{
-            .{ .text = self.tokText(sw_info.label_token) }, .{ .node = sw_info.ast.condition },
-            .{ .nodes = sw_info.ast.cases },
+        if (tree.fullSwitchCase(node)) |case_info| return self.writeRecord("switch_case", .{
+            case_info.inline_token != null, case_info.payload_token,
+            case_info.ast.values,           case_info.ast.target_expr,
         });
-        if (tree.fullSwitchCase(node)) |case_info| return self.writeRecord("switch_case", &.{
-            .{ .flag = case_info.inline_token != null }, .{ .capture = case_info.payload_token },
-            .{ .nodes = case_info.ast.values },          .{ .node = case_info.ast.target_expr },
+        if (tree.fullWhile(node)) |whl| return self.writeRecord("while", .{
+            whl.inline_token != null, self.tokText(whl.label_token),
+            whl.payload_token,        self.tokText(whl.error_token),
+            whl.ast.cond_expr,        whl.ast.cont_expr,
+            whl.ast.then_expr,        whl.ast.else_expr,
         });
-        if (tree.fullWhile(node)) |whl| return self.writeRecord("while", &.{
-            .{ .flag = whl.inline_token != null }, .{ .text = self.tokText(whl.label_token) },
-            .{ .capture = whl.payload_token },     .{ .text = self.tokText(whl.error_token) },
-            .{ .node = whl.ast.cond_expr },        .{ .optional = whl.ast.cont_expr },
-            .{ .node = whl.ast.then_expr },        .{ .optional = whl.ast.else_expr },
+        if (tree.fullFor(node)) |for_info| return self.writeRecord("for", .{
+            for_info.inline_token != null, self.tokText(for_info.label_token),
+            for_info.ast.inputs,           @as(?Ast.TokenIndex, for_info.payload_token),
+            for_info.ast.then_expr,        for_info.ast.else_expr,
         });
-        if (tree.fullFor(node)) |for_info| {
-            const lbl = self.tokText(for_info.label_token);
-            return self.writeRecord("for", &.{
-                .{ .flag = for_info.inline_token != null }, .{ .text = lbl },
-                .{ .nodes = for_info.ast.inputs },          .{ .capture = for_info.payload_token },
-                .{ .node = for_info.ast.then_expr },        .{ .optional = for_info.ast.else_expr },
-            });
-        }
-        if (tree.fullIf(node)) |if_info| return self.writeRecord("if", &.{
-            .{ .capture = if_info.payload_token },  .{ .text = self.tokText(if_info.error_token) },
-            .{ .node = if_info.ast.cond_expr },     .{ .node = if_info.ast.then_expr },
-            .{ .optional = if_info.ast.else_expr },
+        if (tree.fullIf(node)) |if_info| return self.writeRecord("if", .{
+            if_info.payload_token, self.tokText(if_info.error_token),
+            if_info.ast.cond_expr, if_info.ast.then_expr,
+            if_info.ast.else_expr,
         });
         if (tree.fullFnProto(node_buf[0..1], node)) |proto| {
             try self.writer.writeAll("(fn_proto");
-            try self.writeItems(&.{
-                .{ .flag = proto.visib_token != null },
-                .{ .text = self.tokTag(proto.extern_export_inline_token) },
-                .{ .text = self.tokText(proto.lib_name) },
-                .{ .text = self.tokText(proto.name_token) },
+            try self.writeFields(.{
+                proto.visib_token != null,    self.tokTag(proto.extern_export_inline_token),
+                self.tokText(proto.lib_name), self.tokText(proto.name_token),
             });
             try self.writer.writeAll(" [");
             var iter = proto.iterate(tree);
             while (iter.next()) |param_info| {
                 try self.writer.writeByte(' ');
-                try self.writeRecord("param", &.{
-                    .{ .text = self.tokTag(param_info.comptime_noalias) },
-                    .{ .text = self.tokText(param_info.name_token) },
-                    .{ .text = self.tokTag(param_info.anytype_ellipsis3) },
-                    .{ .optional = Ast.Node.OptionalIndex.fromOptional(param_info.type_expr) },
+                try self.writeRecord("param", .{
+                    self.tokTag(param_info.comptime_noalias),
+                    self.tokText(param_info.name_token),
+                    self.tokTag(param_info.anytype_ellipsis3),
+                    Ast.Node.OptionalIndex.fromOptional(param_info.type_expr),
                 });
             }
             try self.writer.writeByte(']');
             const ret_tok = if (proto.ast.return_type.unwrap()) |ret| tree.firstToken(ret) else 0;
-            try self.writeItems(&.{
-                .{ .flag = ret_tok > 0 and tree.tokenTag(ret_tok - 1) == .bang },
-                .{ .optional = proto.ast.align_expr },
-                .{ .optional = proto.ast.addrspace_expr },
-                .{ .optional = proto.ast.section_expr },
-                .{ .optional = proto.ast.callconv_expr },
-                .{ .optional = proto.ast.return_type },
+            try self.writeFields(.{
+                ret_tok > 0 and tree.tokenTag(ret_tok - 1) == .bang, proto.ast.align_expr,
+                proto.ast.addrspace_expr,                            proto.ast.section_expr,
+                proto.ast.callconv_expr,                             proto.ast.return_type,
             });
             return self.writer.writeByte(')');
         }
         if (tree.fullContainerDecl(&node_buf, node)) |box| {
-            const main_tag = self.tokTag(box.ast.main_token);
-            const lay_tag = self.tokTag(box.layout_token);
-            return self.writeRecord("container_decl", &.{
-                .{ .text = main_tag },                   .{ .text = lay_tag },
-                .{ .flag = box.ast.enum_token != null }, .{ .optional = box.ast.arg },
-                .{ .nodes = box.ast.members },
+            return self.writeRecord("container_decl", .{
+                self.tokTag(box.ast.main_token), self.tokTag(box.layout_token),
+                box.ast.enum_token != null,      box.ast.arg,
+                box.ast.members,
             });
         }
-        if (tree.fullContainerField(node)) |fld| {
-            const name = if (fld.ast.tuple_like) null else tree.tokenSlice(fld.ast.main_token);
-            return self.writeRecord("container_field", &.{
-                .{ .flag = fld.comptime_token != null }, .{ .flag = fld.ast.tuple_like },
-                .{ .text = name },                       .{ .optional = fld.ast.type_expr },
-                .{ .optional = fld.ast.align_expr },     .{ .optional = fld.ast.value_expr },
-            });
-        }
+        if (tree.fullContainerField(node)) |fld| return self.writeRecord("container_field", .{
+            fld.comptime_token != null,
+            fld.ast.tuple_like,
+            if (fld.ast.tuple_like) @as(?[]const u8, null) else tree.tokenSlice(fld.ast.main_token),
+            fld.ast.type_expr,
+            fld.ast.align_expr,
+            fld.ast.value_expr,
+        });
         if (tree.blockStatements(&node_buf, node)) |stmts| {
             const lbrace = tree.nodeMainToken(node);
-            const label = if (tree.isTokenPrecededByTags(lbrace, &.{ .identifier, .colon }))
-                tree.tokenSlice(lbrace - 2)
-            else
-                null;
-            return self.writeRecord("block", &.{
-                .{ .text = label },
-                .{ .flag = tag == .block_semicolon or tag == .block_two_semicolon },
-                .{ .nodes = stmts },
+            const has_label = tree.isTokenPrecededByTags(lbrace, &.{ .identifier, .colon });
+            const label: ?[]const u8 = if (has_label) tree.tokenSlice(lbrace - 2) else null;
+            return self.writeRecord("block", .{
+                label, tag == .block_semicolon or tag == .block_two_semicolon, stmts,
             });
         }
 
         // Every remaining Zig 0.17.0 Ast.Node.Tag is a binary `.node_and_node` node.
-        const left, const right = tree.nodeData(node).node_and_node;
-        return self.writeRecord(@tagName(tag), &.{ .{ .node = left }, .{ .node = right } });
+        return self.writeRecord(@tagName(tag), data.node_and_node);
     }
 };

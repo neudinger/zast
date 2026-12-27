@@ -34,15 +34,14 @@ const support = @import("support.zig");
 const Expr = zast.Expression;
 
 pub fn main(init: std.process.Init) !void {
-    var builder = zast.Builder.init(init.gpa);
-    defer builder.deinit();
+    var bld = zast.Builder.init(init.gpa);
+    defer bld.deinit();
 
-    const generic_space = try builder.enumLit("generic");
-    const c_callconv = try builder.enumLit("c");
+    const generic_space = Expr.tagPtr("generic");
     const c_lib = Expr.str("c").string_literal;
     const word_ty = Expr.ident("u32");
 
-    var frame = builder.containerBuilder(.{ .@"struct" = .{} }, null);
+    var frame = bld.containerBuilder(.{ .@"struct" = .{} }, null);
     try frame.field("version", Expr.ident("u8"), 1, .{
         .doc_comment = "Compile-time protocol version tag.",
         .is_comptime = true,
@@ -52,59 +51,58 @@ pub fn main(init: std.process.Init) !void {
         .alignment = Expr.intPtr(8),
     });
 
-    const generic_sig = try builder.typeOf(fn (u32) callconv(.c) u32);
-    var step_body = builder.blockBuilder(null);
+    var step_body = bld.blockBuilder(null);
     try step_body.append(.{ .declaration = .{
         .name = "scratch",
         .kind = .variable,
         .alignment = Expr.intPtr(8),
-        .value = try builder.deref(Expr.ident("ptr")),
+        .value = try bld.deref(Expr.ident("ptr")),
     } });
     try step_body.opAssign(.add_wrap, Expr.ident("scratch"), 1);
     try step_body.ret(Expr.ident("scratch"));
 
-    const generic_ptr_ty = try builder.ptr(word_ty, .{ .@"addrspace" = generic_space });
-    const generic_fn_ty = try builder.ptr(generic_sig, .{
+    const generic_ptr_ty = try bld.ptr(word_ty, .{ .@"addrspace" = generic_space });
+    const generic_fn_ty = try bld.ptr(Expr.typeOf(fn (u32) callconv(.c) u32), .{
         .@"addrspace" = generic_space,
         .is_const = true,
     });
     try support.printDeclarations(init, .{
         .{ try frame.finish(), "Frame", .public },
-        .{ try builder.decl(null, generic_ptr_ty, .{}), "GenericPtr", .public },
-        .{ try builder.decl(null, generic_fn_ty, .{}), "GenericFn", .public },
-        .{ try builder.decl(word_ty, 0, .{
+        .{ try bld.decl(null, generic_ptr_ty, .{}), "GenericPtr", .public },
+        .{ try bld.decl(null, generic_fn_ty, .{}), "GenericFn", .public },
+        .{ try bld.decl(word_ty, 0, .{
             .kind = .variable,
             .modifier = .@"export",
             .alignment = Expr.intPtr(16),
         }), "exported_count", .public },
-        .{ try builder.decl(word_ty, 0, .{
+        .{ try bld.decl(word_ty, 0, .{
             .kind = .variable,
             .is_threadlocal = true,
             .alignment = Expr.intPtr(8),
         }), "lane_state", .public },
-        .{ try builder.decl(word_ty, null, .{
+        .{ try bld.decl(word_ty, null, .{
             .kind = .variable,
             .modifier = .{ .@"extern" = c_lib },
         }), "foreign_flag", .public },
-        .{ try builder.decl(word_ty, 7, .{
+        .{ try bld.decl(word_ty, 7, .{
             .@"addrspace" = generic_space,
             .@"linksection" = Expr.strPtr(".rodata"),
         }), "placed_word", .public },
-        .{ try builder.func(&.{
-            try builder.param("fmt", try builder.typeOf([*:0]const u8), .{}),
+        .{ try bld.func(&.{
+            try bld.param("fmt", Expr.typeOf([*:0]const u8), .{}),
         }, Expr.ident("c_int"), &.{}, .{
             .doc_comment = "External C variadic logger prototype.",
             .modifier = .{ .@"extern" = c_lib },
             .is_var_args = true,
-            .calling_convention = c_callconv,
+            .calling_convention = Expr.tagPtr("c"),
         }), "logFormatted", .public },
-        .{ try builder.func(&.{
-            try builder.param("ptr", Expr.ident("GenericPtr"), .{}),
+        .{ try bld.func(&.{
+            try bld.param("ptr", Expr.ident("GenericPtr"), .{}),
         }, word_ty, &step_body, .{
             .doc_comment = "Section-placed function with an explicit address space.",
             .alignment = Expr.intPtr(16),
             .@"addrspace" = generic_space,
-            .@"linksection" = try builder.string(".text"),
+            .@"linksection" = Expr.strPtr(".text"),
         }), "placedStep", .public },
     });
 }

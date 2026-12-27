@@ -81,10 +81,8 @@ pub fn main(init: std.process.Init) !void {
 
     // 1. Measure a shared DAG, an opaque `fromType` node, and a raw-spelling check.
     const wire = Expr.ident("wire");
-    const doubled: zast.Expression = .{
-        .binary = .{ .operator = .add_wrap, .left = &wire, .right = &wire },
-    };
-    const squared: zast.Expression = .{
+    const doubled: Expr = .{ .binary = .{ .operator = .add_wrap, .left = &wire, .right = &wire } };
+    const squared: Expr = .{
         .binary = .{ .operator = .mul_wrap, .left = &doubled, .right = &doubled },
     };
     const report = try zast.Validation.validate(allocator, .{ .expression = &squared }, .{}, null);
@@ -95,11 +93,11 @@ pub fn main(init: std.process.Init) !void {
             alloc: std.mem.Allocator,
             ctx: *zast.AstContext,
         ) zast.EmitError!std.zig.Ast.Node.Index {
-            return ctx.emitChild(alloc, .type_expr, zast.Expression{ .identifier = "u8" });
+            return ctx.emitChild(alloc, .type_expr, Expr.ident("u8"));
         }
     };
     const opaque_marker: OpaqueMarker = .{};
-    const opaque_alias: zast.Declaration = .{ .value = zast.Expression.fromType(&opaque_marker) };
+    const opaque_alias: zast.Declaration = .{ .value = Expr.fromType(&opaque_marker) };
     const opaque_report = try zast.Validation.validate(
         allocator,
         .{ .declaration = &opaque_alias },
@@ -127,7 +125,7 @@ pub fn main(init: std.process.Init) !void {
     var context = try zast.AstContext.init(allocator);
     defer context.deinit(allocator);
 
-    var cyclic: zast.Expression = .{ .identifier = "placeholder" };
+    var cyclic: Expr = .{ .identifier = "placeholder" };
     cyclic = .{ .unary = .{ .operator = .negation, .operand = &cyclic } };
     const cyclic_decl: zast.Declaration = .{ .value = cyclic };
     const word_param = Param.typed("wire", Expr.ident("u32"));

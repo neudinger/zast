@@ -37,73 +37,67 @@ const support = @import("support.zig");
 const Expr = zast.Expression;
 
 pub fn main(init: std.process.Init) !void {
-    var builder = zast.Builder.init(init.gpa);
-    defer builder.deinit();
+    var bld = zast.Builder.init(init.gpa);
+    defer bld.deinit();
 
-    var literals = builder.containerBuilder(.{ .@"struct" = .{} }, null);
+    const u256_ty = Expr.ident("u256");
+    var literals = bld.containerBuilder(.{ .@"struct" = .{} }, null);
     try literals.field("const", Expr.ident("bool"), true, .{});
     try literals.field("lane-id", Expr.ident("u8"), 0, .{});
-    try literals.constDecl(
-        .public,
-        "prime",
-        Expr.ident("u64"),
-        try builder.uintHex(@as(u64, 0xffffffff00000001)),
-    );
+    const prime_hex = try bld.uintHex(@as(u64, 0xffffffff00000001));
+    try literals.constDecl(.public, "prime", Expr.ident("u64"), prime_hex);
     try literals.constDecl(
         .public,
         "decimal_wide",
-        Expr.ident("u256"),
-        try builder.bigUintDecimal("123456789012345678901234567890"),
+        u256_ty,
+        try bld.bigUintDecimal("123456789012345678901234567890"),
     );
     try literals.constDecl(
         .public,
         "wide",
-        Expr.ident("u256"),
-        try builder.bigUintHex("100000000000000000000000000000001"),
+        u256_ty,
+        try bld.bigUintHex("100000000000000000000000000000001"),
     );
     try literals.constDecl(.public, "min_signed", Expr.ident("i64"), std.math.minInt(i64));
-    const label_val = try builder.string("line1\nline2");
-    try literals.constDecl(.public, "label", try builder.typeOf([]const u8), label_val);
-    try literals.constDecl(.public, "separator", Expr.ident("u8"), try builder.char('\n'));
+    const label_val = try bld.string("line1\nline2");
+    try literals.constDecl(.public, "label", try bld.typeOf([]const u8), label_val);
+    try literals.constDecl(.public, "separator", Expr.ident("u8"), try bld.char('\n'));
     try support.printDeclaration(init, try literals.finish(), "Literals", .public);
 
     // Release the previous arena and `NameScope` before building the next declaration.
-    _ = builder.reset(.retain_capacity);
+    _ = bld.reset(.retain_capacity);
 
     // Reserve existing bindings so `freshName` deterministically skips `stage_0`.
-    _ = try builder.reserveName("values");
-    _ = try builder.reserveName("stage_0");
+    _ = try bld.reserveName("values");
+    _ = try bld.reserveName("stage_0");
 
     const values = Expr.identPtr("values");
-    const first_lane = try builder.index(values, 0);
-    const escaped_capture = try builder.escapeCapture("var");
+    const first_lane = try bld.index(values, 0);
+    const escaped_capture = try bld.escapeCapture("var");
 
-    var body = builder.blockBuilder(null);
+    var body = bld.blockBuilder(null);
     const scratch = try body.varDecl("scratch", Expr.ident("u64"), zast.Builder.undefExpr());
-    const inv_cap = try builder.unary(.bit_not, try builder.identRaw(escaped_capture));
-    try body.append(try builder.stmt(.@"if", &.{
+    const inv_cap = try bld.unary(.bit_not, try bld.identRaw(escaped_capture));
+    try body.append(try bld.stmt(.@"if", &.{
         .condition = Expr.identPtr("seed"),
         .payload_capture = .{ .name = escaped_capture },
-        .then_body = try builder.body(&.{try builder.stmtAssign(scratch, inv_cap)}),
-        .else_branch = .{
-            .body = try builder.body(&.{try builder.stmtAssign(scratch, first_lane)}),
-        },
+        .then_body = try bld.body(.{try bld.stmtAssign(scratch, inv_cap)}),
+        .else_branch = .{ .body = try bld.body(.{try bld.stmtAssign(scratch, first_lane)}) },
     }));
 
     var running = scratch;
     for (1..3) |lane_idx| {
-        const lane = try builder.index(values, lane_idx);
-        running = try body.letFresh("stage", try builder.binary(.add_wrap, running, lane));
+        const lane = try bld.index(values, lane_idx);
+        running = try body.letFresh("stage", try bld.binary(.add_wrap, running, lane));
     }
 
     // Punctuated fresh names are escaped once without double-escaping.
-    const final_sum = try builder.binary(.add_wrap, running, first_lane);
-    const final_ref = try body.letFresh("lane-mix", final_sum);
+    const final_ref = try body.letFresh("lane-mix", try bld.binary(.add_wrap, running, first_lane));
     try body.ret(final_ref);
 
-    const mix_lanes = try builder.func(&.{
-        try builder.param("values", try builder.typeOf(*const [3]u64), .{}),
-        try builder.param("seed", try builder.typeOf(?u64), .{}),
+    const mix_lanes = try bld.func(&.{
+        try bld.param("values", try bld.typeOf(*const [3]u64), .{}),
+        try bld.param("seed", try bld.typeOf(?u64), .{}),
     }, Expr.ident("u64"), &body, .{});
     try support.printDeclaration(init, mix_lanes, "mixLanes", .public);
 }

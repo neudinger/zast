@@ -24,7 +24,7 @@ const retStmt = dsl.retStmt;
 const blockBody = dsl.blockBody;
 
 fn asType(comptime spec: anytype) Expr {
-    return if (@TypeOf(spec) == Expr) spec else dsl.ident(spec);
+    return if (@TypeOf(spec) == Expr) spec else Expr.ident(spec);
 }
 
 fn params(comptime specs: anytype) []const Param {
@@ -57,7 +57,7 @@ fn varDecl(comptime name: []const u8, comptime typ: []const u8, comptime val: Ex
     return comptime .{ .declaration = .{
         .name = name,
         .kind = .variable,
-        .type_expression = dsl.ref(dsl.ident(typ)),
+        .type_expression = dsl.ref(Expr.ident(typ)),
         .value = dsl.ref(val),
     } };
 }
@@ -66,21 +66,21 @@ fn asU64(comptime val: Expr) Expr {
     return comptime dsl.builtinCall("@as", &.{ u64_ty, val });
 }
 
-const lhs = dsl.ident("left");
-const mid = dsl.ident("middle");
-const rhs = dsl.ident("right");
-const vals = dsl.ident("values");
-const txt = dsl.ident("text");
-const off = dsl.ident("offset");
-const beg = dsl.ident("start");
-const end_id = dsl.ident("end");
-const opt = dsl.ident("maybe");
-const idx_id = dsl.ident("index");
-const sum_id = dsl.ident("total");
-const out_id = dsl.ident("out");
-const val_id = dsl.ident("value");
-const flag_id = dsl.ident("flag");
-const elem_id = dsl.ident("elem");
+const lhs = Expr.ident("left");
+const mid = Expr.ident("middle");
+const rhs = Expr.ident("right");
+const vals = Expr.ident("values");
+const txt = Expr.ident("text");
+const off = Expr.ident("offset");
+const beg = Expr.ident("start");
+const end_id = Expr.ident("end");
+const opt = Expr.ident("maybe");
+const idx_id = Expr.ident("index");
+const sum_id = Expr.ident("total");
+const out_id = Expr.ident("out");
+const val_id = Expr.ident("value");
+const flag_id = Expr.ident("flag");
+const elem_id = Expr.ident("elem");
 const zero = dsl.zero;
 const one = dsl.one;
 const two = dsl.two;
@@ -109,16 +109,16 @@ const txt_beg = params(.{ .{ "text", sent_u8s }, .{ "start", "usize" } });
 const txt_rng = params(.{ .{ "text", sent_u8s }, .{ "start", "usize" }, .{ "end", "usize" } });
 
 const values_len = dsl.field(vals, "len");
-const item_deref = dsl.deref(dsl.ident("item"));
+const item_deref = dsl.deref(Expr.ident("item"));
 const cur_elem = index(vals, idx_id);
 const index_step: ControlFlow.ContinueExpression = .{
     .assignment = .{ .target = idx_id, .value = bin(.add, idx_id, one) },
 };
 const index_lt_len = bin(.less_than, idx_id, values_len);
 const index_as_u64 = asU64(dsl.builtinCall("@intCast", &.{idx_id}));
-const err_name_len = asU64(dsl.field(dsl.builtinCall("@errorName", &.{dsl.ident("err")}), "len"));
-const call_open = dsl.callExpr(dsl.ident("sliceOpen"), &.{ vals, one });
-const read_item = dsl.callExpr(dsl.field(dsl.ident("reader"), "get"), &.{idx_id});
+const err_name_len = asU64(dsl.field(dsl.builtinCall("@errorName", &.{Expr.ident("err")}), "len"));
+const call_open = dsl.callExpr(Expr.ident("sliceOpen"), &.{ vals, one });
+const read_item = dsl.callExpr(dsl.field(Expr.ident("reader"), "get"), &.{idx_id});
 
 const smoke_functions = [_]struct { []const u8, FnDecl }{
     // Operator precedence, associativity, bitwise mixing, comparison chaining, and `%`.
@@ -156,16 +156,16 @@ const smoke_functions = [_]struct { []const u8, FnDecl }{
     .{ "copyNested", setFn(
         .{ .{ "trace", trace_ty }, .{ "row", "usize" }, .{ "col", "usize" }, .{ "out", mut_u64s } },
         index(out_id, zero),
-        index(index(dsl.ident("trace"), dsl.ident("row")), dsl.ident("col")),
+        index(index(Expr.ident("trace"), Expr.ident("row")), Expr.ident("col")),
     ) },
     .{ "sliceClosed", retFn(vals_rng, const_u64s, dsl.slice(vals, beg, end_id, null)) },
     .{ "sliceOpen", retFn(vals_beg, const_u64s, dsl.slice(vals, beg, null, null)) },
     .{ "sliceSentinelClosed", retFn(txt_rng, sent_u8s, dsl.slice(txt, beg, end_id, zero)) },
     .{ "sliceSentinelOpen", retFn(txt_beg, sent_u8s, dsl.slice(txt, beg, null, zero)) },
     .{ "swapDeref", fnBody(.{ .{ "target", ptr_u64 }, .{ "next", "u64" } }, "u64", &.{
-        dsl.constDecl("prev", null, dsl.deref(dsl.ident("target"))),
-        setStmt(dsl.deref(dsl.ident("target")), dsl.ident("next")),
-        retStmt(dsl.ident("prev")),
+        dsl.constDecl("prev", null, dsl.deref(Expr.ident("target"))),
+        setStmt(dsl.deref(Expr.ident("target")), Expr.ident("next")),
+        retStmt(Expr.ident("prev")),
     }) },
     .{ "unwrapValue", retFn(.{.{ "maybe", opt_u64 }}, "u64", dsl.unwrap(opt)) },
     .{ "writeOptionalPtr", setFn(
@@ -187,7 +187,7 @@ const smoke_functions = [_]struct { []const u8, FnDecl }{
         dsl.ifExpr(
             bin(.less_than, val_id, zero),
             one,
-            dsl.ifExpr(bin(.equal_equal, val_id, zero), two, dsl.intLit("3")),
+            dsl.ifExpr(bin(.equal_equal, val_id, zero), two, Expr.int(3)),
         ),
     ) },
     .{ "classifyBranch", fnBody(.{.{ "value", "i64" }}, "u8", &.{dsl.ifStmt(
@@ -196,25 +196,25 @@ const smoke_functions = [_]struct { []const u8, FnDecl }{
         dsl.stmtBody(dsl.ifStmt(
             bin(.equal_equal, val_id, zero),
             blockBody(&.{retStmt(two)}),
-            blockBody(&.{retStmt(dsl.intLit("3"))}),
+            blockBody(&.{retStmt(Expr.int(3))}),
         )),
     )}) },
     .{ "optionalFallback", fnBody(.{ .{ "maybe", opt_u64 }, .{ "fallback", "u64" } }, "u64", &.{
         .{ .@"if" = &.{
             .condition = dsl.ref(opt),
             .payload_capture = dsl.cap("found", false),
-            .then_body = dsl.stmtBody(retStmt(dsl.ident("found"))),
-            .else_branch = .{ .body = dsl.stmtBody(retStmt(dsl.ident("fallback"))) },
+            .then_body = dsl.stmtBody(retStmt(Expr.ident("found"))),
+            .else_branch = .{ .body = dsl.stmtBody(retStmt(Expr.ident("fallback"))) },
         } },
     }) },
     .{ "errorFallback", fnBody(.{ .{ "result", err_u64 }, .{ "fallback", "u64" } }, "u64", &.{
         .{ .@"if" = &.{
-            .condition = dsl.ref(dsl.ident("result")),
+            .condition = dsl.ref(Expr.ident("result")),
             .payload_capture = dsl.cap("found", false),
-            .then_body = blockBody(&.{retStmt(dsl.ident("found"))}),
+            .then_body = blockBody(&.{retStmt(Expr.ident("found"))}),
             .else_branch = .{
                 .capture = "err",
-                .body = blockBody(&.{retStmt(bin(.add, dsl.ident("fallback"), err_name_len))}),
+                .body = blockBody(&.{retStmt(bin(.add, Expr.ident("fallback"), err_name_len))}),
             },
         } },
     }) },
@@ -270,7 +270,7 @@ const smoke_functions = [_]struct { []const u8, FnDecl }{
             dsl.anyParam("value", .none),
         }),
         "Target",
-        dsl.builtinCall("@as", &.{ dsl.ident("Target"), val_id }),
+        dsl.builtinCall("@as", &.{ Expr.ident("Target"), val_id }),
     ) },
     .{ "comptimeAnyAdd", retFn(
         @as([]const Param, &.{
@@ -284,14 +284,14 @@ const smoke_functions = [_]struct { []const u8, FnDecl }{
         @as([]const Param, &.{
             dsl.qualParam("Elem", .@"comptime", dsl.type_ty),
             dsl.anyParam("reader", .none),
-            dsl.param("out", dsl.sliceType(dsl.ident("Elem"), false, null)),
+            dsl.param("out", dsl.sliceType(Expr.ident("Elem"), false, null)),
             dsl.anyParam("extra", .none),
         }),
         "void",
         &.{dsl.forStmt(
             &.{ .{ .expression = out_id }, dsl.rangeInput(zero, null) },
             &.{ dsl.cap("item", true), dsl.cap("index", false) },
-            blockBody(&.{setStmt(item_deref, bin(.add, read_item, dsl.ident("extra")))}),
+            blockBody(&.{setStmt(item_deref, bin(.add, read_item, Expr.ident("extra")))}),
             null,
         )},
     ) },

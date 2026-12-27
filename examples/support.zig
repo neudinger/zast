@@ -88,14 +88,11 @@ pub const ast = struct {
         return comptime .{ .postfix = .{ .base = ref(base), .operation = .deref } };
     }
     pub inline fn methodCall(
-        comptime receiver: Expr,
-        comptime method: []const u8,
+        comptime recv: Expr,
+        comptime name: []const u8,
         comptime args: []const Expr,
     ) Expr {
-        return comptime .{ .call = .{
-            .callee = ref(field(receiver, method)),
-            .arguments = args,
-        } };
+        return comptime .{ .call = .{ .callee = ref(field(recv, name)), .arguments = args } };
     }
     pub inline fn ret(comptime value: ?Expr) Stmt {
         return comptime .{ .expression = .{ .@"return" = optRef(value) } };
@@ -116,14 +113,14 @@ pub const ast = struct {
     }
     pub inline fn localVar(
         comptime name: []const u8,
-        comptime type_expr: ?Expr,
-        comptime value: Expr,
+        comptime typ: ?Expr,
+        comptime val: Expr,
     ) Stmt {
         return comptime .{ .declaration = .{
             .name = name,
             .kind = .variable,
-            .type_expression = optRef(type_expr),
-            .value = ref(value),
+            .type_expression = optRef(typ),
+            .value = ref(val),
         } };
     }
     pub fn assign(operator: ?AssignOp, target: Expr, value: Expr) Stmt {

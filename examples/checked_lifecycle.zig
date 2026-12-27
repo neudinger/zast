@@ -45,9 +45,10 @@ fn expectErrorName(result: anytype) ![]const u8 {
     return error.UnexpectedSuccess;
 }
 
-fn u32Decl(digits: []const u8) zast.Declaration {
-    const val: zast.Expression = .{ .integer_literal = digits };
-    return .{ .type_expression = .{ .identifier = "u32" }, .value = val };
+const Expr = zast.Expression;
+
+fn u32Decl(comptime val: comptime_int) zast.Declaration {
+    return .{ .type_expression = Expr.ident("u32"), .value = Expr.int(val) };
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -59,8 +60,7 @@ pub fn main(init: std.process.Init) !void {
         AstContext.checkedEnd(AstContext.max_node_count, 1, AstContext.max_node_count),
     ));
     std.debug.assert(AstContext.max_token_count > 0 and
-        AstContext.max_source_bytes > 0 and
-        AstContext.max_extra_words > 0);
+        AstContext.max_source_bytes > 0 and AstContext.max_extra_words > 0);
 
     // 2. Checked initialization reserves node zero; guard and preflight errors keep `.building`.
     var context = try AstContext.init(allocator);
@@ -68,7 +68,7 @@ pub fn main(init: std.process.Init) !void {
     const out = context.emitter(allocator);
 
     const root_decl_err = try expectErrorName(out.addDeclaration(.root));
-    const answer = u32Decl("42");
+    const answer = comptime u32Decl(42);
     const preflight_res: (std.mem.Allocator.Error || zast.Error)!void =
         context.emitChecked(allocator, answer, "", .public);
     const preflight_err = try expectErrorName(preflight_res);
@@ -85,21 +85,21 @@ pub fn main(init: std.process.Init) !void {
     // 4. Emit on the untouched context via checked and direct facade calls, then finalize.
     try context.emitChecked(allocator, answer, "answer", .public);
     try context.emitRoot(allocator, .decl, .{
-        .descriptor = u32Decl("7"),
+        .descriptor = comptime u32Decl(7),
         .name = "direct_value",
         .visibility = .public,
     }, .{ .validation = null });
     try out.addDeclaration(try context.emitChild(allocator, .member, .{
-        .descriptor = u32Decl("9"),
+        .descriptor = comptime u32Decl(9),
         .name = "member_value",
         .visibility = .private,
     }));
-    try out.addDeclaration(try context.emitChild(allocator, .node, zast.Declaration.Test{
-        .body = .{ .statements = &.{.{ .assignment = .{
-            .target = .{ .identifier = "_" },
-            .value = .{ .identifier = "direct_value" },
-        } }} },
-    }));
+    const smoke_test: zast.Declaration.Test = .{
+        .body = .{ .statements = &.{
+            zast.Block.Statement.assign(Expr.ident("_"), Expr.ident("direct_value")),
+        } },
+    };
+    try out.addDeclaration(try context.emitChild(allocator, .node, smoke_test));
 
     var owned = try context.finishOwned(allocator);
     defer owned.deinit(allocator);

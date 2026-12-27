@@ -76,28 +76,23 @@ pub fn main(init: std.process.Init) !void {
     );
 
     // 4. Construct borrowed descriptors directly from `zast.Literal` and escaped names.
-    const byte_type = Expr.ident("u8");
-    const text_type = Expr.constSliceOf(Expr.identPtr("u8"));
+    const u8_ty = Expr.ident("u8");
+    const u128_max = "340282366920938463463374607431768211455";
+    const big_dec = try Lit.bigUint(desc, .decimal, u128_max);
+    const min_i128 = try Lit.int(desc, std.math.minInt(i128));
     const hex_tag = try Lit.bigUint(desc, .hex, "feed_face_cafe_beef");
     const decls = [_]zast.Declaration{
-        .{ .type_expression = Expr.ident("u128"), .value = try Lit.bigUint(
-            desc,
-            .decimal,
-            "340282366920938463463374607431768211455",
-        ) },
-        .{
-            .type_expression = Expr.ident("i128"),
-            .value = try Lit.int(desc, std.math.minInt(i128)),
-        },
+        .{ .type_expression = Expr.ident("u128"), .value = big_dec },
+        .{ .type_expression = Expr.ident("i128"), .value = min_i128 },
         .{ .type_expression = Expr.ident("u64"), .value = hex_tag },
         .{ .type_expression = Expr.ident("u16"), .value = try Lit.uint(desc, .hex, @as(u16, 42)) },
-        .{ .type_expression = byte_type, .value = try Lit.uint(desc, .decimal, @as(u8, 4)) },
-        .{ .type_expression = text_type, .value = try Lit.string(desc, "tab\tline") },
-        .{ .type_expression = byte_type, .value = try Lit.char(desc, '\n') },
+        .{ .type_expression = u8_ty, .value = try Lit.uint(desc, .decimal, @as(u8, 4)) },
+        .{ .type_expression = Expr.typeOf([]const u8), .value = try Lit.string(desc, "tab\tline") },
+        .{ .type_expression = u8_ty, .value = try Lit.char(desc, '\n') },
     };
     const token_demo: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
         ast.fieldMem(escaped_const, Expr.ident("bool"), Lit.boolean(true)),
-        ast.fieldMem(escaped_lane, .{ .optional_type = Expr.identPtr("u8") }, Lit.null_value),
+        ast.fieldMem(escaped_lane, Expr.typeOf(?u8), Lit.null_value),
         Member.pubConst("decimal_max", &decls[0]),
         Member.pubConst("min_wide", &decls[1]),
         Member.pubConst("hex_tag", &decls[2]),
@@ -109,13 +104,10 @@ pub fn main(init: std.process.Init) !void {
 
     const return_slot: Expr = .{ .identifier = fresh_slot };
     const inspect_slots: zast.FunctionDeclaration = .{
-        .parameters = &.{
-            Param.typed(discard_param, byte_type),
-            Param.typed(escaped_error, byte_type),
-        },
-        .return_type = byte_type,
+        .parameters = &.{ Param.typed(discard_param, u8_ty), Param.typed(escaped_error, u8_ty) },
+        .return_type = u8_ty,
         .body = .{ .statements = &.{
-            ast.localVar("scratch", byte_type, Lit.undefined_value),
+            ast.localVar("scratch", u8_ty, Lit.undefined_value),
             Stmt.assign(Expr.ident("scratch"), .{ .identifier = escaped_error }),
             Stmt.let(fresh_slot, Expr.identPtr("scratch")),
             Stmt.ret(&return_slot),

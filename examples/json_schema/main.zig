@@ -4,6 +4,7 @@
 const std = @import("std");
 const reflection = @import("reflection");
 const zast = @import("zast");
+const Expr = zast.Expression;
 
 const demo_json =
     \\{
@@ -29,16 +30,14 @@ const demo_json =
     \\}
 ;
 
-fn fieldMem(name: []const u8, typ: ?zast.Expression, val: ?zast.Expression) zast.Container.Member {
+fn fieldMem(name: []const u8, typ: ?Expr, val: ?Expr) zast.Container.Member {
     return .{ .field = .{ .name = name, .type_expression = typ, .value = val } };
 }
 
-fn retU32Fn(comptime digits: []const u8) zast.FunctionDeclaration {
+fn retU32Fn(comptime val: comptime_int) zast.FunctionDeclaration {
     return .{
-        .return_type = .{ .identifier = "u32" },
-        .body = .{ .statements = &.{
-            .{ .expression = .{ .@"return" = &.{ .integer_literal = digits } } },
-        } },
+        .return_type = Expr.ident("u32"),
+        .body = .{ .statements = &.{zast.Block.Statement.ret(Expr.intPtr(val))} },
     };
 }
 
@@ -56,19 +55,16 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !zast.AstConte
         .kind = .{ .@"enum" = .{} },
         .members = &.{ fieldMem("unknown", null, null), fieldMem("ok", null, null) },
     };
-    const one: zast.Expression = .{ .integer_literal = "1" };
-    const shifted: zast.Expression = .{
-        .binary = .{ .operator = .shl, .left = &one, .right = &.{ .integer_literal = "4" } },
+    const shifted: Expr = .{
+        .binary = .{ .operator = .shl, .left = Expr.intPtr(1), .right = Expr.intPtr(4) },
     };
     const demo_containers = [_]struct { []const u8, zast.Container }{
         .{ "Status", basic_enum },
         .{ "enumName0", basic_enum },
         .{ "ComputedStatus", .{
-            .kind = .{ .@"enum" = .{ .backing_type = .{ .identifier = "i16" } } },
+            .kind = .{ .@"enum" = .{ .backing_type = Expr.ident("i16") } },
             .members = &.{
-                fieldMem("negative", null, .{
-                    .unary = .{ .operator = .negation, .operand = &one },
-                }),
+                fieldMem("negative", null, Expr.int(-1)),
                 fieldMem("flag", null, shifted),
                 fieldMem("negative_flag", null, .{
                     .unary = .{ .operator = .negation, .operand = &shifted },
@@ -81,8 +77,8 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !zast.AstConte
             .kind = .{ .@"union" = .inferred },
             .members = &.{
                 fieldMem("none", null, null),
-                fieldMem("number", .{ .identifier = "u32" }, null),
-                fieldMem("boolean", .{ .identifier = "bool" }, null),
+                fieldMem("number", Expr.ident("u32"), null),
+                fieldMem("boolean", Expr.ident("bool"), null),
             },
         } },
     };
@@ -99,14 +95,14 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !zast.AstConte
         // No unnamed values remain when all 256 u8 values have names.
         try context.emitChecked(allocator, zast.Container{
             .kind = .{ .@"enum" = .{
-                .backing_type = .{ .identifier = "u8" },
+                .backing_type = Expr.ident("u8"),
                 .non_exhaustive = members.len < 256,
             } },
             .members = members,
         }, schema_enum.name, .public);
     }
 
-    const answer_method = comptime retU32Fn("84");
+    const answer_method = comptime retU32Fn(84);
     for (schema.objects) |object| {
         if (object.is_struct) return error.UnsupportedStructLayout;
         const members = try desc.alloc(zast.Container.Member, object.fields.len + 1);
@@ -118,7 +114,7 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !zast.AstConte
                 return error.InvalidDefault;
             member.* = fieldMem(
                 field.name,
-                .{ .identifier = "u32" },
+                Expr.ident("u32"),
                 try zast.Literal.uint(desc, .decimal, default_val),
             );
         }
@@ -134,7 +130,7 @@ fn toAst(allocator: std.mem.Allocator, schema: reflection.Schema) !zast.AstConte
         }, name, .public);
     }
 
-    try context.emitChecked(allocator, comptime retU32Fn("42"), "answer", .public);
+    try context.emitChecked(allocator, comptime retU32Fn(42), "answer", .public);
     return context.finishOwned(allocator);
 }
 

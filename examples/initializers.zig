@@ -17,46 +17,34 @@
 
 const std = @import("std");
 const zast = @import("zast");
-const printDeclarations = @import("support.zig").printDeclarations;
+const support = @import("support.zig");
+const Expr = zast.Expression;
 
 pub fn main(init: std.process.Init) !void {
     const options_struct: zast.Container = .{
         .kind = .{ .@"struct" = .{} },
-        .members = &.{.{ .field = .{
-            .name = "required",
-            .type_expression = .{ .identifier = "bool" },
-        } }},
+        .members = &.{support.ast.fieldMem("required", Expr.ident("bool"), null)},
     };
-    const descriptor: zast.Expression = .{ .initializer = &.{
+    const descriptor: Expr = .{ .initializer = &.{
         .entries = .{ .fields = &.{
             .{ .name = "options", .value = .{ .initializer = &.{
-                .type_expression = &.{ .identifier = "Options" },
-                .entries = .{ .fields = &.{
-                    .{ .name = "required", .value = .{ .identifier = "true" } },
-                } },
+                .type_expression = Expr.identPtr("Options"),
+                .entries = .{ .fields = &.{.{ .name = "required", .value = Expr.ident("true") }} },
             } } },
             .{ .name = "defaults", .value = .{ .initializer = &.{} } },
-            .{ .name = "status", .value = .{ .enum_literal = "unknown" } },
-            .{ .name = "kind", .value = .{ .enum_literal = "string" } },
-            .{ .name = "values", .value = .{ .initializer = &.{ .entries = .{ .elements = &.{
-                .{ .integer_literal = "1" },
-                .{ .integer_literal = "2" },
-                .{ .integer_literal = "3" },
-            } } } } },
+            .{ .name = "status", .value = Expr.tag("unknown") },
+            .{ .name = "kind", .value = Expr.tag("string") },
+            .{ .name = "values", .value = .{ .initializer = &.{
+                .entries = .{ .elements = &.{ Expr.int(1), Expr.int(2), Expr.int(3) } },
+            } } },
             .{ .name = "bytes", .value = .{ .initializer = &.{
-                .type_expression = &.{ .array_type = .{
-                    .length = &.{ .integer_literal = "2" },
-                    .child_type = &.{ .identifier = "u8" },
-                } },
-                .entries = .{ .elements = &.{
-                    .{ .integer_literal = "4" },
-                    .{ .integer_literal = "5" },
-                } },
+                .type_expression = Expr.typeOfPtr([2]u8),
+                .entries = .{ .elements = &.{ Expr.int(4), Expr.int(5) } },
             } } },
         } },
         .trailing_comma = true,
     } };
-    try printDeclarations(init, .{
+    try support.printDeclarations(init, .{
         .{ &options_struct, "Options", .public },
         .{ zast.Declaration{ .value = descriptor }, "descriptor", .public },
     });

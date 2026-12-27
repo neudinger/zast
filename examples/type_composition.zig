@@ -41,27 +41,23 @@ pub fn main(init: std.process.Init) !void {
         .kind = .{ .@"struct" = .{} },
         .members = &.{ast.fieldMem("enabled", Expr.ident("bool"), Expr.ident("false"))},
     };
+    const buf_ty: Expr = .{
+        .array_type = .{ .length = Expr.identPtr("capacity"), .child_type = Expr.identPtr("u8") },
+    };
     const storage_type: zast.Container = .{
         .kind = .{ .@"struct" = .{} },
-        .members = &.{ast.fieldMem(
-            "buffer",
-            .{ .array_type = .{
-                .length = Expr.identPtr("capacity"),
-                .child_type = Expr.identPtr("u8"),
-            } },
-            Expr.ident("undefined"),
-        )},
+        .members = &.{ast.fieldMem("buffer", buf_ty, Expr.ident("undefined"))},
     };
     const storage: zast.FunctionDeclaration = .{
         .parameters = &.{Param.comptimeTyped("capacity", Expr.ident("usize"))},
         .return_type = Expr.ident("type"),
         .body = .{ .statements = &.{Stmt.ret(&.{ .container = &storage_type })} },
     };
+    const std_import: Expr = .{
+        .builtin_call = .{ .name = "@import", .arguments = &.{Expr.str("std")} },
+    };
     const generated: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
-        .{ .declaration = .{ .name = "std", .declaration = &.{ .value = .{ .builtin_call = .{
-            .name = "@import",
-            .arguments = &.{Expr.str("std")},
-        } } } } },
+        .{ .declaration = .{ .name = "std", .declaration = &.{ .value = std_import } } },
         Member.pubConst("Counts", &.{ .value = .{ .call = .{
             .callee = ast.ref(ast.field(Expr.ident("std"), "EnumArray")),
             .arguments = &.{ .{ .container = &tags }, Expr.ident("u32") },

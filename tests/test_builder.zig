@@ -12,13 +12,22 @@ const AstContext = zast.AstContext;
 const Block = zast.Block;
 const Builder = zast.Builder;
 const Container = zast.Container;
-const Declaration = zast.Declaration;
-const Expression = zast.Expression;
+const Ctrl = zast.ControlFlow;
+const Decl = zast.Declaration;
+const Expr = zast.Expression;
 const Field = zast.Field;
-const FunctionDeclaration = zast.FunctionDeclaration;
+const FnDecl = zast.FunctionDeclaration;
 const Identifier = zast.Identifier;
 const Literal = zast.Literal;
 const NameScope = Identifier.NameScope;
+const Param = FnDecl.Parameter;
+const Stmt = Block.Statement;
+
+const u8_ty = Expr.ident("u8");
+const u32_ty = Expr.ident("u32");
+const usize_ty = Expr.ident("usize");
+const zero_ptr = Expr.intPtr(0);
+const one_ptr = Expr.intPtr(1);
 
 fn expectSingleToken(alloc: Allocator, spelling: []const u8, expected: std.zig.Token.Tag) !void {
     const sentinel = try alloc.dupeSentinel(u8, spelling, 0);
@@ -141,7 +150,7 @@ test "Literal handles wide ints, signed minInt, bigint strings, strings, chars, 
         .{ @as(i1, -1), "1" },
     }) |case| {
         const neg = try Literal.int(alloc, case[0]);
-        try testing.expectEqual(Expression.UnaryOperator.negation, neg.unary.operator);
+        try testing.expectEqual(Expr.UnaryOperator.negation, neg.unary.operator);
         try testing.expectEqualStrings(case[1], neg.unary.operand.integer_literal);
     }
     try testing.expectEqualStrings("7", (try Literal.int(alloc, @as(i32, 7))).integer_literal);
@@ -193,10 +202,12 @@ test "Literal handles wide ints, signed minInt, bigint strings, strings, chars, 
         );
     }
     try testing.expectError(error.InvalidLiteral, Literal.char(alloc, 0x110000));
-    try testing.expectEqualStrings("true", Literal.boolean(true).identifier);
-    try testing.expectEqualStrings("false", Literal.boolean(false).identifier);
-    try testing.expectEqualStrings("null", Literal.null_value.identifier);
-    try testing.expectEqualStrings("undefined", Literal.undefined_value.identifier);
+    for ([_][2][]const u8{
+        .{ "true", Literal.boolean(true).identifier },
+        .{ "false", Literal.boolean(false).identifier },
+        .{ "null", Literal.null_value.identifier },
+        .{ "undefined", Literal.undefined_value.identifier },
+    }) |pair| try testing.expectEqualStrings(pair[0], pair[1]);
 
     try Literal.validate(.number, "3.14e-2");
     try Literal.validate(.number, "0x1.fp+3");
@@ -283,19 +294,19 @@ test "Identifier.decode and NameScope normalize collisions, repeat, and guard ov
     _ = try ovf_scope.fresh(alloc, "ovf");
     try ovf_scope.reserved.ensureUnusedCapacity(alloc, 1);
     ovf_scope.counters.getPtr("ovf").?.* = std.math.maxInt(usize);
-    var zero_alloc = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-    try testing.expectError(error.IndexOverflow, ovf_scope.fresh(zero_alloc.allocator(), "ovf"));
-    try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
+    var zero = helpers.ZeroAlloc.init(alloc);
+    try testing.expectError(error.IndexOverflow, ovf_scope.fresh(zero.allocator(), "ovf"));
+    try zero.expectNone();
 }
 
-fn buildDynamicFunctionInLoop(bld: *Builder, scratch: Allocator) !*const FunctionDeclaration {
+fn buildDynamicFunctionInLoop(bld: *Builder, scratch: Allocator) !*const FnDecl {
     const field_ty = try bld.ident("Field");
     const input_id = try bld.ident("input");
     const mul_fn = try bld.field(field_ty, "mul");
     _ = try bld.reserveName("Field");
     _ = try bld.reserveName("input");
 
-    var stmts: std.ArrayList(Block.Statement) = .empty;
+    var stmts: std.ArrayList(Stmt) = .empty;
     defer stmts.deinit(scratch);
     const shared_base = try bld.index(input_id, 0);
     var running = shared_base;
@@ -304,7 +315,7 @@ fn buildDynamicFunctionInLoop(bld: *Builder, scratch: Allocator) !*const Functio
         const prefix = std.fmt.bufPrint(&name_buf, "step", .{}) catch unreachable;
         const temp_name = try bld.freshName(prefix);
         const elem = try bld.index(input_id, step);
-        var temp_args = [_]Expression{ running.*, elem.* };
+        var temp_args = [_]Expr{ running.*, elem.* };
         const product = try bld.call(mul_fn, &temp_args);
         @memset(&name_buf, 'Z');
         temp_args = .{ (try bld.uint(99)).*, (try bld.uint(99)).* };
@@ -315,8 +326,8 @@ fn buildDynamicFunctionInLoop(bld: *Builder, scratch: Allocator) !*const Functio
     try stmts.append(scratch, try bld.stmtReturn(final_expr));
 
     const slice_in = try bld.slice(field_ty, .{ .is_const = true });
-    var temp_params = [_]FunctionDeclaration.Parameter{
-        try bld.param("Field", Expression.ident("type"), .{ .qualifier = .@"comptime" }),
+    var temp_params = [_]Param{
+        try bld.param("Field", Expr.ident("type"), .{ .qualifier = .@"comptime" }),
         try bld.param("input", slice_in, .{}),
     };
     const result = try bld.func(&temp_params, field_ty, stmts.items, .{});
@@ -347,11 +358,11 @@ test "Builder deep-copies dynamic loop descriptors, reuses literal slices, and r
         .{ try bld.string("hello"), "string_literal" },
         .{ try bld.char('z'), "char_literal" },
     }) |entry| {
-        const dup = try bld.make(Expression, entry[0].*);
+        const dup = try bld.make(Expr, entry[0].*);
         try testing.expectEqual(@field(entry[0].*, entry[1]).ptr, @field(dup, entry[1]).ptr);
     }
     const lit_neg = try bld.int(@as(i64, -99));
-    const dup_neg = try bld.make(Expression, lit_neg.*);
+    const dup_neg = try bld.make(Expr, lit_neg.*);
     try testing.expectEqual(lit_neg.unary.operand, dup_neg.unary.operand);
 
     // P1 regression: both .retain_capacity and .free_all reset clone_memo cleanly.
@@ -368,18 +379,12 @@ test "Builder constructs types, operators, access, control flow, and declaration
     var bld = Builder.init(testing.allocator);
     defer bld.deinit();
 
-    const u8_ty = Expression.ident("u8");
-    const usize_ty = Expression.ident("usize");
-    const zero = try bld.uint(0);
-    const one = try bld.uint(1);
-    const four = try bld.uint(4);
-
     var status_bld = bld.containerBuilder(.{ .@"enum" = .{
         .backing_type = u8_ty,
         .non_exhaustive = true,
     } }, null);
-    try status_bld.enumTag("const", zero);
-    try status_bld.enumTag("ready", one);
+    try status_bld.enumTag("const", 0);
+    try status_bld.enumTag("ready", 1);
     const status_enum = try status_bld.finish();
     try helpers.expectRenderedNamed(status_enum, "Status", .public,
         \\pub const Status = enum(u8) {
@@ -392,8 +397,7 @@ test "Builder constructs types, operators, access, control flow, and declaration
     var payload_bld = bld.containerBuilder(.{ .@"union" = .inferred }, null);
     try payload_bld.field("empty", null, null, .{});
     try payload_bld.field("code", u8_ty, null, .{});
-    const payload_union = try payload_bld.finish();
-    try helpers.expectRenderedNamed(payload_union, "Payload", .public,
+    try helpers.expectRenderedNamed(try payload_bld.finish(), "Payload", .public,
         \\pub const Payload = union(enum) {
         \\    empty,
         \\    code: u8,
@@ -403,14 +407,12 @@ test "Builder constructs types, operators, access, control flow, and declaration
     const err_set = try bld.expr(.error_set_type, &.{ "Invalid", try bld.escape("const") });
     const ret_ty = try bld.expr(.error_union_type, .{
         .error_set = err_set,
-        .payload_type = Expression.identPtr("usize"),
+        .payload_type = Expr.identPtr("usize"),
     });
-    const items_ty = try bld.slice(u8_ty, .{ .is_const = true, .sentinel = zero });
-    const opt_ptr_ty = try bld.opt(try bld.ptr(u8_ty, .{}));
-    const items = Expression.ident("items");
-    const total = Expression.ident("total");
-    const idx = Expression.ident("index");
-    const slot = Expression.ident("slot");
+    const items = Expr.ident("items");
+    const total = Expr.ident("total");
+    const idx = Expr.ident("index");
+    const slot = Expr.ident("slot");
 
     const init_struct = try bld.structInit(null, &.{
         .{ .name = try bld.escape("const"), .value = Builder.boolean(true).* },
@@ -420,86 +422,80 @@ test "Builder constructs types, operators, access, control flow, and declaration
         .{ .name = "neg", .value = (try bld.int(std.math.minInt(i64))).* },
         .{ .name = "empty", .value = Builder.nullExpr().* },
     }, .{ .trailing_comma = true });
-    const init_arr = try bld.arrayInit(try bld.array(four, u8_ty), .{ zero, one }, .{});
-    const hex_ff = try bld.uintHex(@as(u64, 0xff));
-    const negated = try bld.unary(
-        .bit_not,
-        try bld.expr(.grouped, try bld.binary(.add, total, one)),
-    );
     const cond_val = try bld.expr(.@"if", &.{
-        .condition = try bld.binary(.equal_equal, idx, zero),
-        .then_expression = zero,
+        .condition = try bld.binary(.equal_equal, idx, 0),
+        .then_expression = zero_ptr,
         .else_expression = try bld.unary(
             .@"try",
-            try bld.callField(Expression.ident("reader"), "get", .{idx}),
+            try bld.callField(Expr.ident("reader"), "get", .{idx}),
         ),
     });
-    const cont_stmt = try bld.stmt(.expression, .{ .@"continue" = &.{} });
-    const brk_stmt = try bld.stmt(.expression, .{ .@"break" = &.{} });
-    const undef_blk: Block = .{ .statements = &.{.{ .expression = Builder.undefExpr().* }} };
-    const cont_assign: zast.ControlFlow.ContinueExpression = .{ .assignment = .{
-        .target = total,
-        .value = (try bld.binary(.add, total, one)).*,
-    } };
+    const cont_assign: Ctrl.ContinueExpression = .{
+        .assignment = .{ .target = total, .value = (try bld.binary(.add, total, 1)).* },
+    };
     const head_slice = try bld.expr(.postfix, .{
-        .base = Expression.identPtr("items"),
-        .operation = .{ .slice = &.{ .start = zero, .end = one, .sentinel = zero } },
+        .base = Expr.identPtr("items"),
+        .operation = .{ .slice = &.{ .start = zero_ptr, .end = one_ptr, .sentinel = zero_ptr } },
     });
-    const casted_expr = try bld.builtinCall("@intCast", .{hex_ff});
     const deref_out = try bld.deref(try bld.expr(.postfix, .{
-        .base = Expression.identPtr("maybe_out"),
+        .base = Expr.identPtr("maybe_out"),
         .operation = .unwrap_optional,
     }));
 
     var fn_body = bld.blockBuilder(null);
-    _ = try fn_body.varDecl("total", usize_ty, zero);
+    _ = try fn_body.varDecl("total", usize_ty, 0);
     _ = try fn_body.let("head", head_slice);
-    try fn_body.assign(deref_out, try bld.index(items, zero));
+    try fn_body.assign(deref_out, try bld.index(items, 0));
     _ = try fn_body.let("cfg", init_struct);
-    _ = try fn_body.let("buf", init_arr);
-    _ = try fn_body.let("casted", casted_expr);
-    _ = try fn_body.let("inv", negated);
+    _ = try fn_body.let("buf", try bld.arrayInit(try bld.array(4, u8_ty), .{ 0, 1 }, .{}));
+    const hex_ff = try bld.uintHex(@as(u64, 0xff));
+    _ = try fn_body.let("casted", try bld.builtinCall("@intCast", .{hex_ff}));
+    _ = try fn_body.let("inv", try bld.unary(
+        .bit_not,
+        try bld.expr(.grouped, try bld.binary(.add, total, 1)),
+    ));
+    const undef_blk: Block = .{ .statements = &.{.{ .expression = Builder.undefExpr().* }} };
     try fn_body.append(.{ .expression = .{ .block = &undef_blk } });
     try fn_body.append(.{ .@"for" = &.{
-        .inputs = &.{ .{ .expression = items }, dsl.rangeInput(zero.*, null) },
+        .inputs = &.{ .{ .expression = items }, dsl.rangeInput(Expr.int(0), null) },
         .captures = &.{ dsl.cap("slot", false), dsl.cap("index", false) },
         .body = try bld.body(.{
             try bld.stmt(.@"if", &.{
-                .condition = try bld.binary(.equal_equal, slot, zero),
-                .then_body = .{ .statement = &cont_stmt },
+                .condition = try bld.binary(.equal_equal, slot, 0),
+                .then_body = try bld.body(try bld.stmt(.expression, .{ .@"continue" = &.{} })),
             }),
             try bld.stmtAssign(total, cond_val),
         }),
     } });
     try fn_body.append(.{ .@"for" = &.{
         .is_inline = true,
-        .inputs = &.{dsl.rangeInput(zero.*, four.*)},
+        .inputs = &.{dsl.rangeInput(Expr.int(0), Expr.int(4))},
         .captures = &.{dsl.cap("_", false)},
         .body = try bld.body(.{
-            try bld.stmtAssign(Expression.ident("_"), try bld.unary(.address_of, total)),
+            try bld.stmtAssign(Expr.ident("_"), try bld.unary(.address_of, total)),
         }),
     } });
     try fn_body.append(.{ .@"while" = &.{
-        .condition = try bld.binary(.less_than, total, four),
+        .condition = try bld.binary(.less_than, total, 4),
         .continue_expression = &cont_assign,
-        .body = try bld.body(.{brk_stmt}),
+        .body = try bld.body(.{try bld.stmt(.expression, .{ .@"break" = &.{} })}),
     } });
     try fn_body.ret(total);
 
+    const items_ty = try bld.slice(u8_ty, .{ .is_const = true, .sentinel = zero_ptr });
     const kitchen_fn = try bld.func(&.{
         try bld.param("items", items_ty, .{}),
-        try bld.param("maybe_out", opt_ptr_ty, .{}),
+        try bld.param("maybe_out", try bld.opt(try bld.ptr(u8_ty, .{})), .{}),
         try bld.param("reader", null, .{}),
         try bld.param("_", usize_ty, .{}),
     }, ret_ty, &fn_body, .{});
 
     var record_bld = bld.containerBuilder(.{ .@"struct" = .{} }, null);
-    try record_bld.field("count", usize_ty, zero, .{});
+    try record_bld.field("count", usize_ty, 0, .{});
     try record_bld.constDecl(.public, "Prime", null, try bld.bigUintHex("ffffffff00000001"));
-    try record_bld.constDecl(.public, "Kind", null, Expression.fromType(status_enum));
+    try record_bld.constDecl(.public, "Kind", null, Expr.fromType(status_enum));
     try record_bld.addMember(dsl.fnMem("run", kitchen_fn, .public));
-    const record = try record_bld.finish();
-    try helpers.expectRenderedNamed(record, "Record", .public,
+    try helpers.expectRenderedNamed(try record_bld.finish(), "Record", .public,
         \\pub const Record = struct {
         \\    count: usize = 0,
         \\    pub const Prime = 0xffffffff00000001;
@@ -549,22 +545,22 @@ test "Builder constructs types, operators, access, control flow, and declaration
     const OpaqueType = struct {
         pub fn emitType(
             _: *const @This(),
-            alloc: Allocator,
+            mem: Allocator,
             ctx: *AstContext,
         ) zast.EmitError!std.zig.Ast.Node.Index {
-            return ctx.emitChild(alloc, .node, dsl.u16_ty);
+            return ctx.emitChild(mem, .node, Expr.ident("u16"));
         }
     };
     const opaque_desc: OpaqueType = .{};
-    const opaque_expr = try bld.create(Expression, Expression.fromType(&opaque_desc));
+    const opaque_expr = try bld.create(Expr, Expr.fromType(&opaque_desc));
     try helpers.expectRenderedNamed(
-        Declaration{ .value = opaque_expr.* },
+        Decl{ .value = opaque_expr.* },
         "OpaqueAlias",
         .public,
         "pub const OpaqueAlias = u16;",
     );
 
-    const bad_enum = dsl.enumOf(dsl.ident("a; b"), &.{});
+    const bad_enum = dsl.enumOf(.{ .identifier = "a; b" }, &.{});
     inline for (.{
         .{ error.InvalidIdentifier, bld.identRaw("a; b") },
         .{ error.InvalidIdentifier, bld.builtinCall("bad", .{}) },
@@ -578,7 +574,6 @@ test "Builder freshName and escape slices reuse arena storage in O(1) without do
     var bld = Builder.init(testing.allocator);
     defer bld.deinit();
 
-    const u32_ty = Expression.ident("u32");
     const first = try bld.freshName("a-b");
     const second = try bld.freshName("a-b");
     const kw_tmp = try bld.freshName("const");
@@ -587,9 +582,7 @@ test "Builder freshName and escape slices reuse arena storage in O(1) without do
     try testing.expectEqualStrings("const_0", kw_tmp);
 
     const total = try bld.foldBinary(.add, .{
-        try bld.identRaw(first),
-        try bld.identRaw(second),
-        try bld.identRaw(kw_tmp),
+        try bld.identRaw(first), try bld.identRaw(second), try bld.identRaw(kw_tmp),
     });
     const calc_fn = try bld.func(&.{}, u32_ty, .{
         try bld.stmtDeclRaw(.constant, first, null, 1),
@@ -606,11 +599,10 @@ test "Builder freshName and escape slices reuse arena storage in O(1) without do
         \\}
     );
 
-    const zero = try bld.uint(0);
-    for ([_]@FieldType(Declaration, "kind"){ .constant, .variable }) |kind| {
-        try testing.expectError(error.EmptyIdentifier, bld.stmtDeclRaw(kind, "", null, zero));
+    for ([_]@FieldType(Decl, "kind"){ .constant, .variable }) |kind| {
+        try testing.expectError(error.EmptyIdentifier, bld.stmtDeclRaw(kind, "", null, 0));
         for ([_][]const u8{ "_", "u32", "const", "a-b", "a; b" }) |bad_name| {
-            const res = bld.stmtDeclRaw(kind, bad_name, null, zero);
+            const res = bld.stmtDeclRaw(kind, bad_name, null, 0);
             try testing.expectError(error.InvalidIdentifier, res);
         }
     }
@@ -623,8 +615,12 @@ test "Builder freshName and escape slices reuse arena storage in O(1) without do
     try testing.expectEqualStrings("_", esc_disc);
 
     const val = try bld.ident("val");
-    const decl_stmt = try bld.stmtDeclRaw(.constant, esc_kw, null, zero);
-    const catch_expr = try bld.expr(.@"catch", .{ .left = val, .capture = esc_cap, .right = zero });
+    const decl_stmt = try bld.stmtDeclRaw(.constant, esc_kw, null, 0);
+    const catch_expr = try bld.expr(.@"catch", .{
+        .left = val,
+        .capture = esc_cap,
+        .right = zero_ptr,
+    });
     const for_stmt = try bld.stmt(.@"for", &.{
         .inputs = &.{.{ .expression = val.* }},
         .captures = &.{dsl.cap(esc_disc, false)},
@@ -635,9 +631,7 @@ test "Builder freshName and escape slices reuse arena storage in O(1) without do
     try testing.expectEqual(esc_disc.ptr, for_stmt.@"for".captures[0].name.ptr);
 
     const demo_fn = try bld.func(&.{try bld.param("val", null, .{})}, u32_ty, .{
-        decl_stmt,
-        for_stmt,
-        try bld.stmtReturn(catch_expr),
+        decl_stmt, for_stmt, try bld.stmtReturn(catch_expr),
     }, .{});
     try helpers.expectRenderedNamed(demo_fn, "escapeReuse", .public,
         \\pub fn escapeReuse(val: anytype) u32 {
@@ -661,21 +655,21 @@ fn buildFromMutableStackBuffers(bld: *Builder) !struct {
     var local_buf = "local".*;
     var cap_buf = "item".*;
 
-    var stack_ident: Expression = .{ .identifier = &ident_buf };
-    var stack_type: Expression = .{ .identifier = &type_buf };
-    var stack_tag: Expression = .{ .identifier = &tag_buf };
-    var stack_field: Expression = .{
+    var stack_ident: Expr = .{ .identifier = &ident_buf };
+    var stack_type: Expr = .{ .identifier = &type_buf };
+    var stack_tag: Expr = .{ .identifier = &tag_buf };
+    var stack_field: Expr = .{
         .postfix = .{ .base = &stack_ident, .operation = .{ .field = &field_buf } },
     };
-    var stack_inner: Block.Statement = .{ .expression = .{ .@"return" = &stack_field } };
-    var stack_inner_stmts = [_]Block.Statement{stack_inner};
+    var stack_inner: Stmt = .{ .expression = .{ .@"return" = &stack_field } };
+    var stack_inner_stmts = [_]Stmt{stack_inner};
     var stack_nested_blk: Block = .{ .statements = &stack_inner_stmts };
-    var stack_for: zast.ControlFlow.For = .{
+    var stack_for: Ctrl.For = .{
         .inputs = &.{.{ .expression = stack_ident }},
         .captures = &.{dsl.cap(&cap_buf, false)},
         .body = .{ .statement = &stack_inner },
     };
-    var stack_body = [_]Block.Statement{
+    var stack_body = [_]Stmt{
         .{ .declaration = .{
             .name = &local_buf,
             .type_expression = &stack_type,
@@ -684,15 +678,13 @@ fn buildFromMutableStackBuffers(bld: *Builder) !struct {
         .{ .@"for" = &stack_for },
         .{ .expression = .{ .block = &stack_nested_blk } },
     };
-    var stack_params = [_]FunctionDeclaration.Parameter{
-        FunctionDeclaration.Parameter.typed(&param_buf, stack_type),
-    };
-    const copied_fn = try bld.create(FunctionDeclaration, .{
+    var stack_params = [_]Param{Param.typed(&param_buf, stack_type)};
+    const copied_fn = try bld.create(FnDecl, .{
         .parameters = &stack_params,
         .return_type = stack_type,
         .body = .{ .statements = &stack_body },
     });
-    var stack_decl: Declaration = .{ .type_expression = stack_type, .value = stack_ident };
+    var stack_decl: Decl = .{ .type_expression = stack_type, .value = stack_ident };
     var stack_mems = [_]Container.Member{
         dsl.fieldMem(&field_buf, stack_type, stack_ident),
         dsl.declMem(&local_buf, .public, &stack_decl),
@@ -714,14 +706,14 @@ fn buildFromMutableStackBuffers(bld: *Builder) !struct {
     for ([_][]u8{
         &ident_buf, &field_buf, &type_buf, &tag_buf, &param_buf, &local_buf, &cap_buf,
     }) |buf| @memset(buf, 'Z');
-    for ([_]*Expression{ &stack_ident, &stack_type, &stack_tag, &stack_field }) |slot|
-        slot.* = dsl.intLit("999");
+    for ([_]*Expr{ &stack_ident, &stack_type, &stack_tag, &stack_field }) |slot|
+        slot.* = Expr.int(999);
     stack_inner = .{ .expression = .{ .@"continue" = &.{} } };
     stack_inner_stmts[0] = stack_inner;
     stack_nested_blk = .{};
     stack_for.inputs = &.{};
     stack_body[0] = stack_inner;
-    stack_params[0] = FunctionDeclaration.Parameter.anytypeParam("CLOBBER");
+    stack_params[0] = Param.anytypeParam("CLOBBER");
     stack_decl = .{ .kind = .variable, .value = dsl.zero };
     for ([_]*Container.Member{ &stack_mems[0], &union_mems[0], &enum_mems[0] }) |mem|
         mem.* = dsl.tagMem("CLOBBER");
@@ -760,7 +752,7 @@ test "Builder deep-copies external buffers across expressions, statements, and a
 
     var shared = try bld.ident("seed");
     for (0..30) |_| shared = try bld.binary(.add, shared, shared);
-    try testing.expectEqual(Expression.BinaryOperator.add, shared.binary.operator);
+    try testing.expectEqual(Expr.BinaryOperator.add, shared.binary.operator);
     try testing.expectEqual(shared.binary.left, shared.binary.right);
 }
 
@@ -768,48 +760,43 @@ fn expectBadBox(
     bld: *Builder,
     err: anyerror,
     kind: Container.Kind,
-    members: []const Container.Member,
+    mems: []const Container.Member,
 ) !void {
-    try testing.expectError(err, bld.create(Container, .{ .kind = kind, .members = members }));
+    try testing.expectError(err, bld.create(Container, .{ .kind = kind, .members = mems }));
 }
 
 test "Builder validates aggregate and nested external expression spellings recursively" {
     var bld = Builder.init(testing.allocator);
     defer bld.deinit();
 
-    const u32_ty = try bld.identRaw("u32");
-    const u8_ty = try bld.identRaw("u8");
-    const zero = try bld.uint(0);
-    const callee = try bld.ident("add");
-    const valid_fn = try bld.create(FunctionDeclaration, .{});
-    const valid_decl = try bld.create(Declaration, .{ .value = zero.* });
+    const zero = Expr.int(0);
+    const valid_fn = try bld.create(FnDecl, .{});
+    const valid_decl = try bld.create(Decl, .{ .value = zero });
     const bad_id_err = error.InvalidIdentifier;
-
     const struct_k: Container.Kind = .{ .@"struct" = .{} };
-    const enum_u8: Container.Kind = .{ .@"enum" = .{ .backing_type = u8_ty.* } };
+    const enum_u8: Container.Kind = .{ .@"enum" = .{ .backing_type = u8_ty } };
+
     for ([_]struct { []const u8, anyerror }{
         .{ "", error.EmptyIdentifier }, .{ "a-b", bad_id_err },  .{ "const", bad_id_err },
         .{ "u32", bad_id_err },         .{ "a; b", bad_id_err },
-    }) |case| {
-        const params = [_]FunctionDeclaration.Parameter{
-            FunctionDeclaration.Parameter.typed(case[0], u32_ty.*),
-        };
-        const fn_res = bld.create(FunctionDeclaration, .{ .parameters = &params });
-        try testing.expectError(case[1], fn_res);
-    }
+    }) |case| try testing.expectError(
+        case[1],
+        bld.create(FnDecl, .{ .parameters = &.{Param.typed(case[0], u32_ty)} }),
+    );
 
     for ([_][]const u8{ "a-b", "_", "u32", "const" }) |bad_name| {
-        const bad_stmt: Block.Statement = .{ .declaration = .{ .name = bad_name, .value = zero } };
-        const body: Block = .{ .statements = &.{bad_stmt} };
+        const body: Block = .{ .statements = &.{.{
+            .declaration = .{ .name = bad_name, .value = zero_ptr },
+        }} };
         try testing.expectError(bad_id_err, bld.make(Block, body));
-        try testing.expectError(bad_id_err, bld.create(FunctionDeclaration, .{ .body = body }));
+        try testing.expectError(bad_id_err, bld.create(FnDecl, .{ .body = body }));
         try expectBadBox(&bld, bad_id_err, struct_k, &.{dsl.fnMem(bad_name, valid_fn, .private)});
         const bad_decl = dsl.declMem(bad_name, .private, valid_decl);
         try expectBadBox(&bld, bad_id_err, struct_k, &.{bad_decl});
     }
 
     const bad_cap_blk: Block = .{ .statements = &.{.{ .@"for" = &.{
-        .inputs = &.{.{ .expression = zero.* }},
+        .inputs = &.{.{ .expression = zero }},
         .captures = &.{dsl.cap("a-b", false)},
         .body = .{ .block = .{} },
     } }} };
@@ -825,46 +812,46 @@ test "Builder validates aggregate and nested external expression spellings recur
         };
         try expectBadBox(&bld, case[1], bad_back, &.{});
         if (case[0].len != 0) {
-            try expectBadBox(&bld, case[1], struct_k, &.{dsl.fieldMem(case[0], u32_ty.*, null)});
+            try expectBadBox(&bld, case[1], struct_k, &.{dsl.fieldMem(case[0], u32_ty, null)});
             try expectBadBox(&bld, case[1], .{ .@"union" = .inferred }, &.{dsl.tagMem(case[0])});
         }
     }
 
-    const bad_id: Expression = .{ .identifier = "left + 1" };
+    const bad_id: Expr = .{ .identifier = "left + 1" };
     inline for (.{
         bld.stmtReturn(&bad_id),
-        bld.binary(.add, &bad_id, zero),
-        bld.call(callee, .{bad_id}),
-        bld.create(FunctionDeclaration, .{
-            .return_type = u32_ty.*,
+        bld.binary(.add, &bad_id, 0),
+        bld.call(Expr.ident("add"), .{bad_id}),
+        bld.create(FnDecl, .{
+            .return_type = u32_ty,
             .body = .{ .statements = &.{.{ .expression = .{ .@"return" = &bad_id } }} },
         }),
     }) |res| try testing.expectError(bad_id_err, res);
-    try expectBadBox(&bld, bad_id_err, struct_k, &.{dsl.fieldMem("slot", u32_ty.*, bad_id)});
+    try expectBadBox(&bld, bad_id_err, struct_k, &.{dsl.fieldMem("slot", u32_ty, bad_id)});
     try expectBadBox(&bld, bad_id_err, enum_u8, &.{dsl.fieldMem("first", null, bad_id)});
     try expectBadBox(&bld, bad_id_err, .{ .@"union" = .{ .enum_type = bad_id } }, &.{});
 
-    const bad_init: Expression.Initializer = .{
-        .entries = .{ .fields = &.{.{ .name = "a-b", .value = zero.* }} },
+    const bad_init: Expr.Initializer = .{
+        .entries = .{ .fields = &.{.{ .name = "a-b", .value = zero }} },
     };
-    const bad_if_pay: zast.ControlFlow.IfExpression = .{
-        .condition = zero,
+    const bad_if_pay: Ctrl.IfExpression = .{
+        .condition = zero_ptr,
         .payload_capture = dsl.cap("u32", false),
-        .then_expression = zero,
-        .else_expression = zero,
+        .then_expression = zero_ptr,
+        .else_expression = zero_ptr,
     };
-    const bad_if_else: zast.ControlFlow.IfExpression = .{
-        .condition = zero,
-        .then_expression = zero,
+    const bad_if_else: Ctrl.IfExpression = .{
+        .condition = zero_ptr,
+        .then_expression = zero_ptr,
         .else_capture = "a-b",
-        .else_expression = zero,
+        .else_expression = zero_ptr,
     };
     const bad_lit = error.InvalidLiteral;
-    for ([_]struct { Expression, anyerror }{
+    for ([_]struct { Expr, anyerror }{
         .{ .{ .identifier = "" }, error.EmptyIdentifier },
         .{ .{ .identifier = "const" }, bad_id_err },
         .{ .{ .enum_literal = "a-b" }, bad_id_err },
-        .{ .{ .postfix = .{ .base = zero, .operation = .{ .field = "a-b" } } }, bad_id_err },
+        .{ .{ .postfix = .{ .base = zero_ptr, .operation = .{ .field = "a-b" } } }, bad_id_err },
         .{ .{ .builtin_call = .{ .name = "import", .arguments = &.{} } }, bad_id_err },
         .{ .{ .error_set_type = &.{"a-b"} }, bad_id_err },
         .{ .{ .initializer = &bad_init }, bad_id_err },
@@ -881,7 +868,7 @@ test "Builder validates aggregate and nested external expression spellings recur
 
 fn countDistinctCallSlices(
     alloc: Allocator,
-    expr: Expression,
+    expr: Expr,
     seen: *std.AutoHashMapUnmanaged(usize, void),
 ) !void {
     if (expr != .call) return;
@@ -893,7 +880,7 @@ fn countDistinctCallSlices(
 
 fn expectDistinctCallSlices(
     alloc: Allocator,
-    fn_decl: *const FunctionDeclaration,
+    fn_decl: *const FnDecl,
     expected_count: usize,
     addrs: []const usize,
     must_contain: bool,
@@ -910,7 +897,7 @@ test "Builder preserves shared call and argument slices without exponential clon
     var bld = Builder.init(alloc);
     defer bld.deinit();
 
-    const u32_ty = try bld.identRaw("u32");
+    const u32_ref = try bld.identRaw("u32");
     const add_fn = try bld.ident("add");
     const depth = 16;
 
@@ -920,17 +907,17 @@ test "Builder preserves shared call and argument slices without exponential clon
         owned_acc = try bld.call(add_fn, .{ owned_acc, owned_acc });
         owned_slices[level] = @intFromPtr(owned_acc.call.arguments.ptr);
     }
-    const owned_fn = try bld.func(&.{}, u32_ty, .{try bld.stmtReturn(owned_acc)}, .{});
+    const owned_fn = try bld.func(&.{}, u32_ref, .{try bld.stmtReturn(owned_acc)}, .{});
     try expectDistinctCallSlices(alloc, owned_fn, depth, &owned_slices, true);
 
     var ext_seed_buf = "seed".*;
     var ext_callee_buf = "add".*;
-    const ext_callee: Expression = .{ .identifier = &ext_callee_buf };
-    var ext_args: [depth][2]Expression = undefined;
-    var ext_calls: [depth]Expression = undefined;
+    const ext_callee: Expr = .{ .identifier = &ext_callee_buf };
+    var ext_args: [depth][2]Expr = undefined;
+    var ext_calls: [depth]Expr = undefined;
     var forbidden: [depth]usize = undefined;
     for (0..depth) |level| {
-        const prev: Expression = if (level == 0)
+        const prev: Expr = if (level == 0)
             .{ .identifier = &ext_seed_buf }
         else
             ext_calls[level - 1];
@@ -938,26 +925,24 @@ test "Builder preserves shared call and argument slices without exponential clon
         ext_calls[level] = .{ .call = .{ .callee = &ext_callee, .arguments = &ext_args[level] } };
         forbidden[level] = @intFromPtr(&ext_args[level]);
     }
-    const ext_fn = try bld.create(FunctionDeclaration, .{
-        .return_type = u32_ty.*,
+    const ext_fn = try bld.create(FnDecl, .{
+        .return_type = u32_ref.*,
         .body = .{ .statements = &.{.{ .expression = .{ .@"return" = &ext_calls[depth - 1] } }} },
     });
     @memset(&ext_seed_buf, 'Z');
     @memset(&ext_callee_buf, 'Z');
-    for (&ext_args) |*pair| pair.* = .{ dsl.intLit("9"), dsl.intLit("9") };
+    for (&ext_args) |*pair| pair.* = .{ Expr.int(9), Expr.int(9) };
     try expectDistinctCallSlices(alloc, ext_fn, depth, &forbidden, false);
 
     var small_seed = "val".*;
     var small_name = "mix".*;
-    const small_callee: Expression = .{ .identifier = &small_name };
-    var args_zero = [_]Expression{ .{ .identifier = &small_seed }, .{ .identifier = &small_seed } };
-    const call_zero: Expression = .{
-        .call = .{ .callee = &small_callee, .arguments = &args_zero },
-    };
-    var args_one = [_]Expression{ call_zero, call_zero };
-    const call_one: Expression = .{ .call = .{ .callee = &small_callee, .arguments = &args_one } };
-    const small_fn = try bld.create(FunctionDeclaration, .{
-        .return_type = u32_ty.*,
+    const small_callee: Expr = .{ .identifier = &small_name };
+    var args_zero = [_]Expr{ .{ .identifier = &small_seed }, .{ .identifier = &small_seed } };
+    const call_zero: Expr = .{ .call = .{ .callee = &small_callee, .arguments = &args_zero } };
+    var args_one = [_]Expr{ call_zero, call_zero };
+    const call_one: Expr = .{ .call = .{ .callee = &small_callee, .arguments = &args_one } };
+    const small_fn = try bld.create(FnDecl, .{
+        .return_type = u32_ref.*,
         .body = .{ .statements = &.{.{ .expression = .{ .@"return" = &call_one } }} },
     });
     @memset(&small_seed, 'Z');
@@ -982,13 +967,13 @@ const W6Spec = struct {
 };
 
 const W6Bundle = struct {
-    root_decl: *const Declaration,
-    varargs_fn: *const FunctionDeclaration,
+    root_decl: *const Decl,
+    varargs_fn: *const FnDecl,
     box: *const Container,
-    ml_decl: *const Declaration,
-    err_decl: *const Declaration,
-    ptr_decl: *const Declaration,
-    built_test: Declaration.Test,
+    ml_decl: *const Decl,
+    err_decl: *const Decl,
+    ptr_decl: *const Decl,
+    built_test: Decl.Test,
 
     fn emit(self: W6Bundle, alloc: Allocator, ctx: *AstContext, names: [6][]const u8) !void {
         inline for (.{
@@ -999,71 +984,58 @@ const W6Bundle = struct {
 };
 
 fn buildW6Bundle(bld: *Builder, spec: W6Spec) !W6Bundle {
-    const generic_space = try bld.enumLit("generic");
-    const align_eight = try bld.uint(8);
-    const u8_ty = try bld.identRaw("u8");
-    const u32_ty = try bld.identRaw("u32");
-    const c_int_ty = try bld.identRaw("c_int");
+    const generic_space = Expr.tagPtr("generic");
+    const align_eight = Expr.intPtr(8);
+    const c_int_ty = Expr.ident("c_int");
     const section_expr = try bld.expr(.string_literal, spec.section);
-    const ml_expr = try bld.expr(.multiline_string_literal, spec.ml_lines);
-    const err_expr = try bld.expr(.error_value, spec.err_name);
-    const unreach_expr = try bld.expr(.unreachable_literal, {});
     const ptr_expr = try bld.ptr(u8_ty, .{
         .alignment = if (spec.export_full) align_eight else null,
         .@"addrspace" = generic_space,
         .is_const = spec.export_full,
     });
-    const root_decl = try bld.create(Declaration, if (spec.export_full) .{
+    const root_decl = if (spec.export_full)
+        try bld.decl(u32_ty, 7, .{
+            .doc_comment = spec.doc,
+            .kind = .variable,
+            .modifier = .@"export",
+            .is_threadlocal = true,
+            .alignment = align_eight,
+            .@"addrspace" = generic_space,
+            .@"linksection" = section_expr,
+        })
+    else
+        try bld.decl(c_int_ty, null, .{
+            .doc_comment = spec.doc,
+            .kind = .variable,
+            .modifier = .{ .@"extern" = spec.lib },
+        });
+    const varargs_fn = try bld.create(FnDecl, .{
         .doc_comment = spec.doc,
-        .kind = .variable,
-        .modifier = .@"export",
-        .is_threadlocal = true,
-        .type_expression = u32_ty.*,
-        .alignment = align_eight,
-        .@"addrspace" = generic_space,
-        .@"linksection" = section_expr,
-        .value = (try bld.uint(7)).*,
-    } else .{
-        .doc_comment = spec.doc,
-        .kind = .variable,
         .modifier = .{ .@"extern" = spec.lib },
-        .type_expression = c_int_ty.*,
-    });
-    const varargs_fn = try bld.create(FunctionDeclaration, .{
-        .doc_comment = spec.doc,
-        .modifier = .{ .@"extern" = spec.lib },
-        .parameters = &.{FunctionDeclaration.Parameter.typed("code", u32_ty.*)},
+        .parameters = &.{Param.typed("code", u32_ty)},
         .is_var_args = true,
         .@"addrspace" = generic_space,
         .@"linksection" = section_expr,
-        .return_type = c_int_ty.*,
+        .return_type = c_int_ty,
     });
-    const built_test = try bld.make(Declaration.Test, .{
+    const built_test = try bld.make(Decl.Test, .{
         .name = .{ .string = spec.test_name },
-        .body = .{ .statements = &.{try bld.stmt(.expression, unreach_expr.*)} },
+        .body = .{ .statements = &.{.{ .expression = .unreachable_literal }} },
     });
-    const box = try bld.create(Container, .{
+    var box_bld = bld.containerBuilder(.{ .@"struct" = .{} }, spec.doc);
+    try box_bld.field("tag", u8_ty, 1, .{
         .doc_comment = spec.doc,
-        .kind = .{ .@"struct" = .{} },
-        .members = &.{
-            .{ .field = .{
-                .doc_comment = spec.doc,
-                .is_comptime = true,
-                .name = "tag",
-                .type_expression = u8_ty.*,
-                .alignment = align_eight,
-                .value = (try bld.uint(1)).*,
-            } },
-            .{ .@"test" = built_test },
-        },
+        .is_comptime = true,
+        .alignment = align_eight,
     });
+    try box_bld.addMember(.{ .@"test" = built_test });
     return .{
         .root_decl = root_decl,
         .varargs_fn = varargs_fn,
-        .box = box,
-        .ml_decl = try bld.create(Declaration, .{ .value = ml_expr.* }),
-        .err_decl = try bld.create(Declaration, .{ .value = err_expr.* }),
-        .ptr_decl = try bld.create(Declaration, .{ .value = ptr_expr.* }),
+        .box = try box_bld.finish(),
+        .ml_decl = try bld.decl(null, try bld.expr(.multiline_string_literal, spec.ml_lines), .{}),
+        .err_decl = try bld.decl(null, try bld.expr(.error_value, spec.err_name), .{}),
+        .ptr_decl = try bld.decl(null, ptr_expr, .{}),
         .built_test = built_test,
     };
 }
@@ -1076,36 +1048,32 @@ test "Builder deep-clones and validates container, function_type, and all W6 syn
     // 1. Container & function_type deep-clone from mutable stack buffers.
     var field_name = "count".*;
     var field_type_name = "u32".*;
-    const f_type: Expression = .{ .identifier = &field_type_name };
+    const f_type: Expr = .{ .identifier = &field_type_name };
     var fields = [_]Container.Member{dsl.fieldMem(&field_name, f_type, null)};
     var local_box = dsl.structOf(&fields);
     const via_expr = try bld.expr(.container, &local_box);
-    const via_from_type = try bld.create(Expression, Expression.fromType(&local_box));
+    const via_from_type = try bld.create(Expr, Expr.fromType(&local_box));
     try testing.expect(via_from_type.* == .container);
 
     var ret_name = "bool".*;
-    var params = [_]FunctionDeclaration.Parameter{.{ .type_spec = .{ .explicit = f_type } }};
-    var local_fn: FunctionDeclaration = .{
-        .parameters = &params,
-        .return_type = .{ .identifier = &ret_name },
-    };
+    var params = [_]Param{.{ .type_spec = .{ .explicit = f_type } }};
+    var local_fn: FnDecl = .{ .parameters = &params, .return_type = .{ .identifier = &ret_name } };
     const fn_type_expr = try bld.expr(.function_type, &local_fn);
 
     for ([_][]u8{ &field_name, &field_type_name, &ret_name }) |buf| @memset(buf, 'Z');
-    fields[0] = dsl.fieldMem("mutated", dsl.ident("i8"), null);
+    fields[0] = dsl.fieldMem("mutated", Expr.ident("i8"), null);
     local_box.members = &.{};
-    params[0] = .{ .type_spec = .{ .explicit = dsl.ident("i8") } };
+    params[0] = .{ .type_spec = .{ .explicit = Expr.ident("i8") } };
     local_fn.parameters = &.{};
 
-    for ([_]struct { *const Expression, []const u8, [:0]const u8 }{
+    for ([_]struct { *const Expr, []const u8, [:0]const u8 }{
         .{ via_expr, "ViaExpr", "pub const ViaExpr = struct {\n    count: u32,\n};" },
         .{ via_from_type, "ViaFromType", "pub const ViaFromType = struct {\n    count: u32,\n};" },
         .{ fn_type_expr, "FnType", "pub const FnType = fn (u32) bool;" },
     }) |case| {
-        const decl: Declaration = .{ .value = case[0].* };
-        try helpers.expectRenderedNamed(decl, case[1], .public, case[2]);
+        try helpers.expectRenderedNamed(Decl{ .value = case[0].* }, case[1], .public, case[2]);
     }
-    const bad_box = dsl.structOf(&.{dsl.fieldMem("bad field", dsl.u32_ty, null)});
+    const bad_box = dsl.structOf(&.{dsl.fieldMem("bad field", u32_ty, null)});
     try testing.expectError(error.InvalidIdentifier, bld.expr(.container, &bad_box));
 
     // 2. All 7 W6 syntax features from mutable stack buffers.
@@ -1156,57 +1124,57 @@ test "Builder deep-clones and validates container, function_type, and all W6 syn
 }
 
 test "Builder pre-checks reject invalid flat, W6, Modifier, and Postfix items with 0 allocs" {
-    var zero_alloc = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-    var bld = Builder.init(zero_alloc.allocator());
+    var zero = helpers.ZeroAlloc.init(testing.allocator);
+    var bld = Builder.init(zero.allocator());
     defer bld.deinit();
 
-    const leaf = dsl.ident("valid_leaf");
-    const param = FunctionDeclaration.Parameter.typed("arg", dsl.u32_ty);
+    const leaf = Expr.ident("valid_leaf");
+    const arg_param = Param.typed("arg", u32_ty);
     const bad_id = error.InvalidIdentifier;
     const bad_lit = error.InvalidLiteral;
     const bad_doc_box: Container = .{ .doc_comment = "bad\tdoc", .kind = .{ .@"struct" = .{} } };
 
     inline for (.{
         .{ bad_id, bld.expr(.postfix, .{ .base = &leaf, .operation = .{ .field = "bad name" } }) },
-        .{ bad_id, bld.make(Expression.Postfix.Operation, .{ .field = "bad name" }) },
+        .{ bad_id, bld.make(Expr.Postfix.Operation, .{ .field = "bad name" }) },
         .{ bad_id, bld.expr(.builtin_call, .{ .name = "missing_at", .arguments = &.{leaf} }) },
         .{ bad_id, bld.expr(.error_set_type, &.{ "ValidErr", "bad err" }) },
-        .{ bad_id, bld.make(Declaration.Test, .{ .name = .{ .identifier = "const" } }) },
-        .{ bad_id, bld.make(Declaration.Test, .{ .name = .{ .identifier = "_" } }) },
-        .{ bad_id, bld.make(Declaration.Test, .{ .name = .{ .identifier = "u32" } }) },
+        .{ bad_id, bld.make(Decl.Test, .{ .name = .{ .identifier = "const" } }) },
+        .{ bad_id, bld.make(Decl.Test, .{ .name = .{ .identifier = "_" } }) },
+        .{ bad_id, bld.make(Decl.Test, .{ .name = .{ .identifier = "u32" } }) },
         .{ bad_id, bld.expr(.error_value, "a-b") },
-        .{ bad_lit, bld.make(Declaration.Modifier, .{ .@"extern" = "unquoted" }) },
-        .{ bad_lit, bld.create(Declaration.Modifier, .{ .@"extern" = "\"\"" }) },
-        .{ bad_lit, bld.make(FunctionDeclaration.Modifier, .{ .@"extern" = "unquoted" }) },
-        .{ bad_lit, bld.create(FunctionDeclaration.Modifier, .{ .@"extern" = "\"a\\x00b\"" }) },
-        .{ bad_lit, bld.create(FunctionDeclaration, .{
+        .{ bad_lit, bld.make(Decl.Modifier, .{ .@"extern" = "unquoted" }) },
+        .{ bad_lit, bld.create(Decl.Modifier, .{ .@"extern" = "\"\"" }) },
+        .{ bad_lit, bld.make(FnDecl.Modifier, .{ .@"extern" = "unquoted" }) },
+        .{ bad_lit, bld.create(FnDecl.Modifier, .{ .@"extern" = "\"a\\x00b\"" }) },
+        .{ bad_lit, bld.create(FnDecl, .{
             .modifier = .{ .@"extern" = "unquoted" },
-            .parameters = &.{param},
+            .parameters = &.{arg_param},
         }) },
-        .{ bad_lit, bld.create(Declaration, .{ .doc_comment = "bad\rdoc", .value = dsl.one }) },
+        .{ bad_lit, bld.create(Decl, .{ .doc_comment = "bad\rdoc", .value = dsl.one }) },
         .{ bad_lit, bld.create(Container, bad_doc_box) },
         .{ bad_lit, bld.make(Field, .{
             .doc_comment = "bad\x00doc",
             .name = "value",
-            .type_expression = dsl.u32_ty,
+            .type_expression = u32_ty,
         }) },
-        .{ bad_lit, bld.create(FunctionDeclaration, .{ .doc_comment = "bad\x7fdoc" }) },
+        .{ bad_lit, bld.create(FnDecl, .{ .doc_comment = "bad\x7fdoc" }) },
         .{ bad_lit, bld.expr(.multiline_string_literal, &.{}) },
         .{ bad_lit, bld.expr(.multiline_string_literal, &.{ "ok", "bad\tline" }) },
-        .{ bad_lit, bld.create(Declaration, .{
+        .{ bad_lit, bld.create(Decl, .{
             .kind = .variable,
             .modifier = .{ .@"extern" = "unquoted" },
-            .type_expression = dsl.ident("i32"),
+            .type_expression = Expr.ident("i32"),
         }) },
-        .{ bad_lit, bld.make(Declaration.Test, .{ .name = .{ .string = "unquoted" } }) },
-        .{ bad_lit, bld.make(Declaration.Test, .{ .name = .{ .string = "\"\"" } }) },
-        .{ bad_lit, bld.make(Declaration.Test, .{ .name = .{ .string = "\"a\\x00b\"" } }) },
+        .{ bad_lit, bld.make(Decl.Test, .{ .name = .{ .string = "unquoted" } }) },
+        .{ bad_lit, bld.make(Decl.Test, .{ .name = .{ .string = "\"\"" } }) },
+        .{ bad_lit, bld.make(Decl.Test, .{ .name = .{ .string = "\"a\\x00b\"" } }) },
         .{ bad_lit, bld.expr(.float_literal, "42") },
         .{ bad_lit, bld.expr(.float_literal, "-1.5") },
         .{ bad_lit, bld.float(std.math.nan(f64)) },
         .{ bad_lit, bld.float(std.math.inf(f32)) },
     }) |case| try testing.expectError(case[0], case[1]);
-    try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
+    try zero.expectNone();
 }
 
 fn allocationSweep(alloc: Allocator) !void {
@@ -1235,10 +1203,12 @@ fn allocationSweep(alloc: Allocator) !void {
     const esc_tmp = try bld.freshName("a-b");
     _ = try bld.stmtDeclRaw(.variable, esc_tmp, null, 1);
     _ = try buildFromMutableStackBuffers(&bld);
-    const leaf_call = dsl.callExpr(dsl.ident("mix"), &.{ dsl.ident("val"), dsl.ident("val") });
-    const shared_call = dsl.callExpr(dsl.ident("mix"), &.{ leaf_call, leaf_call });
+    const mix_id = Expr.ident("mix");
+    const val_id = Expr.ident("val");
+    const leaf_call = dsl.callExpr(mix_id, &.{ val_id, val_id });
+    const shared_call = dsl.callExpr(mix_id, &.{ leaf_call, leaf_call });
     const ret_shared: Block = .{ .statements = &.{dsl.retStmt(shared_call)} };
-    _ = try bld.create(FunctionDeclaration, .{ .body = ret_shared });
+    _ = try bld.create(FnDecl, .{ .body = ret_shared });
     const func_decl = try buildDynamicFunctionInLoop(&bld, alloc);
 
     var ctx = try AstContext.init(alloc);
@@ -1272,17 +1242,16 @@ fn scopedBuildersScenario(alloc: Allocator) !void {
     var bld = Builder.init(alloc);
     defer bld.deinit();
 
-    const Expr = Expression;
     var reading = bld.containerBuilder(.{ .@"struct" = .{} }, "Scaled reading.");
-    try reading.field("value", Expr.ident("u32"), 0, .{});
+    try reading.field("value", u32_ty, 0, .{});
     try reading.field("const", Expr.ident("bool"), true, .{});
-    try reading.constDecl(.public, "limit", Expr.ident("u32"), 100);
+    try reading.constDecl(.public, "limit", u32_ty, 100);
     try reading.constDecl(.private, "bias", null, 1);
 
     var method_body = bld.blockBuilder(null);
     const cur = try method_body.let("cur", try bld.field(Expr.ident("self"), "value"));
     const step = try method_body.letFresh("prod", try bld.binary(.mul, cur, Expr.ident("factor")));
-    const acc = try method_body.varDecl("acc", Expr.ident("u32"), step);
+    const acc = try method_body.varDecl("acc", u32_ty, step);
     try method_body.opAssign(.add_wrap, acc, Expr.ident("bias"));
     try method_body.assign(acc, acc);
     try method_body.ret(acc);
@@ -1291,13 +1260,13 @@ fn scopedBuildersScenario(alloc: Allocator) !void {
     const raw_stmts_ptr = method_body.statements().ptr;
     try reading.method(.public, "scaled", &.{
         try bld.param("self", self_ptr, .{}),
-        try bld.param("factor", Expr.ident("u32"), .{}),
-    }, Expr.ident("u32"), &method_body, .{});
+        try bld.param("factor", u32_ty, .{}),
+    }, u32_ty, &method_body, .{});
     try reading.method(.private, "noop", &.{}, null, &.{}, .{});
     try reading.addMember(.{ .@"test" = .{ .name = .{ .string = "\"smoke\"" } } });
 
     var status = bld.containerBuilder(.{ .@"enum" = .{
-        .backing_type = Expr.ident("u8"),
+        .backing_type = u8_ty,
         .non_exhaustive = true,
     } }, null);
     try status.enumTag("ok", 0);
@@ -1305,7 +1274,7 @@ fn scopedBuildersScenario(alloc: Allocator) !void {
 
     var payload = bld.containerBuilder(.{ .@"union" = .inferred }, "Tagged payload.");
     try payload.field("none", null, null, .{});
-    try payload.field("count", Expr.ident("u32"), null, .{});
+    try payload.field("count", u32_ty, null, .{});
 
     const raw_members_ptr = reading.members.items.ptr;
     const reading_final = try reading.finish();
@@ -1356,98 +1325,14 @@ test "Builder.typeOf reflects concrete Zig types with parser and AstGen parity" 
     var bld = Builder.init(alloc);
     defer bld.deinit();
 
-    const ErrSet = error{ Invalid, Missing };
-    const LargeErrSet = error{
-        Err00,
-        Err01,
-        Err02,
-        Err03,
-        Err04,
-        Err05,
-        Err06,
-        Err07,
-        Err08,
-        Err09,
-        Err10,
-        Err11,
-        Err12,
-        Err13,
-        Err14,
-        Err15,
-        Err16,
-        Err17,
-        Err18,
-        Err19,
-        Err20,
-        Err21,
-        Err22,
-        Err23,
-        Err24,
-        Err25,
-        Err26,
-        Err27,
-        Err28,
-        Err29,
-        Err30,
-        Err31,
-        Err32,
-        Err33,
-        Err34,
-        Err35,
-    };
-    const cases = .{
-        .{ void, "pub const T = void;" },
-        .{ bool, "pub const T = bool;" },
-        .{ u8, "pub const T = u8;" },
-        .{ usize, "pub const T = usize;" },
-        .{ f64, "pub const T = f64;" },
-        .{ noreturn, "pub const T = noreturn;" },
-        .{ type, "pub const T = type;" },
-        .{ *anyopaque, "pub const T = *anyopaque;" },
-        .{ *const anyopaque, "pub const T = *const anyopaque;" },
-        .{ ?u64, "pub const T = ?u64;" },
-        .{ []const u8, "pub const T = []const u8;" },
-        .{ [:0]const u8, "pub const T = [:0]const u8;" },
-        .{ [*:0]const u8, "pub const T = [*:0]const u8;" },
-        .{ [*c]const u8, "pub const T = [*c]const u8;" },
-        .{ *const [3]u64, "pub const T = *const [3]u64;" },
-        .{ [4:0]u8, "pub const T = [4:0]u8;" },
-        .{ [2:null]?*u8, "pub const T = [2:null]?*u8;" },
-        .{ []const []const ?u32, "pub const T = []const []const ?u32;" },
-        .{ *allowzero align(8) volatile u32, "pub const T = *allowzero align(8) volatile u32;" },
-        .{ anyerror!u32, "pub const T = anyerror!u32;" },
-        .{ ErrSet![:0]const u8, "pub const T = error{ Invalid, Missing }![:0]const u8;" },
-        .{
-            LargeErrSet,
-            "pub const T = error{ Err00, Err01, Err02, Err03, Err04, Err05, Err06, Err07, " ++
-                "Err08, Err09, Err10, Err11, Err12, Err13, Err14, Err15, Err16, Err17, Err18, " ++
-                "Err19, Err20, Err21, Err22, Err23, Err24, Err25, Err26, Err27, Err28, Err29, " ++
-                "Err30, Err31, Err32, Err33, Err34, Err35 };",
-        },
-        .{ error{type}, "pub const T = error{ @\"type\" };" },
-        .{ error{@"while"}, "pub const T = error{ @\"while\" };" },
-        .{ error{_}, "pub const T = error{ @\"_\" };" },
-        .{ error{@"a-b"}, "pub const T = error{ @\"a-b\" };" },
-        .{
-            *const fn (noalias *u32, ...) callconv(.c) void,
-            "pub const T = *const fn (noalias *u32, ...) callconv(.c) void;",
-        },
-        .{
-            *const fn (u32) callconv(.@"inline") u32,
-            "pub const T = *const fn (u32) callconv(.@\"inline\") u32;",
-        },
-    };
-    inline for (cases) |case| {
+    inline for (helpers.type_of_cases) |case| {
+        const want = "pub const T = " ++ case[1] ++ ";";
         const before_owned = bld.owned_ptrs.count();
         const reflected_type = try bld.typeOf(case[0]);
         try testing.expectEqual(@as(usize, 1), bld.owned_ptrs.count() - before_owned);
-        const reused = try bld.create(Expression, reflected_type.*);
-        _ = reused;
-        const decl: Declaration = .{ .value = reflected_type.* };
-        var owned = try helpers.emitOwnedDeclaration(alloc, decl, "T", .public);
-        defer owned.deinit(alloc);
-        try helpers.expectConstructedAst(alloc, &owned.tree, case[1]);
-        try helpers.expectAstGenCleanTree(alloc, owned.tree);
+        _ = try bld.create(Expr, reflected_type.*);
+        const decl: Decl = .{ .value = reflected_type.* };
+        try helpers.expectRenderedAstGen(alloc, decl, "T", .public, want);
     }
 
     // Reusing the boxed ExprPtr returned by typeOf is O(1) with zero extra arena entries.
@@ -1468,23 +1353,19 @@ test "Builder combinators normalize operands, build types/calls/inits, and valid
     var bld = Builder.init(alloc);
     defer bld.deinit();
 
-    const Expr = Expression;
     const field_ty = Expr.identPtr("Field");
-    const u8_ty = Expr.identPtr("u8");
-    const slice_ty = try bld.slice(u8_ty, .{ .is_const = true, .sentinel = Expr.intPtr(0) });
-    const ptr_ty = try bld.ptr(try bld.array(8, field_ty), .{
-        .is_const = true,
-        .alignment = Expr.intPtr(16),
-    });
-    const opt_ty = try bld.opt(Expr.ident("u32"));
+    const u8_ptr = Expr.identPtr("u8");
+    const slice_ty = try bld.slice(u8_ptr, .{ .is_const = true, .sentinel = zero_ptr });
+    const arr_ty = try bld.array(8, field_ty);
+    const ptr_ty = try bld.ptr(arr_ty, .{ .is_const = true, .alignment = Expr.intPtr(16) });
+    const opt_ty = try bld.opt(u32_ty);
     const sum = try bld.foldBinary(.add_wrap, .{ Expr.ident("base"), 1, Expr.ident("delta") });
     const call_res = try bld.callField(field_ty, "mix", .{ sum, true, @as(f64, 1.5) });
     const target_path = try bld.path(&.{ "std", "math", "const" });
-    const init_rec = try bld.structInit(Expr.ident("Point"), &.{
-        .{ .name = "val", .value = call_res.* },
-    }, .{});
+    const rec_fields = [_]Expr.InitializerField{.{ .name = "val", .value = call_res.* }};
+    const init_rec = try bld.structInit(Expr.ident("Point"), &rec_fields, .{});
     const init_arr = try bld.arrayInit(null, .{ 1, 2, 3 }, .{});
-    const cast_expr = try bld.builtinCall("@as", .{ Expr.ident("u32"), 0 });
+    const state_zero = try bld.index(Expr.ident("state"), 0);
     const func_desc = try bld.func(&.{
         try bld.param("Field", Expr.ident("type"), .{ .qualifier = .@"comptime" }),
         try bld.param("state", ptr_ty, .{ .qualifier = .@"noalias" }),
@@ -1492,12 +1373,8 @@ test "Builder combinators normalize operands, build types/calls/inits, and valid
         try bld.param("_", opt_ty, .{}),
         try bld.param("extra", null, .{}),
     }, Expr.ident("Point"), &.{
-        try bld.stmtDecl(.variable, "const", null, cast_expr),
-        try bld.stmtOpAssign(
-            .add_wrap,
-            try bld.ident("const"),
-            try bld.index(Expr.ident("state"), 0),
-        ),
+        try bld.stmtDecl(.variable, "const", null, try bld.builtinCall("@as", .{ u32_ty, 0 })),
+        try bld.stmtOpAssign(.add_wrap, try bld.ident("const"), state_zero),
         try bld.stmtAssign(try bld.deref(Expr.ident("extra")), init_arr),
         try bld.stmt(.@"if", &.{
             .condition = try bld.unary(.bool_not, Expr.ident("flag")),
@@ -1507,11 +1384,11 @@ test "Builder combinators normalize operands, build types/calls/inits, and valid
         try bld.stmtReturn(init_rec),
     }, .{ .modifier = .@"inline" });
 
-    var owned = try helpers.emitOwnedDeclaration(alloc, func_desc, "demo", .public);
-    defer owned.deinit(alloc);
-    try helpers.expectConstructedAst(
+    try helpers.expectRenderedAlloc(
         alloc,
-        &owned.tree,
+        func_desc,
+        "demo",
+        .public,
         "pub inline fn demo(comptime Field: type, noalias state: *align(16) const [8]Field, " ++
             "name: [:0]const u8, _: ?u32, extra: anytype) Point {\n" ++
             "    var @\"const\" = @as(u32, 0);\n" ++
@@ -1525,237 +1402,156 @@ test "Builder combinators normalize operands, build types/calls/inits, and valid
     );
 
     // Zero-alloc pre-checks on builtinCall, path, stmtDeclRaw, and func modifier combos.
-    var zero_alloc = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-    var fail_bld = Builder.init(zero_alloc.allocator());
+    var zero = helpers.ZeroAlloc.init(alloc);
+    var fail_bld = Builder.init(zero.allocator());
     defer fail_bld.deinit();
-    try testing.expectError(error.InvalidIdentifier, fail_bld.builtinCall("no_at", .{}));
-    try testing.expectError(error.EmptyIdentifier, fail_bld.path(&.{}));
-    try testing.expectError(error.InvalidIdentifier, fail_bld.stmtDeclRaw(.constant, "_", null, 1));
-    try testing.expectError(error.InvalidLiteral, fail_bld.func(&.{}, null, &.{}, .{
-        .modifier = .{ .@"extern" = "unquoted" },
-    }));
-    try testing.expectError(error.InvalidFunctionModifier, fail_bld.func(&.{}, null, &.{}, .{
-        .modifier = .@"inline",
-        .calling_convention = Expr.identPtr("c"),
-    }));
-    try testing.expectError(error.UnexpectedFunctionBody, fail_bld.func(
-        &.{},
-        null,
-        &.{dsl.retStmt(null)},
-        .{ .modifier = .{ .@"extern" = null } },
-    ));
-    try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
+    const bare_ext: FnDecl.Modifier = .{ .@"extern" = null };
+    inline for (.{
+        .{ error.InvalidIdentifier, fail_bld.builtinCall("no_at", .{}) },
+        .{ error.EmptyIdentifier, fail_bld.path(&.{}) },
+        .{ error.InvalidIdentifier, fail_bld.stmtDeclRaw(.constant, "_", null, 1) },
+        .{ error.InvalidLiteral, fail_bld.func(&.{}, null, &.{}, .{
+            .modifier = .{ .@"extern" = "unquoted" },
+        }) },
+        .{ error.InvalidFunctionModifier, fail_bld.func(&.{}, null, &.{}, .{
+            .modifier = .@"inline",
+            .calling_convention = Expr.identPtr("c"),
+        }) },
+        .{ error.UnexpectedFunctionBody, fail_bld.func(
+            &.{},
+            null,
+            &.{dsl.retStmt(null)},
+            .{ .modifier = bare_ext },
+        ) },
+    }) |case| try testing.expectError(case[0], case[1]);
+    try zero.expectNone();
 }
 
 test "Builder edge cases: comptime -0.0, cross-builder blocks, tuples, labels, fold, mut ptr" {
     const alloc = testing.allocator;
+    var bld = Builder.init(alloc);
+    defer bld.deinit();
 
     // BUG-N1: comptime_float -0.0 produces valid unary negation.
-    {
-        var bld = Builder.init(alloc);
-        defer bld.deinit();
-        const neg_zero = try bld.float(-0.0);
-        try helpers.expectRenderedNamed(
-            Declaration{ .value = neg_zero.* },
-            "neg_zero",
-            .public,
-            "pub const neg_zero = -0.0;",
-        );
-    }
+    try helpers.expectRenderedNamed(
+        Decl{ .value = (try bld.float(-0.0)).* },
+        "neg_zero",
+        .public,
+        "pub const neg_zero = -0.0;",
+    );
 
     // BUG-N2: foreign BlockBuilder is deep-cloned rather than aliased across builders.
     {
         var owner_a = Builder.init(alloc);
         var owner_b = Builder.init(alloc);
         defer owner_b.deinit();
-
         var blk_a = owner_a.blockBuilder(null);
         try blk_a.ret(42);
-        const fn_b = try owner_b.func(&.{}, Expression.ident("u32"), &blk_a, .{});
+        const fn_b = try owner_b.func(&.{}, u32_ty, &blk_a, .{});
         const body_b = try owner_b.body(&blk_a);
         try testing.expect(fn_b.body.statements.ptr != blk_a.statements().ptr);
         try testing.expect(body_b.block.statements.ptr != blk_a.statements().ptr);
         owner_a.deinit();
-        try helpers.expectRenderedNamed(
-            fn_b,
-            "detached",
-            .public,
-            "pub fn detached() u32 {\n    return 42;\n}",
-        );
+        try helpers.expectRenderedNamed(fn_b, "detached", .public, "pub fn detached() " ++
+            "u32 {\n    return 42;\n}");
     }
 
-    // BUG-N4: statement tuples work in Builder.func and fail-closed on extern with 0 allocs.
-    {
-        var bld = Builder.init(alloc);
-        defer bld.deinit();
-        const ret_one = try bld.stmtReturn(1);
-        const fn_tuple = try bld.func(&.{}, Expression.ident("u32"), .{ret_one}, .{});
-        try helpers.expectRenderedNamed(
-            fn_tuple,
-            "fromTuple",
-            .public,
-            "pub fn fromTuple() u32 {\n    return 1;\n}",
-        );
-        var zero_alloc = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-        var fail_bld = Builder.init(zero_alloc.allocator());
-        defer fail_bld.deinit();
-        try testing.expectError(error.UnexpectedFunctionBody, fail_bld.func(
-            &.{},
-            null,
-            .{ret_one},
-            .{ .modifier = .{ .@"extern" = null } },
-        ));
-        try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
-    }
+    // BUG-N4: statement tuples work in Builder.func.
+    _ = bld.reset(.retain_capacity);
+    const ret_one = try bld.stmtReturn(1);
+    const fn_tuple = try bld.func(&.{}, u32_ty, .{ret_one}, .{});
+    try helpers.expectRenderedNamed(fn_tuple, "fromTuple", .public, "pub fn fromTuple() " ++
+        "u32 {\n    return 1;\n}");
 
-    // BUG-N5: BlockBuilder.finish clones/validates label; ContainerBuilder.finish checks doc first.
-    {
-        var bld = Builder.init(alloc);
-        defer bld.deinit();
-        var label_buf = "orig_blk".*;
-        var blk = bld.blockBuilder(&label_buf);
-        const finished = try blk.finish();
-        @memcpy(&label_buf, "mutated!");
-        try testing.expectEqualStrings("orig_blk", finished.label.?);
+    // BUG-N5 & BUG-F4: BlockBuilder/ContainerBuilder label, doc, and kind validation.
+    var label_buf = "orig_blk".*;
+    const finished = try bld.blockBuilder(&label_buf).finish();
+    @memcpy(&label_buf, "mutated!");
+    try testing.expectEqualStrings("orig_blk", finished.label.?);
 
-        var bad_blk = bld.blockBuilder("bad label");
-        try testing.expectError(error.InvalidIdentifier, bad_blk.finish());
-        try testing.expectError(error.InvalidIdentifier, bad_blk.body());
+    var bad_blk = bld.blockBuilder("bad label");
+    try testing.expectError(error.InvalidIdentifier, bad_blk.finish());
+    try testing.expectError(error.InvalidIdentifier, bad_blk.body());
 
-        var bad_struct = bld.containerBuilder(.{ .@"struct" = .{} }, "bad\tdoc");
-        try bad_struct.field("item", Expression.ident("u32"), null, .{});
+    const bad_packed_kind: Container.Kind = .{ .@"struct" = .{
+        .layout = .@"packed",
+        .backing_type = .{ .identifier = "bad type" },
+    } };
+    for ([_]struct { Container.Kind, ?[]const u8, anyerror }{
+        .{ .{ .@"struct" = .{} }, "bad\tdoc", error.InvalidLiteral },
+        .{ bad_packed_kind, "Valid doc comment.", error.InvalidIdentifier },
+    }) |case| {
+        var bad_box = bld.containerBuilder(case[0], case[1]);
+        try bad_box.field("slot", u8_ty, null, .{});
         const before_owned = bld.owned_ptrs.count();
-        try testing.expectError(error.InvalidLiteral, bad_struct.finish());
+        try testing.expectError(case[2], bad_box.finish());
         try testing.expectEqual(before_owned, bld.owned_ptrs.count());
     }
 
     // BUG-N6 & BUG-N7: foldBinary preserves owned pointer identity and toExprPtr accepts *Expression.
-    {
-        var bld = Builder.init(alloc);
-        defer bld.deinit();
-        const sym = try bld.ident("val");
-        try testing.expectEqual(sym, try bld.foldBinary(.add, .{sym}));
-        var mut_expr: Expression = Expression.ident("mutable");
-        const sum = try bld.binary(.add, &mut_expr, 1);
-        try helpers.expectRenderedNamed(
-            Declaration{ .value = sum.* },
-            "sum",
-            .public,
-            "pub const sum = mutable + 1;",
-        );
-    }
+    const sym = try bld.ident("val");
+    try testing.expectEqual(sym, try bld.foldBinary(.add, .{sym}));
+    var mut_expr: Expr = Expr.ident("mutable");
+    const sum = try bld.binary(.add, &mut_expr, 1);
+    try helpers.expectRenderedNamed(Decl{ .value = sum.* }, "sum", .public, "pub const " ++
+        "sum = mutable + 1;");
 
-    // BUG-F1: Builder.func rejects a labeled BlockBuilder with 0 arena allocations.
-    {
-        var zero_alloc = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-        var bld = Builder.init(zero_alloc.allocator());
-        defer bld.deinit();
-        const labeled = bld.blockBuilder("body_blk");
-        try testing.expectError(
-            error.InvalidDeclaration,
-            bld.func(&.{}, Expression.ident("void"), &labeled, .{}),
-        );
-        try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
-    }
+    // BUG-N4, BUG-F1 & BUG-F3: zero-alloc pre-checks on extern tuple, labeled body, float overflow.
+    var zero = helpers.ZeroAlloc.init(alloc);
+    var fail_bld = Builder.init(zero.allocator());
+    defer fail_bld.deinit();
+    const labeled = fail_bld.blockBuilder("body_blk");
+    const bare_ext: FnDecl.Modifier = .{ .@"extern" = null };
+    inline for (.{
+        .{ error.UnexpectedFunctionBody, fail_bld.func(
+            &.{},
+            null,
+            .{ret_one},
+            .{ .modifier = bare_ext },
+        ) },
+        .{ error.InvalidDeclaration, fail_bld.func(&.{}, Expr.ident("void"), &labeled, .{}) },
+        .{ error.InvalidLiteral, Literal.float(zero.allocator(), 1e5000) },
+        .{ error.InvalidLiteral, Literal.float(zero.allocator(), -1e5000) },
+        .{ error.InvalidLiteral, fail_bld.float(1e5000) },
+        .{ error.InvalidLiteral, fail_bld.float(-1e5000) },
+    }) |case| try testing.expectError(case[0], case[1]);
+    try zero.expectNone();
 
     // BUG-F2: Builder.typeOf emits callconv(.{ .<tag> = .{} }) for non-.c struct calling conventions.
-    {
-        const TargetCc = struct {
-            conv: std.builtin.CallingConvention,
-            want: [:0]const u8,
-        };
-        const target_cc: ?TargetCc = switch (builtin.cpu.arch) {
-            .aarch64 => .{
-                .conv = .{ .aarch64_vfabi = .{} },
-                .want = "pub const VecFn = *const fn () callconv(.{ .aarch64_vfabi = .{} }) void;",
-            },
-            .x86_64 => .{
-                .conv = .{ .x86_64_win = .{} },
-                .want = "pub const VecFn = *const fn () callconv(.{ .x86_64_win = .{} }) void;",
-            },
-            else => null,
-        };
-        if (target_cc) |spec| {
-            var bld = Builder.init(alloc);
-            defer bld.deinit();
-            const fn_ty = try bld.typeOf(*const fn () callconv(spec.conv) void);
-            const cloned = try bld.create(Expression, fn_ty.*);
-            try helpers.expectRenderedNamed(
-                Declaration{ .value = cloned.* },
-                "VecFn",
-                .public,
-                spec.want,
-            );
-            try helpers.expectAstGenClean(alloc, spec.want);
-        }
-    }
-
-    // BUG-F3: Literal.float / Builder.float reject comptime_float overflow beyond f128 with 0 allocs.
-    {
-        var zero_alloc = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-        try testing.expectError(
-            error.InvalidLiteral,
-            Literal.float(zero_alloc.allocator(), 1e5000),
-        );
-        try testing.expectError(
-            error.InvalidLiteral,
-            Literal.float(zero_alloc.allocator(), -1e5000),
-        );
-        var bld = Builder.init(zero_alloc.allocator());
-        defer bld.deinit();
-        try testing.expectError(error.InvalidLiteral, bld.float(1e5000));
-        try testing.expectError(error.InvalidLiteral, bld.float(-1e5000));
-        try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
-    }
-
-    // BUG-F4: ContainerBuilder.finish leaves owned_ptrs unchanged when self.kind validation fails.
-    {
-        var bld = Builder.init(alloc);
-        defer bld.deinit();
-        var bad_packed = bld.containerBuilder(.{ .@"struct" = .{
-            .layout = .@"packed",
-            .backing_type = .{ .identifier = "bad type" },
-        } }, "Valid doc comment.");
-        try bad_packed.field("slot", Expression.ident("u8"), null, .{});
-        const before_owned = bld.owned_ptrs.count();
-        try testing.expectError(error.InvalidIdentifier, bad_packed.finish());
-        try testing.expectEqual(before_owned, bld.owned_ptrs.count());
+    const TargetCc = struct { conv: std.builtin.CallingConvention, want: [:0]const u8 };
+    const target_cc: ?TargetCc = switch (builtin.cpu.arch) {
+        .aarch64 => .{
+            .conv = .{ .aarch64_vfabi = .{} },
+            .want = "pub const VecFn = *const fn () callconv(.{ .aarch64_vfabi = .{} }) void;",
+        },
+        .x86_64 => .{
+            .conv = .{ .x86_64_win = .{} },
+            .want = "pub const VecFn = *const fn () callconv(.{ .x86_64_win = .{} }) void;",
+        },
+        else => null,
+    };
+    if (target_cc) |spec| {
+        const fn_ty = try bld.typeOf(*const fn () callconv(spec.conv) void);
+        const cloned = try bld.create(Expr, fn_ty.*);
+        const decl: Decl = .{ .value = cloned.* };
+        try helpers.expectRenderedAstGen(alloc, decl, "VecFn", .public, spec.want);
     }
 }
 
 test "Builder.float formats finite floats and tracks owned allocations" {
-    const alloc = testing.allocator;
-    var bld = Builder.init(alloc);
+    var bld = Builder.init(testing.allocator);
     defer bld.deinit();
-    const pos_val = try bld.float(@as(f64, 1.5));
     const neg_val = try bld.float(@as(f32, -0.25));
-    const neg_zero = try bld.float(@as(f64, -0.0));
-    const hex_val = try bld.expr(.float_literal, "0x1.fp+3");
-    try helpers.expectRenderedNamed(
-        Declaration{ .value = pos_val.* },
-        "pos",
-        .public,
-        "pub const pos = 1.5;",
-    );
-    try helpers.expectRenderedNamed(
-        Declaration{ .value = neg_val.* },
-        "neg",
-        .public,
-        "pub const neg = -0.25;",
-    );
-    try helpers.expectRenderedNamed(
-        Declaration{ .value = neg_zero.* },
-        "neg_zero",
-        .public,
-        "pub const neg_zero = -0.0;",
-    );
-    try helpers.expectRenderedNamed(
-        Declaration{ .value = hex_val.* },
-        "hex_val",
-        .public,
-        "pub const hex_val = 0x1.fp+3;",
-    );
-    const reused = try bld.create(Expression, neg_val.*);
+    for ([_]struct { *const Expr, []const u8, [:0]const u8 }{
+        .{ try bld.float(@as(f64, 1.5)), "pos", "pub const pos = 1.5;" },
+        .{ neg_val, "neg", "pub const neg = -0.25;" },
+        .{ try bld.float(@as(f64, -0.0)), "neg_zero", "pub const neg_zero = -0.0;" },
+        .{ try bld.expr(.float_literal, "0x1.fp+3"), "hex_val", "pub const hex_val = 0x1.fp+3;" },
+    }) |case| {
+        errdefer std.debug.print("Builder.float case: {s}\n", .{case[1]});
+        try helpers.expectRenderedNamed(Decl{ .value = case[0].* }, case[1], .public, case[2]);
+    }
+    const reused = try bld.create(Expr, neg_val.*);
     try testing.expectEqual(neg_val.unary.operand, reused.unary.operand);
     try testing.expectEqual(
         neg_val.unary.operand.float_literal.ptr,
@@ -1777,9 +1573,9 @@ fn ergonomicsAndAllocScenario(alloc: Allocator) !void {
     const input = try bld.ident("input");
     const compute = try bld.ident("compute");
     var stack_name = "stack_val".*;
-    var mut_expr: Expression = .{ .identifier = &stack_name };
+    var mut_expr: Expr = .{ .identifier = &stack_name };
     const call_expr = try bld.call(compute, .{input});
-    const val_body = try bld.body(Expression.ident("ready"));
+    const val_body = try bld.body(Expr.ident("ready"));
     const ptr_body = try bld.body(call_expr);
     const mut_body = try bld.body(&mut_expr);
     @memset(&stack_name, 'Z');
@@ -1788,27 +1584,25 @@ fn ergonomicsAndAllocScenario(alloc: Allocator) !void {
     try block.discard(unused);
     try block.discard(0);
     try block.discard(call_expr);
-    const sw_expr = try bld.expr(.@"switch", try bld.create(zast.ControlFlow.Switch, .{
+    const sw_expr = try bld.expr(.@"switch", try bld.create(Ctrl.Switch, .{
         .condition = input,
         .prongs = &.{
-            .{ .items = &.{.{ .expression = Expression.int(0) }}, .body = ptr_body },
-            .{ .items = &.{.{ .expression = Expression.int(1) }}, .body = mut_body },
+            .{ .items = &.{.{ .expression = Expr.int(0) }}, .body = ptr_body },
+            .{ .items = &.{.{ .expression = Expr.int(1) }}, .body = mut_body },
             .{ .items = null, .body = val_body },
         },
     }));
     try block.ret(sw_expr);
 
     const func_desc = try bld.func(&.{
-        try bld.param("unused", Expression.ident("u32"), .{}),
-        try bld.param("input", Expression.ident("u32"), .{}),
+        try bld.param("unused", u32_ty, .{}),
+        try bld.param("input", u32_ty, .{}),
         try bld.param("compute", null, .{}),
-        try bld.param("stack_val", Expression.ident("u32"), .{}),
-        try bld.param("ready", Expression.ident("u32"), .{}),
-    }, Expression.ident("u32"), &block, .{});
+        try bld.param("stack_val", u32_ty, .{}),
+        try bld.param("ready", u32_ty, .{}),
+    }, u32_ty, &block, .{});
 
-    var owned = try helpers.emitOwnedDeclaration(alloc, func_desc, "run", .public);
-    defer owned.deinit(alloc);
-    try helpers.expectConstructedAst(alloc, &owned.tree,
+    try helpers.expectRenderedAstGen(alloc, func_desc, "run", .public,
         \\pub fn run(unused: u32, input: u32, compute: anytype, stack_val: u32, ready: u32) u32 {
         \\    _ = unused;
         \\    _ = 0;
@@ -1820,25 +1614,23 @@ fn ergonomicsAndAllocScenario(alloc: Allocator) !void {
         \\    };
         \\}
     );
-    try helpers.expectAstGenCleanTree(alloc, owned.tree);
 
     // 2. Mutable []Expression slice fast path preserves clone_memo DAG sharing and avoids
     // throwaway per-element 40 B boxes.
-    const shared_callee = Expression.ident("helper");
-    const shared_call: Expression = .{ .call = .{ .callee = &shared_callee, .arguments = &.{} } };
-    var mut_args = [_]Expression{ shared_call, shared_call, shared_call };
+    const shared_callee = Expr.ident("helper");
+    const shared_call: Expr = .{ .call = .{ .callee = &shared_callee, .arguments = &.{} } };
+    var mut_args = [_]Expr{ shared_call, shared_call, shared_call };
     const before_mut = bld.owned_ptrs.count();
     const mut_call = try bld.call(compute, mut_args[0..]);
-    const after_mut = bld.owned_ptrs.count();
     const args = mut_call.call.arguments;
     try testing.expectEqual(args[0].call.callee, args[1].call.callee);
     try testing.expectEqual(args[1].call.callee, args[2].call.callee);
     // Owned entries added: shared_callee text ("helper"), boxed shared_callee, cloned args slice,
     // and outer call Expression (4 total; no per-element throwaway boxes).
-    try testing.expectEqual(@as(usize, 4), after_mut - before_mut);
+    try testing.expectEqual(@as(usize, 4), bld.owned_ptrs.count() - before_mut);
 
     // 3. Pointer-to-array (*const [N]T) no-copy sequence normalization.
-    const const_args = [_]Expression{ input.*, call_expr.* };
+    const const_args = [_]Expr{ input.*, call_expr.* };
     const arr_call = try bld.call(compute, &const_args);
     try testing.expectEqual(@as(usize, 2), arr_call.call.arguments.len);
 
@@ -1855,34 +1647,38 @@ fn ergonomicsAndAllocScenario(alloc: Allocator) !void {
 
     // 5. Root Builder.decl and trailing_comma on structInit/arrayInit.
     var doc_buf = "Trace width metadata.".*;
-    const meta_decl = try bld.decl(Expression.typeOf(usize), @as(usize, 16), .{
+    const meta_decl = try bld.decl(Expr.typeOf(usize), @as(usize, 16), .{
         .doc_comment = &doc_buf,
     });
-    const placed_var = try bld.decl(Expression.ident("u32"), @as(u32, 0), .{
+    const placed_var = try bld.decl(u32_ty, @as(u32, 0), .{
         .kind = .variable,
         .modifier = .@"export",
         .is_threadlocal = true,
-        .alignment = Expression.intPtr(16),
-        .@"addrspace" = Expression.tagPtr("generic"),
-        .@"linksection" = Expression.strPtr(".data"),
+        .alignment = Expr.intPtr(16),
+        .@"addrspace" = Expr.tagPtr("generic"),
+        .@"linksection" = Expr.strPtr(".data"),
     });
-    const extern_decl = try bld.decl(Expression.ident("c_int"), null, .{
+    const extern_decl = try bld.decl(Expr.ident("c_int"), null, .{
         .kind = .variable,
         .modifier = .{ .@"extern" = "\"c\"" },
     });
-    const multi_struct = try bld.structInit(Expression.ident("Cfg"), &.{
-        .{ .name = "width", .value = Expression.int(4) },
-    }, .{ .trailing_comma = true });
+    const multi_struct = try bld.structInit(
+        Expr.ident("Cfg"),
+        &.{.{ .name = "width", .value = Expr.int(4) }},
+        .{ .trailing_comma = true },
+    );
     const multi_array = try bld.arrayInit(null, .{ 1, 2 }, .{ .trailing_comma = true });
     @memset(&doc_buf, 'Z');
 
     var decl_ctx = try AstContext.init(alloc);
     defer decl_ctx.deinit(alloc);
-    try decl_ctx.emitChecked(alloc, meta_decl, "trace_width", .public);
-    try decl_ctx.emitChecked(alloc, placed_var, "lane_state", .public);
-    try decl_ctx.emitChecked(alloc, extern_decl, "errno_sym", .public);
-    try decl_ctx.emitChecked(alloc, try bld.decl(null, multi_struct, .{}), "cfg", .public);
-    try decl_ctx.emitChecked(alloc, try bld.decl(null, multi_array, .{}), "pair", .public);
+    for ([_]struct { *const Decl, []const u8 }{
+        .{ meta_decl, "trace_width" },
+        .{ placed_var, "lane_state" },
+        .{ extern_decl, "errno_sym" },
+        .{ try bld.decl(null, multi_struct, .{}), "cfg" },
+        .{ try bld.decl(null, multi_array, .{}), "pair" },
+    }) |entry| try decl_ctx.emitChecked(alloc, entry[0], entry[1], .public);
     var decl_owned = try decl_ctx.finishOwned(alloc);
     defer decl_owned.deinit(alloc);
     try helpers.expectConstructedAst(
@@ -1904,34 +1700,26 @@ test "Builder body(expr), BlockBuilder.discard, decl, mutable slice fast path, a
 
     var bld = Builder.init(testing.allocator);
     defer bld.deinit();
-    const bad_body: Expression = .{ .identifier = "bad id" };
-    try testing.expectError(error.InvalidIdentifier, bld.body(bad_body));
+    try testing.expectError(error.InvalidIdentifier, bld.body(Expr{ .identifier = "bad id" }));
     var blk = bld.blockBuilder(null);
-    const bad_discard: Expression = .{ .identifier = "1bad" };
-    try testing.expectError(error.InvalidIdentifier, blk.discard(bad_discard));
+    try testing.expectError(error.InvalidIdentifier, blk.discard(Expr{ .identifier = "1bad" }));
 
     // Zero-alloc pre-checks on Builder.decl invalid combinations.
-    var zero_alloc = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-    var fail_bld = Builder.init(zero_alloc.allocator());
+    var zero = helpers.ZeroAlloc.init(testing.allocator);
+    var fail_bld = Builder.init(zero.allocator());
     defer fail_bld.deinit();
-    const u32_ty = Expression.ident("u32");
-    try testing.expectError(error.InvalidLiteral, fail_bld.decl(null, 1, .{
-        .doc_comment = "bad\tdoc",
-    }));
-    try testing.expectError(error.InvalidLiteral, fail_bld.decl(u32_ty, null, .{
-        .modifier = .{ .@"extern" = "unquoted" },
-    }));
-    try testing.expectError(error.InvalidDeclaration, fail_bld.decl(u32_ty, null, .{}));
-    try testing.expectError(error.InvalidDeclaration, fail_bld.decl(u32_ty, 1, .{
-        .is_threadlocal = true,
-    }));
-    try testing.expectError(error.InvalidDeclaration, fail_bld.decl(u32_ty, 1, .{
-        .modifier = .{ .@"extern" = null },
-    }));
-    try testing.expectError(error.InvalidDeclaration, fail_bld.decl(null, null, .{
-        .modifier = .{ .@"extern" = null },
-    }));
-    try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
+    const bare_ext: Decl.Modifier = .{ .@"extern" = null };
+    inline for (.{
+        .{ error.InvalidLiteral, fail_bld.decl(null, 1, .{ .doc_comment = "bad\tdoc" }) },
+        .{ error.InvalidLiteral, fail_bld.decl(u32_ty, null, .{
+            .modifier = .{ .@"extern" = "unquoted" },
+        }) },
+        .{ error.InvalidDeclaration, fail_bld.decl(u32_ty, null, .{}) },
+        .{ error.InvalidDeclaration, fail_bld.decl(u32_ty, 1, .{ .is_threadlocal = true }) },
+        .{ error.InvalidDeclaration, fail_bld.decl(u32_ty, 1, .{ .modifier = bare_ext }) },
+        .{ error.InvalidDeclaration, fail_bld.decl(null, null, .{ .modifier = bare_ext }) },
+    }) |case| try testing.expectError(case[0], case[1]);
+    try zero.expectNone();
 }
 
 test "ContainerBuilder.constDecl validates name before allocating, decl and union deep-clone" {
@@ -1939,26 +1727,21 @@ test "ContainerBuilder.constDecl validates name before allocating, decl and unio
 
     // 1. P1 regression: constDecl validates raw_name before allocating or validating value.
     {
-        var zero_alloc = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-        var fail_bld = Builder.init(zero_alloc.allocator());
+        var zero = helpers.ZeroAlloc.init(alloc);
+        var fail_bld = Builder.init(zero.allocator());
         defer fail_bld.deinit();
         var struct_bld = fail_bld.containerBuilder(.{ .@"struct" = .{} }, null);
-        try testing.expectError(
-            error.EmptyIdentifier,
-            struct_bld.constDecl(.public, "", null, @as(u32, 42)),
-        );
-        try testing.expectError(
-            error.EmptyIdentifier,
-            struct_bld.constDecl(.public, "", null, std.math.nan(f64)),
-        );
-        try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
+        inline for (.{ @as(u32, 42), std.math.nan(f64) }) |val| {
+            const res = struct_bld.constDecl(.public, "", null, val);
+            try testing.expectError(error.EmptyIdentifier, res);
+        }
+        try zero.expectNone();
     }
 
     // 2. Builder.decl deep-clones doc_comment, clauses, value, and extern library string.
     {
         var bld = Builder.init(alloc);
         defer bld.deinit();
-
         var doc_placed = "Placed global state.".*;
         var doc_ext = "External C symbol.".*;
         var type_buf = "u32".*;
@@ -1968,36 +1751,30 @@ test "ContainerBuilder.constDecl validates name before allocating, decl and unio
         var sect_buf = "\".data\"".*;
         var lib_buf = "\"c\"".*;
         var val_buf = "7".*;
-
-        var type_expr: Expression = .{ .identifier = &type_buf };
-        var ext_type_expr: Expression = .{ .identifier = &ext_type_buf };
-        var align_expr: Expression = .{ .integer_literal = &align_buf };
-        var addr_expr: Expression = .{ .enum_literal = &addr_buf };
-        var sect_expr: Expression = .{ .string_literal = &sect_buf };
-        var val_expr: Expression = .{ .integer_literal = &val_buf };
-
-        const placed_decl = try bld.decl(&type_expr, &val_expr, .{
+        var exprs = [_]Expr{
+            .{ .identifier = &type_buf },       .{ .identifier = &ext_type_buf },
+            .{ .integer_literal = &align_buf }, .{ .enum_literal = &addr_buf },
+            .{ .string_literal = &sect_buf },   .{ .integer_literal = &val_buf },
+        };
+        const placed_decl = try bld.decl(&exprs[0], &exprs[5], .{
             .doc_comment = &doc_placed,
             .kind = .variable,
             .modifier = .@"export",
-            .alignment = &align_expr,
-            .@"addrspace" = &addr_expr,
-            .@"linksection" = &sect_expr,
+            .alignment = &exprs[2],
+            .@"addrspace" = &exprs[3],
+            .@"linksection" = &exprs[4],
         });
-        const ext_decl = try bld.decl(&ext_type_expr, null, .{
+        const ext_decl = try bld.decl(&exprs[1], null, .{
             .doc_comment = &doc_ext,
             .kind = .variable,
             .modifier = .{ .@"extern" = &lib_buf },
         });
-
         for ([_][]u8{
             &doc_placed, &doc_ext,  &type_buf, &ext_type_buf,
             &align_buf,  &addr_buf, &sect_buf, &lib_buf,
             &val_buf,
         }) |buf| @memset(buf, 'Z');
-        for ([_]*Expression{
-            &type_expr, &ext_type_expr, &align_expr, &addr_expr, &sect_expr, &val_expr,
-        }) |slot| slot.* = Expression.int(999);
+        @memset(&exprs, Expr.int(999));
 
         var ctx = try AstContext.init(alloc);
         defer ctx.deinit(alloc);
@@ -2023,16 +1800,16 @@ test "ContainerBuilder.constDecl validates name before allocating, decl and unio
 
         var union_doc = "Union container docs.".*;
         var tag_buf = "TagEnum".*;
-        var tag_expr: Expression = .{ .identifier = &tag_buf };
+        var tag_expr: Expr = .{ .identifier = &tag_buf };
         var union_bld = bld.containerBuilder(
             .{ .@"union" = .{ .enum_type = tag_expr } },
             &union_doc,
         );
-        try union_bld.field("item", Expression.ident("u32"), null, .{});
+        try union_bld.field("item", u32_ty, null, .{});
         const union_desc = try union_bld.finish();
         @memset(&union_doc, 'Z');
         @memset(&tag_buf, 'Z');
-        tag_expr = Expression.int(999);
+        tag_expr = Expr.int(999);
 
         try helpers.expectRenderedNamed(union_desc, "TaggedUnion", .public,
             \\pub const TaggedUnion = union(TagEnum) {
@@ -2045,7 +1822,7 @@ test "ContainerBuilder.constDecl validates name before allocating, decl and unio
             .{ .@"union" = .{ .enum_type = .{ .identifier = "bad tag" } } },
             "Valid doc.",
         );
-        try bad_union.field("item", Expression.ident("u32"), null, .{});
+        try bad_union.field("item", u32_ty, null, .{});
         const before_owned = bld.owned_ptrs.count();
         try testing.expectError(error.InvalidIdentifier, bad_union.finish());
         try testing.expectEqual(before_owned, bld.owned_ptrs.count());

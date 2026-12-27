@@ -45,36 +45,31 @@ const param = dsl.param;
 const qualParam = dsl.qualParam;
 const anyParam = dsl.anyParam;
 const fnMem = dsl.fnMem;
-const bin = dsl.bin;
-const unr = dsl.unr;
-const field = dsl.field;
-const callExpr = dsl.callExpr;
 const constDecl = dsl.constDecl;
 const setStmt = dsl.setStmt;
 const retStmt = dsl.retStmt;
-const u32_ty = dsl.u32_ty;
-const u8_ty = dsl.u8_ty;
-const bool_ty = dsl.bool_ty;
-const void_ty = dsl.void_ty;
-const type_ty = dsl.type_ty;
-const elem_ty = dsl.ident("Elem");
+const structOf = dsl.structOf;
+const u32_ty = Expr.ident("u32");
+const u8_ty = Expr.ident("u8");
+const bool_ty = Expr.ident("bool");
+const void_ty = Expr.ident("void");
+const type_ty = Expr.ident("type");
+const elem_ty = Expr.ident("Elem");
 const align_16 = Expr.intPtr(16);
 const space_generic = Expr.tagPtr("generic");
 const section_hot = Expr.strPtr(".text.hot");
 const callconv_c = Expr.tagPtr("c");
 const callconv_inline = Expr.tagPtr("@\"inline\"");
-const elem_array_ptr = dsl.singlePtr(dsl.arrType(dsl.intLit("9"), elem_ty, null), true);
+const elem_array_ptr = dsl.singlePtr(dsl.arrType(Expr.int(9), elem_ty, null), true);
 const elem_slice = dsl.sliceType(elem_ty, false, null);
 const c_str_type = dsl.ptrType(.{
-    .kind = .{ .many = dsl.ref(dsl.zero) },
-    .child_type = dsl.ref(u8_ty),
+    .kind = .{ .many = Expr.intPtr(0) },
+    .child_type = Expr.identPtr("u8"),
     .is_const = true,
 });
 const value_param = [_]Param{param("value", u32_ty)};
-const return_value_body: Block = .{ .statements = &.{retStmt(dsl.ident("value"))} };
+const return_value_body: Block = .{ .statements = &.{retStmt(Expr.ident("value"))} };
 const FunctionType = helpers.AnonTypeEmitter(FnDecl);
-
-const structOf = dsl.structOf;
 
 const ProtoMode = enum { pub_fn, priv_fn, anon, anon_ptr };
 
@@ -97,37 +92,33 @@ fn expectProtoParams(
     var iter = tree.fullFnProto(&buf, proto_node).?.iterate(tree);
     for (expected_params) |expected| {
         const item = iter.next() orelse return error.TestUnexpectedResult;
-        if (expected.name) |name| {
-            try testing.expectEqualStrings(name, tree.tokenSlice(item.name_token.?));
-        } else try testing.expectEqual(@as(?Ast.TokenIndex, null), item.name_token);
+        if (expected.name) |name|
+            try testing.expectEqualStrings(name, tree.tokenSlice(item.name_token.?))
+        else
+            try testing.expect(item.name_token == null);
         const want_qual: ?Token.Tag = switch (expected.qualifier) {
             .none => null,
             .@"comptime" => .keyword_comptime,
             .@"noalias" => .keyword_noalias,
         };
-        if (want_qual) |qual_tag| {
-            try testing.expectEqual(qual_tag, tree.tokenTag(item.comptime_noalias.?));
-        } else try testing.expectEqual(@as(?Ast.TokenIndex, null), item.comptime_noalias);
-        if (expected.type_spec == .@"anytype") {
-            const any_tok = item.anytype_ellipsis3.?;
-            try testing.expectEqual(Token.Tag.keyword_anytype, tree.tokenTag(any_tok));
-            try testing.expectEqual(@as(?Ast.Node.Index, null), item.type_expr);
-        } else {
-            try testing.expectEqual(@as(?Ast.TokenIndex, null), item.anytype_ellipsis3);
-            try testing.expect(item.type_expr != null);
-        }
+        const got_qual = if (item.comptime_noalias) |tok| tree.tokenTag(tok) else null;
+        try testing.expectEqual(want_qual, got_qual);
+        const got_any = if (item.anytype_ellipsis3) |tok| tree.tokenTag(tok) else null;
+        const is_any = expected.type_spec == .@"anytype";
+        try testing.expectEqual(if (is_any) Token.Tag.keyword_anytype else null, got_any);
+        try testing.expectEqual(!is_any, item.type_expr != null);
     }
     if (expected_var_args) {
         const var_param = iter.next() orelse return error.TestUnexpectedResult;
-        try testing.expectEqual(@as(?Ast.TokenIndex, null), var_param.name_token);
-        try testing.expectEqual(@as(?Ast.TokenIndex, null), var_param.comptime_noalias);
+        try testing.expect(var_param.name_token == null and var_param.comptime_noalias == null);
         try testing.expectEqual(Token.Tag.ellipsis3, tree.tokenTag(var_param.anytype_ellipsis3.?));
-        try testing.expectEqual(@as(?Ast.Node.Index, null), var_param.type_expr);
+        try testing.expect(var_param.type_expr == null);
     }
-    try testing.expectEqual(@as(?Ast.full.FnProto.Param, null), iter.next());
+    try testing.expect(iter.next() == null);
 }
 
-fn expectProto(
+fn expectProtoAlloc(
+    alloc: Allocator,
     mode: ProtoMode,
     name: []const u8,
     decl: FnDecl,
@@ -135,8 +126,6 @@ fn expectProto(
     typed_len: usize,
     expected_source: [:0]const u8,
 ) !void {
-    const alloc = testing.allocator;
-    errdefer std.debug.print("proto case ({s}): {s}\n", .{ @tagName(mode), expected_source });
     const fn_expr = Expr.fromType(&decl);
     const ptr_spec: Expr.PointerType = .{ .child_type = &fn_expr, .is_const = true };
     const alias: Decl = .{
@@ -161,6 +150,18 @@ fn expectProto(
     };
     try expectProtoParams(tree, proto_node, tag, typed_len, decl.parameters, decl.is_var_args);
     try helpers.expectConstructedAst(alloc, tree, expected_source);
+}
+
+fn expectProto(
+    mode: ProtoMode,
+    name: []const u8,
+    decl: FnDecl,
+    tag: Ast.Node.Tag,
+    typed_len: usize,
+    expected_source: [:0]const u8,
+) !void {
+    errdefer std.debug.print("proto case ({s}): {s}\n", .{ @tagName(mode), expected_source });
+    return expectProtoAlloc(testing.allocator, mode, name, decl, tag, typed_len, expected_source);
 }
 
 fn expectNamedHeaderRejected(
@@ -207,7 +208,7 @@ fn expectNamedHeaderRejected(
 test "function declaration borrows parameters and supports deferred assignment" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const statements = [_]Stmt{retStmt(dsl.ident("changed"))};
+    const statements = [_]Stmt{retStmt(Expr.ident("changed"))};
     var parameters: std.ArrayList(Param) = .empty;
     try parameters.append(arena.allocator(), param("original", u32_ty));
     const fixed_fn: FnDecl = .{
@@ -247,111 +248,89 @@ test "zero through three typed parameters render simple and multi prototypes" {
 
 test "function bodies, returns, nested blocks, and generic setters render with parity" {
     const opt_const_u32 = comptime dsl.optType(dsl.singlePtr(u32_ty, true));
-    const value_ty = comptime dsl.ident("Value");
-    const try_decode = comptime unr(.@"try", callExpr(dsl.ident("decode"), &.{value_ty}));
-    const try_check = comptime unr(.@"try", callExpr(dsl.ident("check"), &.{dsl.ident("result")}));
-    const record_ty = comptime dsl.ident("Record");
-    const field_id = comptime dsl.ident("field");
+    const value_ty = comptime Expr.ident("Value");
+    const try_decode = comptime dsl.unr(.@"try", dsl.callExpr(Expr.ident("decode"), &.{value_ty}));
+    const try_check = comptime dsl.unr(
+        .@"try",
+        dsl.callExpr(Expr.ident("check"), &.{Expr.ident("result")}),
+    );
+    const record_ty = comptime Expr.ident("Record");
+    const field_id = comptime Expr.ident("field");
 
-    const shl_val = comptime bin(.shl, dsl.ident("value"), dsl.ident("amount"));
-    const shl_base = comptime bin(.shl, dsl.ident("base"), dsl.ident("amount"));
-    const blk_42 = comptime dsl.blockStmt(.{ .statements = &.{retStmt(dsl.intLit("42"))} });
+    const shl_val = comptime dsl.bin(.shl, Expr.ident("value"), Expr.ident("amount"));
+    const shl_base = comptime dsl.bin(.shl, Expr.ident("base"), Expr.ident("amount"));
+    const inner_nested: Block = .{ .statements = &.{
+        constDecl("shifted", null, shl_base),
+        constDecl("copied", null, Expr.ident("shifted")),
+        retStmt(Expr.ident("copied")),
+    } };
+    const blk_42: Block = .{ .statements = &.{retStmt(Expr.int(42))} };
 
-    const cases = [_]struct { []const u8, FnDecl, [:0]const u8 }{
-        .{
-            "shift",
-            .{
-                .parameters = &.{ param("value", u32_ty), param("amount", dsl.ident("u5")) },
-                .return_type = u32_ty,
-                .body = .{ .statements = &.{retStmt(shl_val)} },
-            },
-            "pub fn shift(value: u32, amount: u5) u32 { return value << amount; }",
+    const check = struct {
+        fn run(name: []const u8, decl: FnDecl, want: [:0]const u8) !void {
+            errdefer std.debug.print("Function body case: {s}\n", .{name});
+            return helpers.expectRenderedNamed(&decl, name, .public, want);
+        }
+    }.run;
+    try check("shift", .{
+        .parameters = &.{ param("value", u32_ty), param("amount", Expr.ident("u5")) },
+        .return_type = u32_ty,
+        .body = .{ .statements = &.{retStmt(shl_val)} },
+    }, "pub fn shift(value: u32, amount: u5) u32 { return value << amount; }");
+    try check("identity", .{
+        .parameters = &.{param("value", opt_const_u32)},
+        .return_type = opt_const_u32,
+        .body = return_value_body,
+    }, "pub fn identity(value: ?*const u32) ?*const u32 { return value; }");
+    try check("nested", .{
+        .return_type = u32_ty,
+        .body = .{ .statements = &.{
+            constDecl("base", u32_ty, Expr.int(1)),
+            constDecl("amount", Expr.ident("u5"), Expr.int(4)),
+            .{ .expression = .{ .block = &inner_nested } },
+        } },
+    }, "pub fn nested() u32 { const base: u32 = 1; const amount: u5 = 4; " ++
+        "{ const shifted = base << amount; const copied = shifted; return copied; } }");
+    try check("nested", .{
+        .return_type = u32_ty,
+        .body = .{ .statements = &.{.{ .expression = .{ .block = &blk_42 } }} },
+    }, "pub fn nested() u32 { { return 42; } }");
+    try check("consume", .{
+        .parameters = &.{param("nothing", void_ty)},
+        .body = .{ .statements = &.{ .{ .expression = Expr.ident("nothing") }, retStmt(null) } },
+    }, "pub fn consume(nothing: void) void { nothing; return; }");
+    try check("read", .{
+        .parameters = &.{qualParam("Value", .@"comptime", type_ty)},
+        .return_type = dsl.errUnion(Expr.ident("anyerror"), value_ty),
+        .body = .{ .statements = &.{
+            .{ .declaration = .{
+                .name = "result",
+                .kind = .variable,
+                .value = dsl.ref(try_decode),
+            } },
+            setStmt(Expr.ident("result"), try_decode),
+            setStmt(Expr.ident("_"), try_decode),
+            .{ .expression = try_check },
+            retStmt(try_decode),
+        } },
+    }, "pub fn read(comptime Value: type) anyerror!Value { var result = try decode(Value); " ++
+        "result = try decode(Value); _ = try decode(Value); try check(result); " ++
+        "return try decode(Value); }");
+    try check("setField", .{
+        .parameters = &.{
+            qualParam("Record", .@"comptime", type_ty),
+            param("record", dsl.singlePtr(record_ty, false)),
+            qualParam("field", .@"comptime", dsl.sliceType(u8_ty, true, null)),
+            param("value", dsl.builtinCall("@FieldType", &.{ record_ty, field_id })),
         },
-        .{
-            "identity",
-            .{
-                .parameters = &.{param("value", opt_const_u32)},
-                .return_type = opt_const_u32,
-                .body = return_value_body,
-            },
-            "pub fn identity(value: ?*const u32) ?*const u32 { return value; }",
-        },
-        .{
-            "nested",
-            .{
-                .return_type = u32_ty,
-                .body = .{ .statements = &.{
-                    constDecl("base", u32_ty, dsl.one),
-                    constDecl("amount", dsl.ident("u5"), dsl.four),
-                    dsl.blockStmt(.{ .statements = &.{
-                        constDecl("shifted", null, shl_base),
-                        constDecl("copied", null, dsl.ident("shifted")),
-                        retStmt(dsl.ident("copied")),
-                    } }),
-                } },
-            },
-            "pub fn nested() u32 { const base: u32 = 1; const amount: u5 = 4; " ++
-                "{ const shifted = base << amount; const copied = shifted; return copied; } }",
-        },
-        .{
-            "nested",
-            .{ .return_type = u32_ty, .body = .{ .statements = &.{blk_42} } },
-            "pub fn nested() u32 { { return 42; } }",
-        },
-        .{
-            "consume",
-            .{
-                .parameters = &.{param("nothing", void_ty)},
-                .body = .{
-                    .statements = &.{ .{ .expression = dsl.ident("nothing") }, retStmt(null) },
-                },
-            },
-            "pub fn consume(nothing: void) void { nothing; return; }",
-        },
-        .{
-            "read",
-            .{
-                .parameters = &.{qualParam("Value", .@"comptime", type_ty)},
-                .return_type = dsl.errUnion(dsl.ident("anyerror"), value_ty),
-                .body = .{ .statements = &.{
-                    .{ .declaration = .{
-                        .name = "result",
-                        .kind = .variable,
-                        .value = dsl.ref(try_decode),
-                    } },
-                    setStmt(dsl.ident("result"), try_decode),
-                    setStmt(dsl.ident("_"), try_decode),
-                    .{ .expression = try_check },
-                    retStmt(try_decode),
-                } },
-            },
-            "pub fn read(comptime Value: type) anyerror!Value { var result = try decode(Value); " ++
-                "result = try decode(Value); _ = try decode(Value); try check(result); " ++
-                "return try decode(Value); }",
-        },
-        .{
-            "setField",
-            .{
-                .parameters = &.{
-                    qualParam("Record", .@"comptime", type_ty),
-                    param("record", dsl.singlePtr(record_ty, false)),
-                    qualParam("field", .@"comptime", dsl.sliceType(u8_ty, true, null)),
-                    param("value", dsl.builtinCall("@FieldType", &.{ record_ty, field_id })),
-                },
-                .body = .{ .statements = &.{setStmt(
-                    dsl.builtinCall("@field", &.{ dsl.ident("record"), field_id }),
-                    dsl.ident("value"),
-                )} },
-            },
-            "pub fn setField(comptime Record: type, record: *Record, " ++
-                "comptime field: []const u8, value: @FieldType(Record, field)) void { " ++
-                "@field(record, field) = value; }",
-        },
-    };
-    for (cases) |case| {
-        errdefer std.debug.print("Function body case: {s}\n", .{case[0]});
-        try helpers.expectRenderedNamed(&case[1], case[0], .public, case[2]);
-    }
+        .body = .{ .statements = &.{setStmt(
+            dsl.builtinCall("@field", &.{ Expr.ident("record"), field_id }),
+            Expr.ident("value"),
+        )} },
+    }, "pub fn setField(comptime Record: type, record: *Record, " ++
+        "comptime field: []const u8, value: @FieldType(Record, field)) void { " ++
+        "@field(record, field) = value; }");
+    try functionBlockScenario(testing.allocator);
 }
 
 test "local declarations remain in their block and longer bodies use a member range" {
@@ -359,10 +338,10 @@ test "local declarations remain in their block and longer bodies use a member ra
     const decl: FnDecl = .{
         .return_type = u32_ty,
         .body = .{ .statements = &.{
-            constDecl("first", u32_ty, dsl.intLit("42")),
-            constDecl("second", null, dsl.ident("first")),
-            constDecl("third", null, dsl.ident("second")),
-            retStmt(dsl.ident("third")),
+            constDecl("first", u32_ty, Expr.int(42)),
+            constDecl("second", null, Expr.ident("first")),
+            constDecl("third", null, Expr.ident("second")),
+            retStmt(Expr.ident("third")),
         } },
     };
     try helpers.expectRenderedNamed(
@@ -390,22 +369,22 @@ test "local declarations remain in their block and longer bodies use a member ra
 
 test "try preserves prefix and suffix precedence inside function returns" {
     const alloc = testing.allocator;
-    const decode_call = comptime callExpr(dsl.ident("decode"), &.{});
-    const unwrapped = comptime unr(.@"try", decode_call);
+    const decode_call = comptime dsl.callExpr(Expr.ident("decode"), &.{});
+    const unwrapped = comptime dsl.unr(.@"try", decode_call);
     const cases = [_]struct { Expr, []const u8 }{
         .{ unwrapped, "try decode()" },
-        .{ field(unwrapped, "value"), "(try decode()).value" },
-        .{ callExpr(unwrapped, &.{}), "(try decode())()" },
-        .{ unr(.negation, unwrapped), "-try decode()" },
-        .{ unr(.@"try", bin(.shl, decode_call, dsl.one)), "try (decode() << 1)" },
-        .{ unr(.@"try", unwrapped), "try try decode()" },
-        .{ unr(.@"try", field(decode_call, "value")), "try decode().value" },
+        .{ dsl.field(unwrapped, "value"), "(try decode()).value" },
+        .{ dsl.callExpr(unwrapped, &.{}), "(try decode())()" },
+        .{ dsl.unr(.negation, unwrapped), "-try decode()" },
+        .{ dsl.unr(.@"try", dsl.bin(.shl, decode_call, Expr.int(1))), "try (decode() << 1)" },
+        .{ dsl.unr(.@"try", unwrapped), "try try decode()" },
+        .{ dsl.unr(.@"try", dsl.field(decode_call, "value")), "try decode().value" },
     };
     // Unresolved decode signatures deliberately exercise distinct parse shapes.
     for (cases) |case| {
         errdefer std.debug.print("try precedence case: {s}\n", .{case[1]});
         const decl: FnDecl = .{
-            .return_type = comptime dsl.errUnion(dsl.ident("anyerror"), u32_ty),
+            .return_type = comptime dsl.errUnion(Expr.ident("anyerror"), u32_ty),
             .body = .{ .statements = &.{.{ .expression = .{ .@"return" = &case[0] } }} },
         };
         const expected = try std.fmt.allocPrintSentinel(
@@ -421,14 +400,14 @@ test "try preserves prefix and suffix precedence inside function returns" {
 
 test "assignments link target and try nodes in inline and ranged blocks" {
     const alloc = testing.allocator;
-    const decode_call = comptime callExpr(dsl.ident("decode"), &.{
-        dsl.ident("first"),
-        dsl.ident("second"),
-        dsl.ident("third"),
+    const decode_call = comptime dsl.callExpr(Expr.ident("decode"), &.{
+        Expr.ident("first"),
+        Expr.ident("second"),
+        Expr.ident("third"),
     });
     const assignment = setStmt(
-        field(dsl.ident("builder"), "force_defaults"),
-        comptime unr(.@"try", decode_call),
+        dsl.field(Expr.ident("builder"), "force_defaults"),
+        comptime dsl.unr(.@"try", decode_call),
     );
     const statements: [3]Stmt = @splat(assignment);
     for (1..4) |count| {
@@ -471,9 +450,9 @@ test "try and assignments propagate child emission errors" {
     const invalid_expr = Expr.fromType(&invalid);
     const statements = [_]Stmt{
         .{ .expression = .{ .unary = .{ .operator = .@"try", .operand = &invalid_expr } } },
-        .{ .assignment = .{ .target = invalid_expr, .value = dsl.zero } },
+        .{ .assignment = .{ .target = invalid_expr, .value = Expr.int(0) } },
         .{ .assignment = .{
-            .target = dsl.ident("result"),
+            .target = Expr.ident("result"),
             .value = .{ .unary = .{ .operator = .@"try", .operand = &invalid_expr } },
         } },
     };
@@ -504,21 +483,25 @@ test "emitType embeds anonymous prototypes and struct methods share extra data" 
         "pub const Callback = fn (value: u32) u32;",
     );
 
-    const shifted_ans = comptime bin(.shl, field(dsl.ident("self"), "answer"), dsl.ident("amount"));
+    const shifted_ans = comptime dsl.bin(
+        .shl,
+        dsl.field(Expr.ident("self"), "answer"),
+        Expr.ident("amount"),
+    );
     const method: FnDecl = .{
         .parameters = &.{
-            param("self", dsl.singlePtr(dsl.ident("Reading"), true)),
-            param("amount", dsl.ident("u5")),
+            param("self", dsl.singlePtr(Expr.ident("Reading"), true)),
+            param("amount", Expr.ident("u5")),
         },
         .return_type = u32_ty,
         .body = .{ .statements = &.{
             constDecl("shifted", null, shifted_ans),
-            constDecl("result", null, dsl.ident("shifted")),
-            retStmt(dsl.ident("result")),
+            constDecl("result", null, Expr.ident("shifted")),
+            retStmt(Expr.ident("result")),
         } },
     };
     const structure = structOf(&.{
-        dsl.fieldMem("answer", u32_ty, dsl.intLit("65")),
+        dsl.fieldMem("answer", u32_ty, Expr.int(65)),
         fnMem("read", &method, .public),
     });
     try helpers.expectRenderedNamed(
@@ -532,98 +515,67 @@ test "emitType embeds anonymous prototypes and struct methods share extra data" 
 }
 
 test "anytype parameters emit sparse fn_proto layouts matching Zig 0.17.0 parser" {
-    const cases = [_]struct { FnDecl, Ast.Node.Tag, usize, [:0]const u8 }{
-        .{
-            .{ .parameters = &.{anyParam("value", .none)} },
-            .fn_proto_simple,
-            0,
-            "pub fn run(value: anytype) void {}",
+    const run = struct {
+        fn check(decl: FnDecl, tag: Ast.Node.Tag, len: usize, want: [:0]const u8) !void {
+            return expectProto(.pub_fn, "run", decl, tag, len, want);
+        }
+    }.check;
+    try run(.{ .parameters = &.{anyParam("value", .none)} }, .fn_proto_simple, 0, "pub fn " ++
+        "run(value: anytype) void {}");
+    const two_any = [_]Param{ anyParam("first", .none), anyParam("second", .none) };
+    try run(.{ .parameters = &two_any }, .fn_proto_simple, 0, "pub fn " ++
+        "run(first: anytype, second: anytype) void {}");
+    const comp_any = [_]Param{anyParam("value", .@"comptime")};
+    try run(.{ .parameters = &comp_any }, .fn_proto_simple, 0, "pub fn " ++
+        "run(comptime value: anytype) void {}");
+    try run(.{
+        .parameters = &.{
+            qualParam("Elem", .@"comptime", type_ty),
+            anyParam("trace", .none),
+            anyParam("out", .none),
         },
-        .{
-            .{ .parameters = &.{ anyParam("first", .none), anyParam("second", .none) } },
-            .fn_proto_simple,
-            0,
-            "pub fn run(first: anytype, second: anytype) void {}",
+        .return_type = elem_ty,
+    }, .fn_proto_simple, 1, "pub fn run(comptime Elem: type, trace: anytype, " ++
+        "out: anytype) Elem {}");
+    try run(.{ .parameters = &.{
+        anyParam("first", .none),
+        param("count", u32_ty),
+        anyParam("third", .none),
+        param("flag", bool_ty),
+    } }, .fn_proto_multi, 2, "pub fn run(first: anytype, count: u32, " ++
+        "third: anytype, flag: bool) void {}");
+    try run(.{
+        .parameters = &.{
+            qualParam("Elem", .@"comptime", type_ty),
+            param("items", elem_array_ptr),
+            anyParam("collector", .none),
+            param("out", elem_slice),
         },
-        .{
-            .{ .parameters = &.{anyParam("value", .@"comptime")} },
-            .fn_proto_simple,
-            0,
-            "pub fn run(comptime value: anytype) void {}",
-        },
-        .{
-            .{
-                .parameters = &.{
-                    qualParam("Elem", .@"comptime", type_ty),
-                    anyParam("trace", .none),
-                    anyParam("out", .none),
-                },
-                .return_type = elem_ty,
-            },
-            .fn_proto_simple,
-            1,
-            "pub fn run(comptime Elem: type, trace: anytype, out: anytype) Elem {}",
-        },
-        .{
-            .{ .parameters = &.{
-                anyParam("first", .none),
-                param("count", u32_ty),
-                anyParam("third", .none),
-                param("flag", bool_ty),
-            } },
-            .fn_proto_multi,
-            2,
-            "pub fn run(first: anytype, count: u32, third: anytype, flag: bool) void {}",
-        },
-        .{
-            .{
-                .parameters = &.{
-                    qualParam("Elem", .@"comptime", type_ty),
-                    param("items", elem_array_ptr),
-                    anyParam("collector", .none),
-                    param("out", elem_slice),
-                },
-                .return_type = elem_ty,
-            },
-            .fn_proto_multi,
-            3,
-            "pub fn run(comptime Elem: type, items: *const [9]Elem, " ++
-                "collector: anytype, out: []Elem) Elem {}",
-        },
-    };
-    for (cases) |case| try expectProto(.pub_fn, "run", case[0], case[1], case[2], case[3]);
+        .return_type = elem_ty,
+    }, .fn_proto_multi, 3, "pub fn run(comptime Elem: type, items: *const [9]Elem, " ++
+        "collector: anytype, out: []Elem) Elem {}");
+    try genericScenario(testing.allocator);
 }
 
 test "emitType, nested prototypes, and struct methods preserve sparse anytype layouts" {
-    const anon_cases = [_]struct { []const Param, Ast.Node.Tag, usize, [:0]const u8 }{
-        .{ &.{anyParam(null, .none)}, .fn_proto_simple, 0, "pub const Proto = fn (anytype) void;" },
-        .{
-            &.{anyParam(null, .@"comptime")},
-            .fn_proto_simple,
-            0,
-            "pub const Proto = fn (comptime anytype) void;",
-        },
-        .{
-            &.{ anyParam(null, .none), param(null, u32_ty) },
-            .fn_proto_simple,
-            1,
-            "pub const Proto = fn (anytype, u32) void;",
-        },
-        .{
-            &.{
-                anyParam("first", .none),
-                param(null, u32_ty),
-                anyParam("second", .@"comptime"),
-                param(null, bool_ty),
-            },
-            .fn_proto_multi,
-            2,
-            "pub const Proto = fn (first: anytype, u32, comptime second: anytype, bool) void;",
-        },
-    };
-    for (anon_cases) |case| {
-        try expectProto(.anon, "Proto", .{ .parameters = case[0] }, case[1], case[2], case[3]);
-    }
+    const anon = struct {
+        fn check(params: []const Param, tag: Ast.Node.Tag, len: usize, want: [:0]const u8) !void {
+            return expectProto(.anon, "Proto", .{ .parameters = params }, tag, len, want);
+        }
+    }.check;
+    try anon(&.{anyParam(null, .none)}, .fn_proto_simple, 0, "pub const " ++
+        "Proto = fn (anytype) void;");
+    try anon(&.{anyParam(null, .@"comptime")}, .fn_proto_simple, 0, "pub const " ++
+        "Proto = fn (comptime anytype) void;");
+    try anon(&.{ anyParam(null, .none), param(null, u32_ty) }, .fn_proto_simple, 1, "pub const " ++
+        "Proto = fn (anytype, u32) void;");
+    try anon(&.{
+        anyParam("first", .none),
+        param(null, u32_ty),
+        anyParam("second", .@"comptime"),
+        param(null, bool_ty),
+    }, .fn_proto_multi, 2, "pub const Proto = fn (first: anytype, u32, " ++
+        "comptime second: anytype, bool) void;");
 
     // Nested multi-parameter function type inside a multi-parameter function with anytype.
     const inner_sig: FnDecl = .{ .parameters = &.{ param(null, u32_ty), param(null, bool_ty) } };
@@ -632,24 +584,18 @@ test "emitType, nested prototypes, and struct methods preserve sparse anytype la
         anyParam("ctx", .none),
         param("out", elem_slice),
     } };
-    try expectProto(
-        .pub_fn,
-        "run",
-        nested_decl,
-        .fn_proto_multi,
-        2,
-        "pub fn run(callback: fn (u32, bool) void, ctx: anytype, out: []Elem) void {}",
-    );
+    try expectProto(.pub_fn, "run", nested_decl, .fn_proto_multi, 2, "pub fn run(callback: " ++
+        "fn (u32, bool) void, ctx: anytype, out: []Elem) void {}");
 
     // Struct methods compose anytype parameters with explicit self receivers.
     const method: FnDecl = .{
         .parameters = &.{
-            param("self", dsl.singlePtr(dsl.ident("Runner"), true)),
+            param("self", dsl.singlePtr(Expr.ident("Runner"), true)),
             anyParam("input", .none),
         },
         .body = .{ .statements = &.{
-            setStmt(dsl.ident("_"), dsl.ident("self")),
-            setStmt(dsl.ident("_"), dsl.ident("input")),
+            setStmt(Expr.ident("_"), Expr.ident("self")),
+            setStmt(Expr.ident("_"), Expr.ident("input")),
         } },
     };
     const record = structOf(&.{
@@ -684,20 +630,17 @@ test "function modifiers emit valid ASTs at root scope and as struct members" {
     const bare_extern = makeFn(.{ .@"extern" = null }, .{});
     const c_extern = makeFn(.{ .@"extern" = "\"c\"" }, .{});
 
-    const root_cases = [_]struct { ProtoMode, FnDecl, [:0]const u8 }{
+    for ([_]struct { ProtoMode, FnDecl, [:0]const u8 }{
         .{ .pub_fn, inline_fn, "pub inline fn target(value: u32) u32 { return value; }" },
         .{ .pub_fn, noinline_fn, "pub noinline fn target(value: u32) u32 { return value; }" },
         .{ .pub_fn, export_fn, "pub export fn target(value: u32) u32 { return value; }" },
         .{ .pub_fn, bare_extern, "pub extern fn target(value: u32) u32;" },
         .{ .priv_fn, c_extern, "extern \"c\" fn target(value: u32) u32;" },
-    };
-    for (root_cases) |case| {
-        try expectProto(case[0], "target", case[1], .fn_proto_simple, 1, case[2]);
-    }
+    }) |case| try expectProto(case[0], "target", case[1], .fn_proto_simple, 1, case[2]);
 
     // Struct members: extern fn as final member must select .container_decl_trailing.
     const StructCase = struct { []const u8, Container, Ast.Node.Tag, []const usize, [:0]const u8 };
-    const struct_cases = [_]StructCase{
+    for ([_]StructCase{
         .{
             "Bridge",
             structOf(&.{
@@ -735,8 +678,7 @@ test "function modifiers emit valid ASTs at root scope and as struct members" {
             "pub const Mixed = struct { extern fn native(value: u32) u32; " ++
                 "pub inline fn fast(value: u32) u32 { return value; } };",
         },
-    };
-    for (struct_cases) |case| {
+    }) |case| {
         errdefer std.debug.print("struct modifier case: {s}\n", .{case[0]});
         var owned = try helpers.emitOwnedDeclaration(alloc, &case[1], case[0], .public);
         defer owned.deinit(alloc);
@@ -766,9 +708,9 @@ test "noalias parameters and inferred vs explicit error union return types match
                 qualParam("src", .@"noalias", const_ptr),
                 anyParam("ctx", .@"noalias"),
             },
-            .return_type = dsl.ident("T"),
+            .return_type = Expr.ident("T"),
             .inferred_error_set = true,
-            .body = .{ .statements = &.{retStmt(dsl.zero)} },
+            .body = .{ .statements = &.{retStmt(Expr.int(0))} },
         },
         .fn_proto_multi,
         2,
@@ -778,8 +720,8 @@ test "noalias parameters and inferred vs explicit error union return types match
 
     const explicit_fn: FnDecl = .{
         .parameters = &.{qualParam("dst", .@"noalias", mut_ptr)},
-        .return_type = comptime dsl.errUnion(dsl.ident("Fault"), u32_ty),
-        .body = .{ .statements = &.{retStmt(dsl.deref(dsl.ident("dst")))} },
+        .return_type = comptime dsl.errUnion(Expr.ident("Fault"), u32_ty),
+        .body = .{ .statements = &.{retStmt(dsl.deref(Expr.ident("dst")))} },
     };
     var owned = try helpers.emitOwnedDeclaration(alloc, &explicit_fn, "loadWord", .public);
     defer owned.deinit(alloc);
@@ -817,44 +759,40 @@ test "clauses and variadic parameters select exact fn_proto variants" {
         param("third", u32_ty),
     };
     const anon_u32 = param(null, u32_ty);
-    const ret_first: Block = .{ .statements = &.{retStmt(dsl.ident("first"))} };
-    const Clause = enum { aligned, c_conv, inl_aligned, inl_err };
+    const ret_first: Block = .{ .statements = &.{retStmt(Expr.ident("first"))} };
+    const all_txt = "align(16) addrspace(.generic) linksection(\".text.hot\") callconv(.c) ";
+    const c_ext: FnDecl.Modifier = .{ .@"extern" = "\"c\"" };
+    const ClauseMode = enum { aligned, c_conv, inl_al, inl_err, all };
     const sig = struct {
-        fn build(params: []const Param, clause: Clause) FnDecl {
-            return .{
-                .parameters = params,
-                .alignment = if (clause != .c_conv) align_16 else null,
-                .calling_convention = if (clause == .c_conv)
-                    callconv_c
-                else if (clause != .aligned)
-                    callconv_inline
-                else
-                    null,
-                .inferred_error_set = clause == .inl_err,
-            };
-        }
-    }.build;
-    const allOf = struct {
-        fn build(params: []const Param, ret: Expr, body: Block) FnDecl {
-            return .{
+        fn build(params: []const Param, mode: ClauseMode) FnDecl {
+            if (mode == .all) return .{
                 .parameters = params,
                 .alignment = align_16,
                 .@"addrspace" = space_generic,
                 .@"linksection" = section_hot,
                 .calling_convention = callconv_c,
-                .return_type = ret,
-                .body = body,
+                .return_type = if (params.len == 0) void_ty else u32_ty,
+                .body = if (params.len == 0) .{} else ret_first,
+            };
+            return .{
+                .parameters = params,
+                .alignment = if (mode != .c_conv) align_16 else null,
+                .calling_convention = switch (mode) {
+                    .c_conv => callconv_c,
+                    .inl_al, .inl_err => callconv_inline,
+                    else => null,
+                },
+                .inferred_error_set = mode == .inl_err,
             };
         }
     }.build;
+
     const step = struct {
-        fn run(decl: FnDecl, tag: Ast.Node.Tag, typed: usize, src: [:0]const u8) !void {
-            try expectProto(.pub_fn, "step", decl, tag, typed, src);
+        fn run(decl: FnDecl, tag: Ast.Node.Tag, len: usize, want: [:0]const u8) !void {
+            return expectProto(.pub_fn, "step", decl, tag, len, want);
         }
     }.run;
-    const all_txt = "align(16) addrspace(.generic) linksection(\".text.hot\") callconv(.c) ";
-    const c_ext: FnDecl.Modifier = .{ .@"extern" = "\"c\"" };
-
+    const run = expectProto;
     try step(.{}, .fn_proto_simple, 0, "pub fn step() void {}");
     try step(.{ .parameters = &one }, .fn_proto_simple, 1, "pub fn step(first: u32) void {}");
     try step(.{ .parameters = &two }, .fn_proto_multi, 2, "pub fn step(first: u32, " ++
@@ -865,7 +803,7 @@ test "clauses and variadic parameters select exact fn_proto variants" {
         "callconv(.@\"inline\") !void {}");
     try step(sig(&one, .aligned), .fn_proto_one, 1, "pub fn step(first: u32) align(16) void {}");
     try step(sig(&one, .c_conv), .fn_proto_one, 1, "pub fn step(first: u32) callconv(.c) void {}");
-    try step(sig(&sparse, .inl_aligned), .fn_proto_one, 1, "pub fn step(first: u32, " ++
+    try step(sig(&sparse, .inl_al), .fn_proto_one, 1, "pub fn step(first: u32, " ++
         "extra: anytype) align(16) callconv(.@\"inline\") void {}");
     try step(sig(&two, .aligned), .fn_proto, 2, "pub fn step(first: u32, second: u32) " ++
         "align(16) void {}");
@@ -873,13 +811,11 @@ test "clauses and variadic parameters select exact fn_proto variants" {
         "callconv(.c) void {}");
     try step(sig(&three, .inl_err), .fn_proto, 3, "pub fn step(first: u32, second: u32, " ++
         "third: u32) align(16) callconv(.@\"inline\") !void {}");
-
-    const run = expectProto;
-    try run(.pub_fn, "zeroFn", allOf(&.{}, void_ty, .{}), .fn_proto_one, 0, "pub fn " ++
+    try run(.pub_fn, "zeroFn", sig(&.{}, .all), .fn_proto_one, 0, "pub fn " ++
         "zeroFn() " ++ all_txt ++ "void {}");
-    try run(.pub_fn, "oneFn", allOf(&one, u32_ty, ret_first), .fn_proto_one, 1, "pub fn " ++
+    try run(.pub_fn, "oneFn", sig(&one, .all), .fn_proto_one, 1, "pub fn " ++
         "oneFn(first: u32) " ++ all_txt ++ "u32 { return first; }");
-    try run(.pub_fn, "twoFn", allOf(&two, u32_ty, ret_first), .fn_proto, 2, "pub fn " ++
+    try run(.pub_fn, "twoFn", sig(&two, .all), .fn_proto, 2, "pub fn " ++
         "twoFn(first: u32, second: u32) " ++ all_txt ++ "u32 { return first; }");
     try run(.priv_fn, "inSpace", .{ .@"addrspace" = space_generic }, .fn_proto_one, 0, "fn " ++
         "inSpace() addrspace(.generic) void {}");
@@ -889,7 +825,7 @@ test "clauses and variadic parameters select exact fn_proto variants" {
         .modifier = c_ext,
         .parameters = &.{param("fmt", c_str_type)},
         .is_var_args = true,
-        .return_type = dsl.ident("c_int"),
+        .return_type = Expr.ident("c_int"),
     }, .fn_proto_simple, 1, "extern \"c\" fn printf(fmt: [*:0]const u8, ...) c_int;");
     try run(.priv_fn, "variadic", .{
         .modifier = c_ext,
@@ -903,7 +839,7 @@ test "clauses and variadic parameters select exact fn_proto variants" {
         .parameters = &.{param(null, c_str_type)},
         .is_var_args = true,
         .calling_convention = callconv_c,
-        .return_type = dsl.ident("c_int"),
+        .return_type = Expr.ident("c_int"),
     }, .fn_proto_one, 1, "pub const PrintfPtr = *const fn ([*:0]const u8, ...) " ++
         "callconv(.c) c_int;");
 }
@@ -987,15 +923,21 @@ test "mid-emission parameter mutation fails closed with ParameterCountMismatch" 
 
 test "modifier, extern body, library, and function_type clause errors report exact diagnostics" {
     const alloc = testing.allocator;
+    const extern_mods = [_]FnDecl.Modifier{ .{ .@"extern" = null }, .{ .@"extern" = "\"c\"" } };
+    const ret_body: Block = .{ .statements = &.{retStmt(null)} };
+    const labeled_empty: Block = .{ .label = "body_blk", .statements = &.{} };
+    const labeled_ret: Block = .{ .label = "body_blk", .statements = &.{retStmt(null)} };
 
-    // 1. inline + callconv and extern + !T report exact diagnostic slot paths.
+    // 1, 2 & 2b. Header/modifier/body rejections across all named and member emitters.
     try expectNamedHeaderRejected(
         &.{ .modifier = .@"inline", .calling_convention = callconv_c },
         error.InvalidFunctionModifier,
         "calling_convention",
         "member(\"bad\") -> calling_convention",
     );
-    const extern_mods = [_]FnDecl.Modifier{ .{ .@"extern" = null }, .{ .@"extern" = "\"c\"" } };
+    var builder = zast.Builder.init(alloc);
+    defer builder.deinit();
+    const builder_ret = try builder.stmtReturn(null);
     for (extern_mods) |modifier| {
         try expectNamedHeaderRejected(
             &.{ .modifier = modifier, .inferred_error_set = true },
@@ -1003,23 +945,7 @@ test "modifier, extern body, library, and function_type clause errors report exa
             "inferred_error_set",
             "member(\"bad\") -> inferred_error_set",
         );
-    }
-
-    // 2. extern with non-empty or labeled body -> UnexpectedFunctionBody across emitters.
-    var builder = zast.Builder.init(alloc);
-    defer builder.deinit();
-    const builder_ret = try builder.stmtReturn(null);
-    const bad_bodies = [_]Block{
-        .{ .statements = &.{retStmt(null)} },
-        .{ .label = "body_blk", .statements = &.{} },
-    };
-    for (extern_mods) |modifier| {
-        const built_bad = try builder.create(FnDecl, .{
-            .modifier = modifier,
-            .body = .{ .statements = &.{builder_ret} },
-        });
-        try helpers.expectCheckedRejected(built_bad, "bad", error.UnexpectedFunctionBody);
-        for (bad_bodies) |bad_body| {
+        for ([_]Block{ ret_body, labeled_empty }) |bad_body| {
             try expectNamedHeaderRejected(
                 &.{ .modifier = modifier, .body = bad_body },
                 error.UnexpectedFunctionBody,
@@ -1027,27 +953,17 @@ test "modifier, extern body, library, and function_type clause errors report exa
                 "member(\"bad\") -> body",
             );
         }
-    }
-
-    // 2b. Non-extern named functions reject labeled bodies (Zig grammar requires unlabeled `{}`).
-    for ([_]FnDecl.Modifier{ .none, .@"inline", .@"noinline", .@"export" }) |modifier| {
-        const labeled_fn: FnDecl = .{
+        const built_bad = try builder.create(FnDecl, .{
             .modifier = modifier,
-            .body = .{ .label = "body_blk", .statements = &.{retStmt(null)} },
-        };
-        const labeled_struct = structOf(&.{fnMem("bad", &labeled_fn, .private)});
-        try helpers.expectRejectedBoth(
-            .{ .function = &labeled_fn },
-            &labeled_fn,
-            "bad",
+            .body = .{ .statements = &.{builder_ret} },
+        });
+        try helpers.expectCheckedRejected(built_bad, "bad", error.UnexpectedFunctionBody);
+    }
+    for ([_]FnDecl.Modifier{ .none, .@"inline", .@"noinline", .@"export" }) |modifier| {
+        try expectNamedHeaderRejected(
+            &.{ .modifier = modifier, .body = labeled_ret },
             error.InvalidDeclaration,
-            .invalid_descriptor,
             "body.label",
-        );
-        try helpers.expectValidationRejected(
-            .{ .container = &labeled_struct },
-            error.InvalidDeclaration,
-            .invalid_descriptor,
             "member(\"bad\") -> body.label",
         );
     }
@@ -1122,13 +1038,7 @@ test "modifier, extern body, library, and function_type clause errors report exa
             .invalid_descriptor,
             checked_path,
         );
-        var raw_ctx = try AstContext.init(alloc);
-        defer raw_ctx.deinit(alloc);
-        try testing.expectError(
-            error.InvalidFunctionModifier,
-            raw_ctx.emitChild(alloc, .type_expr, &case[1]),
-        );
-        try helpers.expectUntouchedContext(&raw_ctx);
+        try helpers.expectChildRejected(.type_expr, &case[1], error.InvalidFunctionModifier);
     }
 }
 
@@ -1232,18 +1142,25 @@ test "modifier, !T, align, addrspace, linksection, and callconv matrix matches Z
 
             if (zig_accepts) {
                 accepted += 1;
-                const alias: Decl = .{ .value = Expr.fromType(&decl) };
-                var owned = if (is_named)
-                    try helpers.emitOwnedDeclaration(alloc, &decl, "target", .public)
-                else
-                    try helpers.emitOwnedDeclaration(alloc, alias, "Target", .public);
-                defer owned.deinit(alloc);
-                try helpers.expectConstructedAst(alloc, &owned.tree, oracle_source);
-                try helpers.expectAstGenCleanTree(alloc, owned.tree);
-                try helpers.expectAstGenClean(alloc, oracle_source);
                 if (is_named) {
+                    try helpers.expectRenderedAstGen(
+                        alloc,
+                        &decl,
+                        "target",
+                        .public,
+                        oracle_source,
+                    );
                     _ = builder.reset(.retain_capacity);
                     _ = try builder.create(FnDecl, decl);
+                } else {
+                    const alias: Decl = .{ .value = Expr.fromType(&decl) };
+                    try helpers.expectRenderedAstGen(
+                        alloc,
+                        alias,
+                        "Target",
+                        .public,
+                        oracle_source,
+                    );
                 }
             } else {
                 rejected += 1;
@@ -1256,29 +1173,33 @@ test "modifier, !T, align, addrspace, linksection, and callconv matrix matches Z
     try testing.expectEqual(@as(usize, 238), rejected);
 }
 
-test "Builder constructs functions with extern libraries, noalias, !T, align, and callconv" {
-    var bld = zast.Builder.init(testing.allocator);
+fn modifierBuilderScenario(alloc: Allocator) !void {
+    var bld = zast.Builder.init(alloc);
     defer bld.deinit();
 
     const elem_id = Expr.ident("T");
-    const word_id = Expr.ident("u32");
     const arr_ty = try bld.array(4, elem_id);
     const src_first = try bld.index(try bld.deref(Expr.ident("src")), 0);
     const inline_fn = try bld.func(&.{
-        try bld.param("T", Expr.ident("type"), .{ .qualifier = .@"comptime" }),
-        try bld.param("src", try bld.ptr(arr_ty, .{ .is_const = true }), .{
-            .qualifier = .@"noalias",
-        }),
+        try bld.param("T", type_ty, .{ .qualifier = .@"comptime" }),
+        try bld.param(
+            "src",
+            try bld.ptr(arr_ty, .{ .is_const = true }),
+            .{ .qualifier = .@"noalias" },
+        ),
         try bld.param("dst", try bld.ptr(arr_ty, .{}), .{ .qualifier = .@"noalias" }),
     }, elem_id, .{try bld.stmtReturn(src_first)}, .{
         .modifier = .@"inline",
         .inferred_error_set = true,
-        .alignment = Expr.intPtr(16),
+        .alignment = align_16,
     });
-    try helpers.expectRenderedNamed(
-        inline_fn,
+    try expectProtoAlloc(
+        alloc,
+        .pub_fn,
         "readLane",
-        .public,
+        inline_fn.*,
+        .fn_proto,
+        3,
         "pub inline fn readLane(comptime T: type, noalias src: *const [4]T, " ++
             "noalias dst: *[4]T) align(16) !T { return src.*[0]; }",
     );
@@ -1289,54 +1210,39 @@ test "Builder constructs functions with extern libraries, noalias, !T, align, an
     raw_lib[0] = 'z';
     const extern_fn = try bld.create(FnDecl, .{
         .modifier = .{ .@"extern" = quoted_lib },
-        .parameters = &.{ param("count", word_id), param("mask", word_id) },
-        .return_type = word_id,
-        .alignment = try bld.uint(16),
-        .calling_convention = try bld.enumLit("c"),
+        .parameters = &.{ param("count", u32_ty), param("mask", u32_ty) },
+        .return_type = u32_ty,
+        .alignment = align_16,
+        .calling_convention = callconv_c,
     });
-    try expectProto(
-        .pub_fn,
-        "cMix",
-        extern_fn.*,
-        .fn_proto,
-        2,
-        "pub extern \"c\" fn cMix(count: u32, mask: u32) align(16) callconv(.c) u32;",
-    );
-
-    // Arbitrary raw library names with special characters work cleanly via builder.string(...).
     const special_extern = try bld.create(FnDecl, .{
         .modifier = .{ .@"extern" = (try bld.string("my\"lib")).string_literal },
     });
-    try helpers.expectRenderedNamed(
-        special_extern,
-        "specialMix",
-        .public,
-        "pub extern \"my\\\"lib\" fn specialMix() void;",
-    );
-
-    // Arena-owned extern FunctionDeclaration also round-trips cleanly through Builder.create.
+    const bare_extern = try bld.create(FnDecl, .{
+        .modifier = .{ .@"extern" = null },
+        .calling_convention = try bld.enumLit("inline"),
+    });
+    try expectProtoAlloc(alloc, .pub_fn, "cMix", extern_fn.*, .fn_proto, 2, "pub extern \"c\" " ++
+        "fn cMix(count: u32, mask: u32) align(16) callconv(.c) u32;");
+    const special_val = special_extern.*;
+    try expectProtoAlloc(alloc, .pub_fn, "specialMix", special_val, .fn_proto_simple, 0, "pub " ++
+        "extern \"my\\\"lib\" fn specialMix() void;");
+    try expectProtoAlloc(alloc, .priv_fn, "barrier", bare_extern.*, .fn_proto_one, 0, "extern " ++
+        "fn barrier() callconv(.@\"inline\") void;");
     const holder_spec = structOf(&.{fnMem("cMix", extern_fn, .public)});
     const extern_holder = try bld.create(Container, holder_spec);
-    try helpers.expectRenderedNamed(
+    try helpers.expectRenderedAlloc(
+        alloc,
         extern_holder,
         "Native",
         .public,
         "pub const Native = struct { " ++
             "pub extern \"c\" fn cMix(count: u32, mask: u32) align(16) callconv(.c) u32; };",
     );
+}
 
-    const bare_extern = try bld.create(FnDecl, .{
-        .modifier = .{ .@"extern" = null },
-        .calling_convention = try bld.enumLit("inline"),
-    });
-    try expectProto(
-        .priv_fn,
-        "barrier",
-        bare_extern.*,
-        .fn_proto_one,
-        0,
-        "extern fn barrier() callconv(.@\"inline\") void;",
-    );
+test "Builder constructs functions with extern libraries, noalias, !T, align, and callconv" {
+    try modifierBuilderScenario(testing.allocator);
 }
 
 test "compiled generic anytype smoke functions execute accurately at runtime" {
@@ -1356,16 +1262,14 @@ test "compiled generic anytype smoke functions execute accurately at runtime" {
     try testing.expectEqualSlices(u64, &.{ 7, 11, 15, 19 }, &out);
 }
 
-fn functionBlockOomScenario(alloc: Allocator) !void {
+fn functionBlockScenario(alloc: Allocator) !void {
     const parameters = [_]Param{
         param("value", u32_ty),
         qualParam("_", .@"comptime", bool_ty),
         param("_", void_ty),
     };
-    const decode_call = comptime callExpr(dsl.ident("decode"), &.{
-        dsl.ident("value"),
-        dsl.zero,
-        dsl.one,
+    const decode_call = comptime dsl.callExpr(Expr.ident("decode"), &.{
+        Expr.ident("value"), Expr.int(0), Expr.int(1),
     });
     const inner: Block = .{ .statements = &.{
         .{ .declaration = .{
@@ -1373,20 +1277,24 @@ fn functionBlockOomScenario(alloc: Allocator) !void {
             .kind = .variable,
             .value = Expr.identPtr("value"),
         } },
-        setStmt(dsl.ident("first"), comptime unr(.@"try", decode_call)),
-        constDecl("second", null, dsl.ident("first")),
-        retStmt(dsl.ident("second")),
+        setStmt(Expr.ident("first"), comptime dsl.unr(.@"try", decode_call)),
+        constDecl("second", null, Expr.ident("first")),
+        retStmt(Expr.ident("second")),
     } };
     const decl: FnDecl = .{
         .parameters = &parameters,
         .return_type = u32_ty,
         .body = .{ .statements = &.{.{ .expression = .{ .block = &inner } }} },
     };
-    try helpers.renderAndFree(alloc, &decl, "identity", .public);
-    try helpers.renderAndFree(alloc, FunctionType{ .declaration = &decl }, "Callback", .public);
+    try helpers.expectRenderedAlloc(alloc, &decl, "identity", .public, "pub fn identity(" ++
+        "value: u32, comptime _: bool, _: void) u32 { { var first = value; " ++
+        "first = try decode(value, 0, 1); const second = first; return second; } }");
+    const callback_ty: FunctionType = .{ .declaration = &decl };
+    try helpers.expectRenderedAlloc(alloc, callback_ty, "Callback", .public, "pub const " ++
+        "Callback = fn (value: u32, comptime _: bool, _: void) u32;");
 }
 
-fn genericOomScenario(alloc: Allocator) !void {
+fn genericScenario(alloc: Allocator) !void {
     const simple_any: FnDecl = .{ .parameters = &.{anyParam("value", .@"comptime")} };
     const multi_mixed: FnDecl = .{
         .parameters = &.{
@@ -1397,48 +1305,23 @@ fn genericOomScenario(alloc: Allocator) !void {
         },
         .return_type = elem_ty,
     };
-    try helpers.renderAndFree(alloc, &simple_any, "simpleAny", .public);
-    try helpers.renderAndFree(alloc, &multi_mixed, "multiMixed", .public);
+    try helpers.expectRenderedAlloc(alloc, &simple_any, "simpleAny", .public, "pub fn " ++
+        "simpleAny(comptime value: anytype) void {}");
+    try helpers.expectRenderedAlloc(alloc, &multi_mixed, "multiMixed", .public, "pub fn " ++
+        "multiMixed(comptime Elem: type, reader: anytype, out: []Elem, extra: anytype) Elem {}");
     const alias: Decl = .{ .value = Expr.fromType(&multi_mixed) };
-    try helpers.renderAndFree(alloc, alias, "MultiType", .public);
-}
-
-fn modifierBuilderOomScenario(alloc: Allocator) !void {
-    var bld = zast.Builder.init(alloc);
-    defer bld.deinit();
-
-    const word_id = Expr.ident("u32");
-    const ptr_ty = try bld.ptr(word_id, .{ .is_const = true });
-    const sum_expr = try bld.binary(
-        .add_wrap,
-        try bld.deref(Expr.ident("src")),
-        Expr.ident("scale"),
-    );
-    const inline_fn = try bld.func(&.{
-        try bld.param("src", ptr_ty, .{ .qualifier = .@"noalias" }),
-        try bld.param("scale", word_id, .{}),
-    }, word_id, .{try bld.stmtReturn(sum_expr)}, .{
-        .modifier = .@"inline",
-        .inferred_error_set = true,
-        .alignment = Expr.intPtr(16),
-    });
-    const extern_fn = try bld.func(&.{try bld.param("value", word_id, .{})}, word_id, &.{}, .{
-        .modifier = .{ .@"extern" = "\"c\"" },
-        .alignment = Expr.intPtr(16),
-        .calling_convention = try bld.enumLit("c"),
-    });
-    try helpers.renderAndFree(alloc, inline_fn, "step", .public);
-    try helpers.renderAndFree(alloc, extern_fn, "nativeStep", .public);
+    try helpers.expectRenderedAlloc(alloc, alias, "MultiType", .public, "pub const " ++
+        "MultiType = fn (comptime Elem: type, reader: anytype, out: []Elem, extra: anytype) Elem;");
 }
 
 test "function and block emission clean up allocation failures" {
-    try helpers.checkAllocationFailures(functionBlockOomScenario, .{});
+    try helpers.checkAllocationFailures(functionBlockScenario, .{});
 }
 
 test "generic anytype emission cleans up on every allocation failure" {
-    try helpers.checkAllocationFailures(genericOomScenario, .{});
+    try helpers.checkAllocationFailures(genericScenario, .{});
 }
 
 test "Builder and modified function emission clean up allocation failures" {
-    try helpers.checkAllocationFailures(modifierBuilderOomScenario, .{});
+    try helpers.checkAllocationFailures(modifierBuilderScenario, .{});
 }

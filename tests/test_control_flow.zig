@@ -64,7 +64,22 @@ const exprBody = dsl.exprBody;
 const setStmt = dsl.setStmt;
 const breakStmt = dsl.breakStmt;
 const contStmt = dsl.contStmt;
-const catchExpr = dsl.catchExpr;
+
+inline fn catchExpr(comptime lhs: Expr, comptime name: ?[]const u8, comptime rhs: Expr) Expr {
+    return comptime .{ .@"catch" = .{ .left = ref(lhs), .capture = name, .right = ref(rhs) } };
+}
+
+inline fn opAssign(
+    comptime operator: Block.CompoundAssignOperator,
+    comptime target: Expr,
+    comptime val: Expr,
+) Stmt {
+    return comptime .{ .assignment = .{ .operator = operator, .target = target, .value = val } };
+}
+
+inline fn switchStmt(comptime desc: ControlFlow.Switch) Stmt {
+    return comptime .{ .expression = .{ .@"switch" = ref(desc) } };
+}
 
 inline fn itemsFor(comptime body: Body, comptime else_body: ?Body) Stmt {
     return comptime forStmt(&items_input, &item_cap, body, else_body);
@@ -91,14 +106,14 @@ fn makeFunc(statements: []const Stmt) FnDecl {
 }
 
 const step_params = [_]FnDecl.Parameter{
-    dsl.param("acc", dsl.u32_ty),
-    dsl.param("rhs", dsl.u32_ty),
+    dsl.param("acc", Expr.ident("u32")),
+    dsl.param("rhs", Expr.ident("u32")),
 };
 
 fn stepFunc(statements: []const Stmt) FnDecl {
     return .{
         .parameters = &step_params,
-        .return_type = dsl.void_ty,
+        .return_type = Expr.ident("void"),
         .body = .{ .statements = statements },
     };
 }
@@ -133,42 +148,26 @@ fn expectStepBody(statements: []const Stmt, expected_source: [:0]const u8) !void
     try helpers.expectRenderedNamed(&func, "step", .public, expected_source);
 }
 
-const cond_id = dsl.ident("cond");
-const alt_cond = dsl.ident("other");
-const lhs_id = dsl.ident("left");
-const rhs_id = dsl.ident("right");
-const items_id = dsl.ident("items");
-const idx_id = dsl.ident("index");
-const limit_id = dsl.ident("limit");
-const val_id = dsl.ident("value");
-const maybe_id = dsl.ident("maybe");
-const res_id = dsl.ident("result");
-const flag_id = dsl.ident("flag");
-const acc_id = dsl.ident("acc");
-const step_rhs = dsl.ident("rhs");
-const tag_id = dsl.ident("tag");
-const opt_id = dsl.ident("opt");
-const fall_id = dsl.ident("fall");
-const alt_id = dsl.ident("alt");
-const mask_id = dsl.ident("mask");
-const sel_id = dsl.ident("sel");
-const short_val = dsl.ident("val");
-const zero = dsl.zero;
-const one = dsl.one;
-const two = dsl.two;
-const three = dsl.intLit("3");
-const eight = dsl.eight;
-const step_call = dsl.callExpr(dsl.ident("step"), &.{});
-const done_call = dsl.callExpr(dsl.ident("done"), &.{});
-const alt_call = dsl.callExpr(dsl.ident("fallback"), &.{});
+const cond_id = Expr.ident("cond");
+const alt_cond = Expr.ident("other");
+const lhs_id = Expr.ident("left");
+const rhs_id = Expr.ident("right");
+const items_id = Expr.ident("items");
+const idx_id = Expr.ident("index");
+const val_id = Expr.ident("value");
+const flag_id = Expr.ident("flag");
+const acc_id = Expr.ident("acc");
+const zero = Expr.int(0);
+const one = Expr.int(1);
+const two = Expr.int(2);
+const step_call = dsl.callExpr(Expr.ident("step"), &.{});
+const done_call = dsl.callExpr(Expr.ident("done"), &.{});
+const alt_call = dsl.callExpr(Expr.ident("fallback"), &.{});
 
 const step_block: Block = .{ .statements = &.{.{ .expression = step_call }} };
 const step_body: Body = .{ .block = step_block };
 const alt_body: Body = .{ .block = .{ .statements = &.{.{ .expression = alt_call }} } };
-const done_body: Body = .{ .block = .{ .statements = &.{.{ .expression = done_call }} } };
 const step_expr = exprBody(step_call);
-const alt_expr = exprBody(alt_call);
-const noop_stmt: Stmt = .{ .expression = done_call };
 const items_input = [_]ControlFlow.ForInput{.{ .expression = items_id }};
 const item_cap = [_]ControlFlow.Capture{cap("item", false)};
 const index_cap = [_]ControlFlow.Capture{cap("index", false)};
@@ -187,16 +186,20 @@ test "block termination selects exact semicolon and inline variants for 0..3 sta
 
     const cases = [_]struct { Stmt, bool, []const u8 }{
         .{ .{ .expression = step_call }, true, "step();" },
-        .{ dsl.blockStmt(step_block), false, "{ step(); }" },
+        .{ .{ .expression = .{ .block = &step_block } }, false, "{ step(); }" },
         .{ ifStmt(cond_id, step_body, null), false, "if (cond) { step(); }" },
         .{ ifStmt(cond_id, step_expr, null), true, "if (cond) step();" },
         .{ ifStmt(cond_id, step_expr, alt_body), false, "if (cond) step() else { fallback(); }" },
-        .{ ifStmt(cond_id, step_body, alt_expr), true, "if (cond) { step(); } else fallback();" },
+        .{
+            ifStmt(cond_id, step_body, exprBody(alt_call)),
+            true,
+            "if (cond) { step(); } else fallback();",
+        },
         .{ itemsFor(step_body, null), false, "for (items) |item| { step(); }" },
         .{ itemsFor(step_expr, null), true, "for (items) |item| step();" },
         .{ whileStmt(cond_id, step_body, null), false, "while (cond) { step(); }" },
         .{
-            whileStmt(cond_id, step_body, alt_expr),
+            whileStmt(cond_id, step_body, exprBody(alt_call)),
             true,
             "while (cond) { step(); } else fallback();",
         },
@@ -207,7 +210,7 @@ test "block termination selects exact semicolon and inline variants for 0..3 sta
         for (1..4) |count| {
             errdefer std.debug.print("block term ({d}): {s}\n", .{ count, case[2] });
             var statements: [3]Stmt = undefined;
-            for (0..count - 1) |pos| statements[pos] = noop_stmt;
+            for (0..count - 1) |pos| statements[pos] = .{ .expression = done_call };
             statements[count - 1] = case[0];
 
             var owned = try emitFunc(alloc, statements[0..count]);
@@ -237,7 +240,7 @@ test "if statements verify exact compact, full, capture, and else-if AST layouts
         var owned = try expectSingle(
             alloc,
             .{ .@"if" = &.{
-                .condition = ref(maybe_id),
+                .condition = Expr.identPtr("maybe"),
                 .payload_capture = cap("value", true),
                 .then_body = stmtBody(setStmt(dsl.deref(val_id), one)),
             } },
@@ -260,7 +263,7 @@ test "if statements verify exact compact, full, capture, and else-if AST layouts
         var owned = try expectSingle(
             alloc,
             .{ .@"if" = &.{
-                .condition = ref(res_id),
+                .condition = Expr.identPtr("result"),
                 .payload_capture = cap("value", false),
                 .then_body = stmtBody(setStmt(lhs_id, val_id)),
                 .else_branch = .{ .capture = "err", .body = stmtBody(setStmt(lhs_id, zero)) },
@@ -275,6 +278,7 @@ test "if statements verify exact compact, full, capture, and else-if AST layouts
         try testing.expectEqual(Token.Tag.keyword_else, owned.tree.tokenTag(full.else_token));
     }
 
+    const done_body: Body = .{ .block = .{ .statements = &.{.{ .expression = done_call }} } };
     const else_ret = comptime stmtBody(ifStmt(
         alt_cond,
         stmtBody(dsl.retStmt(one)),
@@ -292,7 +296,7 @@ test "if statements verify exact compact, full, capture, and else-if AST layouts
             "if (cond) return 0 else if (other) return 1 else return 2;",
         },
         .{
-            ifStmt(cond_id, stmtBody(dsl.blockStmt(step_block)), alt_body),
+            ifStmt(cond_id, stmtBody(.{ .expression = .{ .block = &step_block } }), alt_body),
             .block_two,
             "if (cond) { step(); } else { fallback(); }",
         },
@@ -307,7 +311,7 @@ test "if statements verify exact compact, full, capture, and else-if AST layouts
 
 test "value if expressions group safely across operators, suffixes, nesting, and TypeExpr slots" {
     const captured_if = comptime Expr{ .@"if" = ref(ControlFlow.IfExpression{
-        .condition = ref(res_id),
+        .condition = Expr.identPtr("result"),
         .payload_capture = cap("value", true),
         .then_expression = ref(dsl.deref(val_id)),
         .else_capture = "err",
@@ -338,7 +342,7 @@ test "value if expressions group safely across operators, suffixes, nesting, and
         .{ dsl.callExpr(simple_if, &.{zero}), "(if (cond) left else right)(0)" },
         .{ dsl.optType(simple_if), "?(if (cond) left else right)" },
         .{ dsl.singlePtr(simple_if, false), "*(if (cond) left else right)" },
-        .{ dsl.arrType(eight, simple_if, null), "[8](if (cond) left else right)" },
+        .{ dsl.arrType(Expr.int(8), simple_if, null), "[8](if (cond) left else right)" },
         .{ dsl.grouped(simple_if), "(if (cond) left else right)" },
     });
 
@@ -365,15 +369,19 @@ test "value if expressions group safely across operators, suffixes, nesting, and
 test "conditional assignment targets group across all statement and loop positions" {
     const alloc = testing.allocator;
     const flag_if = comptime ifExpr(flag_id, one, two);
-    const chain_if = comptime ifExpr(cond_id, lhs_id, ifExpr(alt_cond, rhs_id, dsl.ident("third")));
+    const chain_if = comptime ifExpr(
+        cond_id,
+        lhs_id,
+        ifExpr(alt_cond, rhs_id, Expr.ident("third")),
+    );
     const capture_if = comptime Expr{ .@"if" = ref(ControlFlow.IfExpression{
-        .condition = ref(res_id),
+        .condition = Expr.identPtr("result"),
         .payload_capture = cap("val", false),
-        .then_expression = ref(short_val),
+        .then_expression = Expr.identPtr("val"),
         .else_capture = "err",
         .else_expression = ref(rhs_id),
     }) };
-    const cond_set = comptime setStmt(simple_if, eight);
+    const cond_set = comptime setStmt(simple_if, Expr.int(8));
     const cond_body = comptime stmtBody(cond_set);
     const cond_alt = comptime stmtBody(setStmt(simple_if, two));
     const cond_cont: ControlFlow.ContinueExpression = .{ .assignment = cond_set.assignment };
@@ -385,45 +393,34 @@ test "conditional assignment targets group across all statement and loop positio
     const stp = "{ step(); } else ";
     const alt_tgt = " else (if (cond) left else right) = 2;";
 
-    const cases = [_]struct { Stmt, Ast.Node.Tag, []const u8 }{
-        .{ cond_set, .assign, tgt ++ ";" },
-        .{ ifStmt(alt_cond, cond_body, null), .if_simple, "if (other) " ++ tgt ++ ";" },
-        .{ ifStmt(alt_cond, cond_body, alt_body), .@"if", "if (other) " ++ tgt ++ els },
-        .{ ifStmt(alt_cond, step_body, cond_body), .@"if", "if (other) " ++ stp ++ tgt ++ ";" },
-        .{ ifStmt(alt_cond, cond_body, cond_alt), .@"if", "if (other) " ++ tgt ++ alt_tgt },
-        .{ itemsFor(cond_body, null), .for_simple, "for (items) |item| " ++ tgt ++ ";" },
-        .{ itemsFor(cond_body, alt_body), .@"for", "for (items) |item| " ++ tgt ++ els },
-        .{ itemsFor(step_body, cond_body), .@"for", "for (items) |item| " ++ stp ++ tgt ++ ";" },
-        .{ whileStmt(alt_cond, cond_body, null), .while_simple, "while (other) " ++ tgt ++ ";" },
-        .{ whileStmt(alt_cond, cond_body, alt_body), .@"while", "while (other) " ++ tgt ++ els },
-        .{
-            whileStmt(alt_cond, step_body, cond_body),
-            .@"while",
-            "while (other) " ++ stp ++ tgt ++ ";",
-        },
-        .{
-            whileCont(alt_cond, &cond_cont, step_body),
-            .while_cont,
-            "while (other) : (" ++ tgt ++ ") { step(); }",
-        },
-        .{
-            setStmt(chain_if, eight),
-            .assign,
-            "(if (cond) left else if (other) right else third) = 8;",
-        },
-        .{ setStmt(capture_if, eight), .assign, "(if (result) |val| val else |err| right) = 8;" },
-        .{ setStmt(lhs_id, flag_if), .assign, "left = if (flag) 1 else 2;" },
-        .{
-            whileCont(alt_cond, &rhs_cont, step_body),
-            .while_cont,
-            "while (other) : (index = if (flag) 1 else 2) { step(); }",
-        },
-    };
-    for (cases) |case| {
-        errdefer std.debug.print("cond assign: {s}\n", .{case[2]});
-        var owned = try expectSingle(alloc, case[0], case[1], case[2]);
-        owned.deinit(alloc);
-    }
+    const check = struct {
+        fn run(stmt: Stmt, tag: Ast.Node.Tag, want: []const u8) !void {
+            errdefer std.debug.print("cond assign: {s}\n", .{want});
+            var owned = try expectSingle(testing.allocator, stmt, tag, want);
+            owned.deinit(testing.allocator);
+        }
+    }.run;
+    try check(cond_set, .assign, tgt ++ ";");
+    try check(ifStmt(alt_cond, cond_body, null), .if_simple, "if (other) " ++ tgt ++ ";");
+    try check(ifStmt(alt_cond, cond_body, alt_body), .@"if", "if (other) " ++ tgt ++ els);
+    try check(ifStmt(alt_cond, step_body, cond_body), .@"if", "if (other) " ++ stp ++ tgt ++ ";");
+    try check(ifStmt(alt_cond, cond_body, cond_alt), .@"if", "if (other) " ++ tgt ++ alt_tgt);
+    try check(itemsFor(cond_body, null), .for_simple, "for (items) |item| " ++ tgt ++ ";");
+    try check(itemsFor(cond_body, alt_body), .@"for", "for (items) |item| " ++ tgt ++ els);
+    try check(itemsFor(step_body, cond_body), .@"for", "for (items) |item| " ++ stp ++ tgt ++ ";");
+    try check(whileStmt(alt_cond, cond_body, null), .while_simple, "while (other) " ++ tgt ++ ";");
+    try check(whileStmt(alt_cond, cond_body, alt_body), .@"while", "while (other) " ++ tgt ++ els);
+    try check(whileStmt(alt_cond, step_body, cond_body), .@"while", "while (other) " ++
+        stp ++ tgt ++ ";");
+    try check(whileCont(alt_cond, &cond_cont, step_body), .while_cont, "while (other) : (" ++
+        tgt ++ ") { step(); }");
+    try check(setStmt(chain_if, Expr.int(8)), .assign, "(if (cond) left else if (other) " ++
+        "right else third) = 8;");
+    try check(setStmt(capture_if, Expr.int(8)), .assign, "(if (result) |val| val else |err| " ++
+        "right) = 8;");
+    try check(setStmt(lhs_id, flag_if), .assign, "left = if (flag) 1 else 2;");
+    try check(whileCont(alt_cond, &rhs_cont, step_body), .while_cont, "while (other) : " ++
+        "(index = if (flag) 1 else 2) { step(); }");
 
     var both_cond = try expectSingle(
         alloc,
@@ -440,14 +437,14 @@ test "conditional assignment targets group across all statement and loop positio
 test "for and inline for verify compact, multi-input, range, pointer capture, and else layouts" {
     const alloc = testing.allocator;
     const inner_for = comptime forStmt(
-        &.{ .{ .expression = items_id }, rangeInput(zero, limit_id) },
+        &.{ .{ .expression = items_id }, rangeInput(zero, Expr.ident("limit")) },
         &.{ cap("inner", false), cap("pos", false) },
         step_body,
         null,
     );
     const inline_rng: Stmt = .{ .@"for" = &.{
         .is_inline = true,
-        .inputs = &.{rangeInput(zero, eight)},
+        .inputs = &.{rangeInput(zero, Expr.int(8))},
         .captures = &index_cap,
         .body = step_body,
     } };
@@ -461,87 +458,46 @@ test "for and inline for verify compact, multi-input, range, pointer capture, an
         .is_inline = true,
         .inputs = &.{
             .{ .expression = items_id },
-            .{ .expression = dsl.ident("extra") },
-            rangeInput(zero, dsl.ident("third")),
+            .{ .expression = Expr.ident("extra") },
+            rangeInput(zero, Expr.ident("third")),
         },
         .captures = &.{ cap("first", false), cap("second", true), cap("index", false) },
         .body = blockBody(&.{inner_for}),
-        .else_body = alt_expr,
+        .else_body = exprBody(alt_call),
     } };
-    const ForCase = struct {
-        stmt: Stmt,
-        tag: Ast.Node.Tag,
-        inputs_len: u31,
-        expected: []const u8,
-        is_inline: bool = false,
-        has_else: bool = false,
-        range_idx: ?usize = null,
-        open_range: bool = false,
-        semi_block: bool = false,
-    };
+    // flags: bit0=is_inline, bit1=has_else, bit2=open_range, bit3=semi_block
+    const ForCase = struct { Stmt, Ast.Node.Tag, u31, u8, ?usize, []const u8 };
     const cases = [_]ForCase{
-        .{
-            .stmt = itemsFor(step_body, null),
-            .tag = .for_simple,
-            .inputs_len = 1,
-            .expected = "for (items) |item| { step(); }",
-        },
-        .{
-            .stmt = inline_rng,
-            .tag = .for_simple,
-            .is_inline = true,
-            .inputs_len = 1,
-            .range_idx = 0,
-            .expected = "inline for (0..8) |index| { step(); }",
-        },
-        .{
-            .stmt = open_ptr,
-            .tag = .@"for",
-            .inputs_len = 2,
-            .range_idx = 1,
-            .open_range = true,
-            .expected = "for (items, 0..) |*item, index| { step(); }",
-        },
-        .{
-            .stmt = itemsFor(step_body, alt_body),
-            .tag = .@"for",
-            .inputs_len = 1,
-            .has_else = true,
-            .expected = "for (items) |item| { step(); } else { fallback(); }",
-        },
-        .{
-            .stmt = multi_nested,
-            .tag = .@"for",
-            .is_inline = true,
-            .inputs_len = 3,
-            .has_else = true,
-            .range_idx = 2,
-            .semi_block = true,
-            .expected = "inline for (items, extra, 0..third) |first, *second, index| { " ++
-                "for (items, 0..limit) |inner, pos| { step(); } } else fallback();",
-        },
+        .{ itemsFor(step_body, null), .for_simple, 1, 0, null, "for (items) |item| { step(); }" },
+        .{ inline_rng, .for_simple, 1, 1, 0, "inline for (0..8) |index| { step(); }" },
+        .{ open_ptr, .@"for", 2, 4, 1, "for (items, 0..) |*item, index| { step(); }" },
+        .{ itemsFor(step_body, alt_body), .@"for", 1, 2, null, "for (items) |item| { step(); } " ++
+            "else { fallback(); }" },
+        .{ multi_nested, .@"for", 3, 11, 2, "inline for (items, extra, 0..third) |first, " ++
+            "*second, index| { for (items, 0..limit) |inner, pos| { step(); } } else fallback();" },
     };
     for (cases) |case| {
-        errdefer std.debug.print("for case: {s}\n", .{case.expected});
-        var owned = try expectSingle(alloc, case.stmt, case.tag, case.expected);
+        const stmt, const tag, const in_len, const flags, const rng, const want = case;
+        errdefer std.debug.print("for case: {s}\n", .{want});
+        var owned = try expectSingle(alloc, stmt, tag, want);
         defer owned.deinit(alloc);
         const loop_node = firstStatement(&owned.tree);
         const full = owned.tree.fullFor(loop_node).?;
-        try testing.expectEqual(case.is_inline, full.inline_token != null);
-        try testing.expectEqual(@as(usize, case.inputs_len), full.ast.inputs.len);
-        try testing.expectEqual(case.has_else, full.ast.else_expr != .none);
-        if (case.tag == .@"for") {
+        try testing.expectEqual(flags & 1 != 0, full.inline_token != null);
+        try testing.expectEqual(@as(usize, in_len), full.ast.inputs.len);
+        try testing.expectEqual(flags & 2 != 0, full.ast.else_expr != .none);
+        if (tag == .@"for") {
             _, const header = owned.tree.nodeData(loop_node).@"for";
-            try testing.expectEqual(case.inputs_len, header.inputs);
-            try testing.expectEqual(case.has_else, header.has_else);
+            try testing.expectEqual(in_len, header.inputs);
+            try testing.expectEqual(flags & 2 != 0, header.has_else);
         }
-        if (case.range_idx) |pos| {
+        if (rng) |pos| {
             const range_node = full.ast.inputs[pos];
             try testing.expectEqual(Ast.Node.Tag.for_range, owned.tree.nodeTag(range_node));
             _, const opt_end = owned.tree.nodeData(range_node).node_and_opt_node;
-            try testing.expectEqual(case.open_range, opt_end == .none);
+            try testing.expectEqual(flags & 4 != 0, opt_end == .none);
         }
-        const block_tag: Ast.Node.Tag = if (case.semi_block) .block_two_semicolon else .block_two;
+        const block_tag: Ast.Node.Tag = if (flags & 8 != 0) .block_two_semicolon else .block_two;
         try testing.expectEqual(block_tag, owned.tree.nodeTag(bodyNode(&owned.tree)));
     }
 }
@@ -549,12 +505,12 @@ test "for and inline for verify compact, multi-input, range, pointer capture, an
 test "for range upper bounds group dot-leading expressions to avoid ellipsis collisions" {
     const alloc = testing.allocator;
     const dot_field = comptime dsl.field(
-        dsl.structInit(null, &.{.{ .name = "limit", .value = eight }}, false),
+        dsl.structInit(null, &.{.{ .name = "limit", .value = Expr.int(8) }}, false),
         "limit",
     );
-    const dot_arr = comptime dsl.arrayInit(null, &.{ one, eight }, false);
+    const dot_arr = comptime dsl.arrayInit(null, &.{ one, Expr.int(8) }, false);
     const cases = [_]struct { Expr, []const u8 }{
-        .{ dsl.enumLit("limit"), "for (0..(.limit)) |index| { step(); }" },
+        .{ Expr.tag("limit"), "for (0..(.limit)) |index| { step(); }" },
         .{ dot_field, "for (0..(.{ .limit = 8 }.limit)) |index| { step(); }" },
         .{ dsl.index(dot_arr, one), "for (0..(.{ 1, 8 }[1])) |index| { step(); }" },
         .{
@@ -576,93 +532,61 @@ test "for range upper bounds group dot-leading expressions to avoid ellipsis col
 }
 
 test "while and inline while verify simple, continue, capture, and else AST layouts" {
-    const alloc = testing.allocator;
-    const next_call = comptime dsl.callExpr(dsl.field(dsl.ident("iter"), "next"), &.{});
+    const next_call = comptime dsl.callExpr(dsl.field(Expr.ident("iter"), "next"), &.{});
     const done_cont: ControlFlow.ContinueExpression = .{ .expression = done_call };
-    const idx_lt_lim = comptime bin(.less_than, idx_id, limit_id);
+    const idx_lt_lim = comptime bin(.less_than, idx_id, Expr.ident("limit"));
 
-    const WhileCase = struct {
-        stmt: Stmt,
-        tag: Ast.Node.Tag,
-        expected: []const u8,
-        is_inline: bool = false,
-        has_cont: bool = false,
-        has_else: bool = false,
-        payload_ptr: bool = false,
-        err_name: ?[]const u8 = null,
-    };
-    const cases = [_]WhileCase{
-        .{
-            .stmt = .{ .@"while" = &.{
-                .condition = ref(next_call),
-                .payload_capture = cap("item", false),
-                .body = step_body,
-            } },
-            .tag = .while_simple,
-            .expected = "while (iter.next()) |item| { step(); }",
-        },
-        .{
-            .stmt = whileCont(idx_lt_lim, &index_step, step_body),
-            .tag = .while_cont,
-            .has_cont = true,
-            .expected = "while (index < limit) : (index = index + 1) { step(); }",
-        },
-        .{
-            .stmt = .{ .@"while" = &.{
-                .is_inline = true,
-                .condition = ref(cond_id),
-                .continue_expression = &done_cont,
-                .body = step_body,
-            } },
-            .tag = .while_cont,
-            .is_inline = true,
-            .has_cont = true,
-            .expected = "inline while (cond) : (done()) { step(); }",
-        },
-        .{
-            .stmt = .{ .@"while" = &.{
-                .condition = ref(res_id),
-                .payload_capture = cap("item", true),
-                .body = step_body,
-                .else_branch = .{ .capture = "err", .body = alt_body },
-            } },
-            .tag = .@"while",
-            .has_else = true,
-            .payload_ptr = true,
-            .err_name = "err",
-            .expected = "while (result) |*item| { step(); } else |err| { fallback(); }",
-        },
-        .{
-            .stmt = .{ .@"while" = &.{
-                .is_inline = true,
-                .condition = ref(idx_lt_lim),
-                .continue_expression = &index_step,
-                .body = step_expr,
-                .else_branch = .{ .body = alt_expr },
-            } },
-            .tag = .@"while",
-            .is_inline = true,
-            .has_cont = true,
-            .has_else = true,
-            .expected = "inline while (index < limit) : (index = index + 1) " ++
-                "step() else fallback();",
-        },
-    };
-    for (cases) |case| {
-        errdefer std.debug.print("while case: {s}\n", .{case.expected});
-        var owned = try expectSingle(alloc, case.stmt, case.tag, case.expected);
-        defer owned.deinit(alloc);
-        const full = owned.tree.fullWhile(firstStatement(&owned.tree)).?;
-        try testing.expectEqual(case.is_inline, full.inline_token != null);
-        try testing.expectEqual(case.has_cont, full.ast.cont_expr != .none);
-        try testing.expectEqual(case.has_else, full.ast.else_expr != .none);
-        if (case.payload_ptr) {
-            try testing.expectEqual(Token.Tag.asterisk, owned.tree.tokenTag(full.payload_token.?));
+    // bits: 1=is_inline, 2=has_cont, 4=has_else, 8=payload_ptr
+    const check = struct {
+        fn run(
+            stmt: Stmt,
+            tag: Ast.Node.Tag,
+            bits: u8,
+            err_name: ?[]const u8,
+            want: []const u8,
+        ) !void {
+            errdefer std.debug.print("while case: {s}\n", .{want});
+            var owned = try expectSingle(testing.allocator, stmt, tag, want);
+            defer owned.deinit(testing.allocator);
+            const full = owned.tree.fullWhile(firstStatement(&owned.tree)).?;
+            try testing.expectEqual(bits & 1 != 0, full.inline_token != null);
+            try testing.expectEqual(bits & 2 != 0, full.ast.cont_expr != .none);
+            try testing.expectEqual(bits & 4 != 0, full.ast.else_expr != .none);
+            if (bits & 8 != 0) {
+                const tok = owned.tree.tokenTag(full.payload_token.?);
+                try testing.expectEqual(Token.Tag.asterisk, tok);
+            }
+            if (err_name) |name|
+                try testing.expectEqualStrings(name, owned.tree.tokenSlice(full.error_token.?));
         }
-        if (case.err_name) |name| {
-            try testing.expectEqualStrings(name, owned.tree.tokenSlice(full.error_token.?));
-        }
-    }
+    }.run;
+    try check(.{ .@"while" = &.{
+        .condition = ref(next_call),
+        .payload_capture = cap("item", false),
+        .body = step_body,
+    } }, .while_simple, 0, null, "while (iter.next()) |item| { step(); }");
+    try check(whileCont(idx_lt_lim, &index_step, step_body), .while_cont, 2, null, "while " ++
+        "(index < limit) : (index = index + 1) { step(); }");
+    try check(.{ .@"while" = &.{
+        .is_inline = true,
+        .condition = ref(cond_id),
+        .continue_expression = &done_cont,
+        .body = step_body,
+    } }, .while_cont, 3, null, "inline while (cond) : (done()) { step(); }");
+    try check(.{ .@"while" = &.{
+        .condition = Expr.identPtr("result"),
+        .payload_capture = cap("item", true),
+        .body = step_body,
+        .else_branch = .{ .capture = "err", .body = alt_body },
+    } }, .@"while", 12, "err", "while (result) |*item| { step(); } else |err| { fallback(); }");
+    try check(.{ .@"while" = &.{
+        .is_inline = true,
+        .condition = ref(idx_lt_lim),
+        .continue_expression = &index_step,
+        .body = step_expr,
+        .else_branch = .{ .body = exprBody(alt_call) },
+    } }, .@"while", 7, null, "inline while (index < limit) : (index = index + 1) " ++
+        "step() else fallback();");
 }
 
 test "break, continue, and nested control flow verify exact AST layouts" {
@@ -766,7 +690,7 @@ test "all 17 compound assignment operators, conditional targets, and while conti
         );
         defer alloc.free(expected);
         const stmt: Stmt = .{
-            .assignment = .{ .operator = entry[0], .target = acc_id, .value = step_rhs },
+            .assignment = .{ .operator = entry[0], .target = acc_id, .value = Expr.ident("rhs") },
         };
         const func = stepFunc(&.{stmt});
         var owned = try helpers.emitOwnedDeclaration(alloc, &func, "step", .public);
@@ -775,13 +699,13 @@ test "all 17 compound assignment operators, conditional targets, and while conti
         try testing.expect(helpers.hasNodeTag(&owned.tree, entry[1]));
     }
 
-    const cond_if = comptime ifExpr(flag_id, dsl.deref(acc_id), dsl.deref(step_rhs));
+    const cond_if = comptime ifExpr(flag_id, dsl.deref(acc_id), dsl.deref(Expr.ident("rhs")));
     const cont_sub: ControlFlow.ContinueExpression = .{
         .assignment = .{ .operator = .sub, .target = acc_id, .value = one },
     };
     try expectStepBody(
         &.{
-            dsl.assignStmt(.add_wrap, cond_if, one),
+            opAssign(.add_wrap, cond_if, one),
             whileCont(bin(.greater_than, acc_id, zero), &cont_sub, .{ .block = .{} }),
         },
         "pub fn step(acc: u32, rhs: u32) void { (if (flag) acc.* else rhs.*) +%= 1; " ++
@@ -791,7 +715,7 @@ test "all 17 compound assignment operators, conditional targets, and while conti
 
 test "comptime expressions, statements, comptime var, and rejection rules" {
     const alloc = testing.allocator;
-    const sum_expr = comptime bin(.add, acc_id, step_rhs);
+    const sum_expr = comptime bin(.add, acc_id, Expr.ident("rhs"));
     const comp_lhs = comptime Expr{ .@"comptime" = ref(acc_id) };
 
     try expectStepBody(
@@ -806,9 +730,9 @@ test "comptime expressions, statements, comptime var, and rejection rules" {
                 .type_expression = Expr.identPtr("usize"),
                 .value = Expr.intPtr(0),
             } },
-            .{ .@"comptime" = stmtBody(dsl.assignStmt(.add, dsl.ident("slot"), one)) },
+            .{ .@"comptime" = stmtBody(opAssign(.add, Expr.ident("slot"), one)) },
             dsl.constDecl("first", null, .{ .@"comptime" = ref(sum_expr) }),
-            dsl.constDecl("second", null, bin(.add, comp_lhs, step_rhs)),
+            dsl.constDecl("second", null, bin(.add, comp_lhs, Expr.ident("rhs"))),
             setStmt(dsl.deref(comp_lhs), one),
         },
         "pub fn step(acc: u32, rhs: u32) void { comptime { @compileLog(1); } " ++
@@ -837,13 +761,11 @@ test "comptime expressions, statements, comptime var, and rejection rules" {
         } },
     });
 
-    var raw_context = try AstContext.init(alloc);
-    defer raw_context.deinit(alloc);
-    try testing.expectError(
+    try helpers.expectChildRejected(
+        .node,
+        bad_local_fn.body.statements[0].declaration,
         error.InvalidComptimeDeclaration,
-        raw_context.emitChild(alloc, .node, bad_local_fn.body.statements[0].declaration),
     );
-    try helpers.expectUntouchedContext(&raw_context);
     try testing.expectError(
         error.InvalidComptimeDeclaration,
         Validation.validate(alloc, .{ .function = &bad_local_fn }, .{}, null),
@@ -853,7 +775,7 @@ test "comptime expressions, statements, comptime var, and rejection rules" {
 test "labeled blocks, loops, block expressions, and jump forms" {
     const blk_expr = comptime Expr{ .block = ref(Block{
         .label = "val_blk",
-        .statements = &.{breakStmt("val_blk", bin(.add_wrap, acc_id, step_rhs))},
+        .statements = &.{breakStmt("val_blk", bin(.add_wrap, acc_id, Expr.ident("rhs")))},
     }) };
     const plain_expr = comptime Expr{ .block = ref(Block{
         .statements = &.{.{ .expression = one }},
@@ -867,7 +789,7 @@ test "labeled blocks, loops, block expressions, and jump forms" {
             .{ .@"for" = &.{
                 .label = "outer_for",
                 .is_inline = true,
-                .inputs = &.{rangeInput(zero, dsl.four)},
+                .inputs = &.{rangeInput(zero, Expr.int(4))},
                 .captures = &.{cap("lane", false)},
                 .body = blockBody(&.{ifStmt(flag_id, stmtBody(contStmt("outer_for", null)), null)}),
             } },
@@ -888,32 +810,32 @@ test "labeled blocks, loops, block expressions, and jump forms" {
 }
 
 test "switch expressions, statements, ranges, inline prongs, unreachable, and validation" {
-    const alloc = testing.allocator;
+    const tag_ptr = Expr.identPtr("tag");
     const labeled_switch: ControlFlow.Switch = comptime .{
         .label = "dispatch",
-        .condition = ref(tag_id),
+        .condition = tag_ptr,
         .prongs = &.{
             prong(&.{
-                .{ .range = .{ .start = dsl.enumLit("alpha"), .end = dsl.enumLit("beta") } },
-                .{ .expression = dsl.enumLit("delta") },
-            }, stmtBody(contStmt("dispatch", dsl.enumLit("gamma")))),
+                .{ .range = .{ .start = Expr.tag("alpha"), .end = Expr.tag("beta") } },
+                .{ .expression = Expr.tag("delta") },
+            }, stmtBody(contStmt("dispatch", Expr.tag("gamma")))),
             .{
                 .is_inline = true,
-                .items = &.{.{ .expression = dsl.enumLit("gamma") }},
+                .items = &.{.{ .expression = Expr.tag("gamma") }},
                 .capture = cap("item", true),
-                .body = exprBody(three),
+                .body = exprBody(Expr.int(3)),
             },
             .{ .is_inline = true, .items = null, .body = exprBody(one) },
         },
     };
     const empty_switch: ControlFlow.Switch = comptime .{
-        .condition = ref(tag_id),
+        .condition = tag_ptr,
         .prongs = &.{},
         .trailing_comma = true,
     };
-    const inc_acc = comptime stmtBody(dsl.assignStmt(.add, acc_id, one));
+    const inc_acc = comptime stmtBody(opAssign(.add, acc_id, one));
     const no_comma_switch: ControlFlow.Switch = comptime .{
-        .condition = ref(tag_id),
+        .condition = tag_ptr,
         .prongs = &.{
             prong(&.{.{ .expression = one }}, inc_acc),
             prong(null, blockBody(&.{.{ .expression = two }})),
@@ -924,8 +846,8 @@ test "switch expressions, statements, ranges, inline prongs, unreachable, and va
     try expectStepBody(
         &.{
             dsl.constDecl("res", null, .{ .@"switch" = &labeled_switch }),
-            dsl.switchStmt(empty_switch),
-            dsl.switchStmt(no_comma_switch),
+            switchStmt(empty_switch),
+            switchStmt(no_comma_switch),
         },
         "pub fn step(acc: u32, rhs: u32) void { const res = dispatch: switch (tag) { " ++
             ".alpha ... .beta, .delta => continue :dispatch .gamma, " ++
@@ -933,16 +855,16 @@ test "switch expressions, statements, ranges, inline prongs, unreachable, and va
             "switch (tag) { 1 => acc += 1, else => { 2; } } }",
     );
 
-    const guard_if = comptime ifExpr(dsl.ident("ready"), val_id, .unreachable_literal);
+    const guard_if = comptime ifExpr(Expr.ident("ready"), val_id, .unreachable_literal);
     const dispatch_fn: FnDecl = .{
         .parameters = &.{
-            dsl.param("ready", dsl.bool_ty),
-            dsl.param("code", dsl.u8_ty),
-            dsl.param("value", dsl.u32_ty),
+            dsl.param("ready", Expr.ident("bool")),
+            dsl.param("code", Expr.ident("u8")),
+            dsl.param("value", Expr.ident("u32")),
         },
-        .return_type = dsl.u32_ty,
-        .body = .{ .statements = &.{dsl.switchStmt(.{
-            .condition = ref(dsl.ident("code")),
+        .return_type = Expr.ident("u32"),
+        .body = .{ .statements = &.{switchStmt(.{
+            .condition = Expr.identPtr("code"),
             .prongs = &.{
                 prong(&.{.{ .expression = zero }}, stmtBody(dsl.retStmt(guard_if))),
                 prong(null, exprBody(.unreachable_literal)),
@@ -958,22 +880,16 @@ test "switch expressions, statements, ranges, inline prongs, unreachable, and va
     );
 
     const empty_prong: ControlFlow.Switch = .{
-        .condition = ref(tag_id),
+        .condition = tag_ptr,
         .prongs = &.{prong(&.{}, exprBody(one))},
     };
     const bad_decl = dsl.constDecl("bad", null, one);
     const decl_prong: ControlFlow.Switch = .{
-        .condition = ref(tag_id),
+        .condition = tag_ptr,
         .prongs = &.{prong(null, .{ .statement = &bad_decl })},
     };
-    var context = try AstContext.init(alloc);
-    defer context.deinit(alloc);
-    try testing.expectError(error.InvalidSwitchProng, context.emitChild(alloc, .node, empty_prong));
-    try testing.expectError(
-        error.InvalidBranchStatement,
-        context.emitChild(alloc, .node, decl_prong),
-    );
-    try helpers.expectUntouchedContext(&context);
+    try helpers.expectChildRejected(.node, empty_prong, error.InvalidSwitchProng);
+    try helpers.expectChildRejected(.node, decl_prong, error.InvalidBranchStatement);
 
     const empty_switch_expr: Expr = .{ .@"switch" = &empty_prong };
     try helpers.expectValidationRejected(
@@ -986,13 +902,17 @@ test "switch expressions, statements, ranges, inline prongs, unreachable, and va
 
 test "orelse, catch grammar-boundary matrix, defer, and errdefer" {
     const alloc = testing.allocator;
+    const opt_id = Expr.ident("opt");
+    const fall_id = Expr.ident("fall");
+    const alt_id = Expr.ident("alt");
+    const mask_id = Expr.ident("mask");
     const or_chain = comptime bin(.@"orelse", opt_id, fall_id);
     const ret_zero = comptime Expr{ .@"return" = ref(zero) };
-    const ret_err = comptime Expr{ .@"return" = ref(dsl.ident("err")) };
+    const ret_err = comptime Expr{ .@"return" = Expr.identPtr("err") };
     const brk_expr = comptime Expr{
         .@"break" = ref(Block.Jump{ .label = "blk", .value = zero }),
     };
-    const dot_or = comptime bin(.@"orelse", dsl.enumLit("zero"), fall_id);
+    const dot_or = comptime bin(.@"orelse", Expr.tag("zero"), fall_id);
 
     try helpers.expectExprCases(alloc, &.{
         .{ bin(.@"orelse", or_chain, alt_id), "opt orelse fall orelse alt" },
@@ -1010,7 +930,7 @@ test "orelse, catch grammar-boundary matrix, defer, and errdefer" {
             bin(.@"orelse", bin(.@"orelse", opt_id, ret_zero), alt_id),
             "(opt orelse return 0) orelse alt",
         },
-        .{ dsl.slice(dsl.ident("data"), zero, dot_or, null), "data[0..(.zero orelse fall)]" },
+        .{ dsl.slice(Expr.ident("data"), zero, dot_or, null), "data[0..(.zero orelse fall)]" },
         .{ bin(.add, catchExpr(opt_id, "err", fall_id), one), "(opt catch |err| fall) + 1" },
     });
 
@@ -1045,7 +965,9 @@ test "orelse, catch grammar-boundary matrix, defer, and errdefer" {
 }
 
 test "regressions: control-flow binary leaks, statement-leading switch/block, and branch switch" {
-    const ret_alt = comptime Expr{ .@"return" = ref(alt_id) };
+    const maybe_id = Expr.ident("maybe");
+    const short_val = Expr.ident("val");
+    const ret_alt = comptime Expr{ .@"return" = Expr.identPtr("alt") };
     const and_or = comptime bin(.bool_and, flag_id, bin(.@"orelse", maybe_id, ret_alt));
     const eq_catch = comptime bin(.equal_equal, flag_id, catchExpr(maybe_id, "err", ret_alt));
 
@@ -1060,7 +982,7 @@ test "regressions: control-flow binary leaks, statement-leading switch/block, an
 
     const prong_val: Stmt = comptime .{ .expression = short_val };
     const switch_expr = comptime Expr{ .@"switch" = ref(ControlFlow.Switch{
-        .condition = ref(sel_id),
+        .condition = Expr.identPtr("sel"),
         .prongs = &.{prong(null, stmtBody(prong_val))},
     }) };
     const blk_expr = comptime Expr{ .block = ref(Block{
@@ -1074,12 +996,12 @@ test "regressions: control-flow binary leaks, statement-leading switch/block, an
 
     try expectStepBody(
         &.{
-            .{ .expression = comptime dsl.callExpr(switch_expr, &.{dsl.ident("arg")}) },
+            .{ .expression = comptime dsl.callExpr(switch_expr, &.{Expr.ident("arg")}) },
             .{ .expression = switch_field },
             .{ .expression = comptime dsl.field(.{ .block = ref(Block{}) }, "field") },
             .{ .expression = comptime dsl.field(blk_plus, "field") },
             setStmt(comptime dsl.deref(blk_expr), short_val),
-            dsl.assignStmt(.add, switch_expr, one),
+            opAssign(.add, switch_expr, one),
             .{ .expression = .{ .@"comptime" = ref(blk_plus) } },
             .{ .expression = comptime ifExpr(flag_id, short_val, switch_field) },
             .{ .@"defer" = stmtBody(switch_stmt) },
@@ -1142,17 +1064,18 @@ test "compiled control-flow smoke module executes accurately at runtime" {
 }
 
 fn emitControlFlowSweep(alloc: Allocator) !void {
+    const done_body: Body = .{ .block = .{ .statements = &.{.{ .expression = done_call }} } };
     const sweep_statements = [_]Stmt{
         dsl.constDecl("chosen", null, bin(.add, simple_if, one)),
         .{ .@"for" = &.{
             .is_inline = true,
-            .inputs = &.{ .{ .expression = items_id }, rangeInput(zero, eight) },
+            .inputs = &.{ .{ .expression = items_id }, rangeInput(zero, Expr.int(8)) },
             .captures = &.{ cap("item", true), cap("index", false) },
             .body = step_body,
             .else_body = alt_body,
         } },
         .{ .@"while" = &.{
-            .condition = ref(bin(.less_than, idx_id, limit_id)),
+            .condition = ref(bin(.less_than, idx_id, Expr.ident("limit"))),
             .payload_capture = cap("item", false),
             .continue_expression = &index_step,
             .body = blockBody(&.{
@@ -1164,60 +1087,59 @@ fn emitControlFlowSweep(alloc: Allocator) !void {
     try helpers.renderAndFree(alloc, makeFunc(&sweep_statements), "sweep", .public);
 }
 
-fn extendedControlFlowOomScenario(alloc: Allocator) !void {
+fn extendedControlFlowScenario(alloc: Allocator) !void {
     var bld = Builder.init(alloc);
     defer bld.deinit();
 
-    const one_val = try bld.uint(1);
-    const zero_val = try bld.uint(0);
-    const fallback = try bld.binary(.@"orelse", Expr.ident("maybe_seed"), one_val);
+    const fallback = try bld.binary(.@"orelse", Expr.ident("maybe_seed"), 1);
     const guarded = try bld.expr(.@"catch", .{
-        .left = try bld.ident("acc"),
+        .left = Expr.identPtr("acc"),
         .capture = "err",
-        .right = try bld.expr(.@"return", zero_val),
+        .right = try bld.expr(.@"return", Expr.intPtr(0)),
     });
-    const brk_expr = try bld.expr(.@"break", &.{ .label = "step_blk", .value = guarded.* });
-    const blk_val = try bld.expr(.block, &.{
-        .label = "step_blk",
-        .statements = &.{try bld.stmt(.expression, brk_expr.*)},
-    });
-    const range_item: ControlFlow.SwitchCaseItem = .{
-        .range = .{ .start = zero_val.*, .end = one_val.* },
-    };
+    var step_blk = bld.blockBuilder("step_blk");
+    const brk_jump: Block.Jump = .{ .label = "step_blk", .value = guarded.* };
+    try step_blk.append(.{ .expression = .{ .@"break" = &brk_jump } });
+    const blk_val = try bld.expr(.block, &(try step_blk.finish()));
+    const range_item: ControlFlow.SwitchCaseItem = .{ .range = .{ .start = zero, .end = one } };
     const switch_expr = try bld.expr(.@"switch", &.{
         .label = "dispatch",
-        .condition = try bld.ident("opcode"),
+        .condition = Expr.identPtr("opcode"),
         .prongs = &.{
-            prong(&.{range_item}, try bld.body(Stmt{ .expression = blk_val.* })),
-            prong(null, try bld.body(Stmt{ .expression = fallback.* })),
+            prong(&.{range_item}, try bld.body(blk_val)),
+            prong(null, try bld.body(fallback)),
         },
     });
+
+    var fn_body = bld.blockBuilder(null);
+    try fn_body.append(.{ .@"comptime" = .{ .block = .{} } });
+    try fn_body.append(.{ .declaration = .{
+        .name = "slot",
+        .kind = .variable,
+        .is_comptime = true,
+        .type_expression = Expr.identPtr("usize"),
+        .value = Expr.intPtr(0),
+    } });
+    try fn_body.opAssign(.add, Expr.ident("slot"), 1);
+    try fn_body.append(.{ .@"defer" = .{ .block = .{} } });
+    try fn_body.append(.{ .@"errdefer" = .{ .block = .{} } });
+    try fn_body.ret(switch_expr);
+
     const u32_ty = Expr.ident("u32");
     const func = try bld.func(&.{
         try bld.param("opcode", Expr.ident("u8"), .{}),
         try bld.param("maybe_seed", try bld.opt(u32_ty), .{}),
-    }, u32_ty, .{
-        try bld.stmt(.@"comptime", .{ .block = .{} }),
-        try bld.stmt(.declaration, .{
-            .name = "slot",
-            .kind = .variable,
-            .is_comptime = true,
-            .type_expression = Expr.identPtr("usize"),
-            .value = zero_val,
-        }),
-        try bld.stmtOpAssign(.add, Expr.ident("slot"), one_val),
-        try bld.stmt(.@"defer", .{ .block = .{} }),
-        try bld.stmt(.@"errdefer", .{ .block = .{} }),
-        try bld.stmtReturn(switch_expr),
-    }, .{});
-    var context = try AstContext.init(alloc);
-    defer context.deinit(alloc);
-    try context.emitChecked(alloc, func, "run", .public);
-    try helpers.finishAndRender(alloc, &context);
+    }, u32_ty, &fn_body, .{});
+    try helpers.expectRenderedAlloc(alloc, func, "run", .public, "pub fn run(opcode: u8, " ++
+        "maybe_seed: ?u32) u32 { comptime {} comptime var slot: usize = 0; slot += 1; " ++
+        "defer {} errdefer {} return dispatch: switch (opcode) { " ++
+        "0...1 => step_blk: { break :step_blk acc catch |err| return 0; }, " ++
+        "else => maybe_seed orelse 1, }; }");
 }
 
 test "Builder, Validation diagnostics, and OOM sweeps cover control-flow constructs" {
-    const bad_catch = comptime catchExpr(short_val, "u32", alt_id);
+    const short_val = Expr.ident("val");
+    const bad_catch = comptime catchExpr(short_val, "u32", Expr.ident("alt"));
     try helpers.expectValidationRejected(
         .{ .expression = &bad_catch },
         error.InvalidIdentifier,
@@ -1235,14 +1157,13 @@ test "Builder, Validation diagnostics, and OOM sweeps cover control-flow constru
     );
 
     var cyclic: Expr = .{ .identifier = "seed" };
-    cyclic = .{
-        .binary = .{ .operator = .@"orelse", .left = ref(short_val), .right = &cyclic },
-    };
+    cyclic = .{ .binary = .{ .operator = .@"orelse", .left = ref(short_val), .right = &cyclic } };
     try testing.expectError(
         error.CycleDetected,
         Validation.validate(testing.allocator, .{ .expression = &cyclic }, .{}, null),
     );
 
+    try extendedControlFlowScenario(testing.allocator);
     try helpers.checkAllocationFailures(emitControlFlowSweep, .{});
-    try helpers.checkAllocationFailures(extendedControlFlowOomScenario, .{});
+    try helpers.checkAllocationFailures(extendedControlFlowScenario, .{});
 }

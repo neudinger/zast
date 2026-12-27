@@ -21,11 +21,11 @@ const Alignment = std.mem.Alignment;
 const AstContext = zast.AstContext;
 const Block = zast.Block;
 const Builder = zast.Builder;
-const ControlFlow = zast.ControlFlow;
-const Declaration = zast.Declaration;
-const Expression = zast.Expression;
-const FunctionDeclaration = zast.FunctionDeclaration;
-const Validation = zast.Validation;
+const Ctrl = zast.ControlFlow;
+const Decl = zast.Declaration;
+const Expr = zast.Expression;
+const Stmt = Block.Statement;
+const Val = zast.Validation;
 
 const property_seed: u64 = 0x5a41_5354_5f30_3031;
 
@@ -43,7 +43,6 @@ const CountingAllocator = struct {
         .remap = remap,
         .free = free,
     };
-
     fn selfFrom(ctx: *anyopaque) *CountingAllocator {
         return @ptrCast(@alignCast(ctx));
     }
@@ -129,7 +128,7 @@ fn emitStraightLineEvaluator(
     const field_mul = try bld.field(field_ty, "mul");
     const field_from = try bld.field(field_ty, "fromInt");
 
-    var slots: [8]*const Expression = undefined;
+    var slots: [8]*const Expr = undefined;
     for (&slots, 0..) |*slot, lane| slot.* = try bld.index(state_id, lane);
 
     var body = bld.blockBuilder(null);
@@ -148,7 +147,7 @@ fn emitStraightLineEvaluator(
     const state_ty = try bld.ptr(try bld.array(8, field_ty), .{ .is_const = true });
     const out_ty = try bld.ptr(try bld.array(pair_count, field_ty), .{});
     const func_desc = try bld.func(&.{
-        try bld.param("Field", Expression.ident("type"), .{ .qualifier = .@"comptime" }),
+        try bld.param("Field", Expr.ident("type"), .{ .qualifier = .@"comptime" }),
         try bld.param("state", state_ty, .{ .qualifier = .@"noalias" }),
         try bld.param("constraints", out_ty, .{ .qualifier = .@"noalias" }),
     }, null, &body, .{ .modifier = .@"inline" });
@@ -160,9 +159,9 @@ fn emitWideConstructs(alloc: Allocator, ctx: *AstContext, width: usize) !void {
     var bld = Builder.init(alloc);
     defer bld.deinit();
 
-    const fields = try alloc.alloc(Expression.InitializerField, width);
+    const fields = try alloc.alloc(Expr.InitializerField, width);
     defer alloc.free(fields);
-    const args = try alloc.alloc(Expression, width);
+    const args = try alloc.alloc(Expr, width);
     defer alloc.free(args);
     for (0..width) |idx| {
         const val = (try bld.uint(idx)).*;
@@ -171,12 +170,12 @@ fn emitWideConstructs(alloc: Allocator, ctx: *AstContext, width: usize) !void {
     }
 
     const init_val = try bld.structInit(null, fields, .{});
-    try ctx.emitChecked(alloc, Declaration{ .value = init_val.* }, "wide_struct", .public);
+    try ctx.emitChecked(alloc, Decl{ .value = init_val.* }, "wide_struct", .public);
 
-    const call_expr = try bld.call(Expression.ident("sink"), args);
+    const call_expr = try bld.call(Expr.ident("sink"), args);
     const wide_func = try bld.func(&.{
         try bld.param("sink", null, .{}),
-    }, null, &.{try bld.stmtAssign(Expression.ident("_"), call_expr)}, .{});
+    }, null, &.{try bld.stmtAssign(Expr.ident("_"), call_expr)}, .{});
     try ctx.emitChecked(alloc, wide_func, "wideCall", .public);
 }
 
@@ -186,31 +185,29 @@ fn emitDeepExpression(
     ctx: *AstContext,
     depth: usize,
     associate_right: bool,
-    opts: Validation.Options,
-    diag_out: ?*?Validation.Diagnostic,
+    opts: Val.Options,
+    diag_out: ?*?Val.Diagnostic,
 ) !void {
     var bld = Builder.init(alloc);
     defer bld.deinit();
 
     const one_lit = try bld.uint(1);
     var cur = try bld.ident("seed");
-    for (0..depth) |_| {
-        cur = if (associate_right)
-            try bld.binary(.add_wrap, one_lit, cur)
-        else
-            try bld.binary(.add_wrap, cur, one_lit);
-    }
+    for (0..depth) |_| cur = if (associate_right)
+        try bld.binary(.add_wrap, one_lit, cur)
+    else
+        try bld.binary(.add_wrap, cur, one_lit);
     const func_desc = try bld.func(&.{
-        try bld.param("seed", Expression.ident("u64"), .{}),
-    }, Expression.ident("u64"), &.{try bld.stmtReturn(cur)}, .{});
+        try bld.param("seed", Expr.ident("u64"), .{}),
+    }, Expr.ident("u64"), &.{try bld.stmtReturn(cur)}, .{});
     const item = .{ .descriptor = func_desc, .name = "deepExpr", .visibility = .public };
     try ctx.emitRoot(alloc, .decl, item, .{ .validation = opts, .diagnostic = diag_out });
 }
 
 /// Build a borrowed binary diamond DAG of `levels` tiers (`levels + 1` unique expressions,
 /// `2^(levels + 1) - 1` expanded expression nodes). Caller frees returned slice.
-fn allocDiamondDag(alloc: Allocator, levels: usize) ![]Expression {
-    const nodes = try alloc.alloc(Expression, levels + 1);
+fn allocDiamondDag(alloc: Allocator, levels: usize) ![]Expr {
+    const nodes = try alloc.alloc(Expr, levels + 1);
     nodes[0] = dsl.one;
     for (1..levels + 1) |lvl| nodes[lvl] = .{ .binary = .{
         .operator = .add_wrap,
@@ -228,167 +225,136 @@ fn emitGateBMixedModule(alloc: Allocator, ctx: *AstContext) !void {
     var bld = Builder.init(alloc);
     defer bld.deinit();
 
-    const wide64_ty = try bld.identRaw("u64");
-    const packet_tag = try bld.create(zast.Container, dsl.packedStruct(wide64_ty.*, &.{
-        dsl.fieldMem("version", Expression.ident("u8"), null),
-        dsl.fieldMem("flags", Expression.ident("u16"), null),
-        dsl.fieldMem("nonce", Expression.ident("u40"), null),
-    }));
-    try ctx.emitChecked(alloc, packet_tag, "PacketTag", .public);
-    try ctx.emitChecked(alloc, Declaration{
-        .type_expression = wide64_ty.*,
-        .value = (try bld.uintHex(0xffffffff00000001)).*,
-    }, "PRIME_GOLDILOCKS", .public);
-    try ctx.emitChecked(alloc, Declaration{
-        .type_expression = Expression.ident("u256"),
-        .value = (try bld.bigUintHex(
-            "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001",
-        )).*,
-    }, "MODULUS_256", .public);
+    var tag_box = bld.containerBuilder(.{ .@"struct" = .{
+        .layout = .@"packed",
+        .backing_type = Expr.ident("u64"),
+    } }, null);
+    try tag_box.field("version", Expr.ident("u8"), null, .{});
+    try tag_box.field("flags", Expr.ident("u16"), null, .{});
+    try tag_box.field("nonce", Expr.ident("u40"), null, .{});
+    try ctx.emitChecked(alloc, try tag_box.finish(), "PacketTag", .public);
+    const goldilocks = try bld.decl(Expr.ident("u64"), try bld.uintHex(0xffffffff00000001), .{});
+    try ctx.emitChecked(alloc, goldilocks, "PRIME_GOLDILOCKS", .public);
+    const mod_256 = try bld.decl(Expr.ident("u256"), try bld.bigUintHex(
+        "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001",
+    ), .{});
+    try ctx.emitChecked(alloc, mod_256, "MODULUS_256", .public);
 
     _ = try bld.reserveName("acc_0");
     _ = try bld.scope.reserveRaw(bld.allocator(), "@\"acc_1\"");
     const acc_name = try bld.freshName("acc");
     std.debug.assert(std.mem.eql(u8, acc_name, "acc_2"));
 
-    const field_ty = try bld.ident("Field");
+    const field_ty = Expr.ident("Field");
     const row_arr = try bld.array(4, field_ty);
     const const_rows = try bld.slice(row_arr, .{ .is_const = true });
-    const out_rows_ty = try bld.slice(row_arr, .{});
-    const step_deref = try bld.deref(try bld.ident("step_count"));
-    const zero_lit = try bld.uint(0);
-    const one_lit = try bld.uint(1);
-    const three_lit = try bld.uint(3);
-
+    const step_deref = try bld.deref(Expr.ident("step_count"));
     const field_add = try bld.field(field_ty, "add");
     const field_mul = try bld.field(field_ty, "mul");
-    const cur_row = try bld.ident("cur");
-    const next_row = try bld.ident("nxt");
-    const col_idx = try bld.ident("col_idx");
-    const scale_id = try bld.ident("scale");
+    const cur_row = Expr.ident("cur");
+    const next_row = Expr.ident("nxt");
+    const col_idx = Expr.ident("col_idx");
+    const scale_id = Expr.ident("scale");
     const acc_id = try bld.identRaw(acc_name);
-    const mode_id = try bld.ident("mode_term");
-    const cur_last = try bld.index(cur_row, three_lit);
-    const out_deref = try bld.deref(try bld.ident("row_out"));
+    const cur_last = try bld.index(cur_row, 3);
+    const out_deref = try bld.deref(Expr.ident("row_out"));
 
-    const diff_call = try bld.callField(field_ty, "sub", .{
+    var lane_body = bld.blockBuilder(null);
+    const diff = try lane_body.let("diff", try bld.callField(field_ty, "sub", .{
         try bld.index(next_row, col_idx),
         try bld.index(cur_row, col_idx),
-    });
+    }));
+    const lane_prod = try bld.call(field_mul, .{ diff, scale_id });
+    try lane_body.assign(try bld.index(out_deref, col_idx), lane_prod);
     const lane_loop = try bld.stmt(.@"for", &.{
         .is_inline = true,
-        .inputs = &.{dsl.rangeInput(zero_lit.*, three_lit.*)},
+        .inputs = &.{dsl.rangeInput(Expr.int(0), Expr.int(3))},
         .captures = &.{dsl.cap("col_idx", false)},
-        .body = try bld.body(.{
-            try bld.stmtDecl(.constant, "diff", null, diff_call),
-            try bld.stmtAssign(
-                try bld.index(out_deref, col_idx),
-                try bld.call(field_mul, .{ try bld.ident("diff"), scale_id }),
-            ),
-        }),
+        .body = try lane_body.body(),
     });
 
-    const term_break: Block.Jump = .{
+    var term_body = bld.blockBuilder("term_blk");
+    const base_ref = try term_body.let("base", try bld.call(field_add, .{ cur_last, scale_id }));
+    const term_brk: Block.Jump = .{
         .label = "term_blk",
-        .value = (try bld.call(field_mul, .{ try bld.ident("base"), scale_id })).*,
+        .value = (try bld.call(field_mul, .{ base_ref, scale_id })).*,
     };
-    const term_blk: Block = .{
-        .label = "term_blk",
-        .statements = &.{
-            try bld.stmtDecl(.constant, "base", null, try bld.call(field_add, .{
-                cur_last,
-                scale_id,
-            })),
-            try bld.stmt(.expression, .{ .@"break" = &term_break }),
-        },
-    };
+    try term_body.append(.{ .expression = .{ .@"break" = &term_brk } });
+    const term_blk = try term_body.finish();
+
     const tag_ver = try bld.builtinCall("@as", .{
-        Expression.ident("u32"),
-        try bld.field(try bld.ident("tag"), "version"),
+        Expr.ident("u32"),
+        try bld.field(Expr.ident("tag"), "version"),
     });
     const mode_zero = try bld.callField(field_ty, "fromInt", .{tag_ver});
     const checked_call = try bld.callField(field_ty, "checkedStep", .{
         cur_last,
-        try bld.index(next_row, three_lit),
+        try bld.index(next_row, 3),
     });
     const mode_else = try bld.expr(.@"catch", .{
         .left = checked_call,
         .capture = "err",
-        .right = try bld.expr(.@"return", try bld.ident("err")),
+        .right = try bld.expr(.@"return", Expr.identPtr("err")),
     });
+    const rng_one_two: Ctrl.SwitchCaseItem = .{
+        .range = .{ .start = Expr.int(1), .end = Expr.int(2) },
+    };
     const mode_sw = try bld.expr(.@"switch", &.{
-        .condition = try bld.binary(.mod, try bld.ident("row_idx"), 4),
+        .condition = try bld.binary(.mod, Expr.ident("row_idx"), 4),
         .prongs = &.{
-            .{
-                .items = &.{.{ .expression = zero_lit.* }},
-                .body = try bld.body(Block.Statement{ .expression = mode_zero.* }),
-            },
-            .{
-                .items = &.{.{
-                    .range = .{ .start = one_lit.*, .end = (try bld.uint(2)).* },
-                }},
-                .body = try bld.body(Block.Statement{ .expression = .{ .block = &term_blk } }),
-            },
-            .{
-                .items = null,
-                .body = try bld.body(Block.Statement{ .expression = mode_else.* }),
-            },
+            .{ .items = &.{.{ .expression = Expr.int(0) }}, .body = try bld.body(mode_zero) },
+            .{ .items = &.{rng_one_two}, .body = try bld.body(Expr{ .block = &term_blk }) },
+            .{ .items = null, .body = try bld.body(mode_else) },
         },
     });
 
+    var row_body = bld.blockBuilder(null);
+    try row_body.append(lane_loop);
+    const mode_ref = try row_body.let("mode_term", mode_sw);
+    try row_body.assign(try bld.index(out_deref, 3), mode_ref);
+    try row_body.assign(acc_id, try bld.call(field_add, .{ acc_id, mode_ref }));
     const row_loop = try bld.stmt(.@"for", &.{
         .inputs = &.{
-            .{ .expression = Expression.ident("trace_cur") },
-            .{ .expression = Expression.ident("trace_next") },
-            .{ .expression = Expression.ident("out") },
-            dsl.rangeInput(zero_lit.*, null),
+            .{ .expression = Expr.ident("trace_cur") },
+            .{ .expression = Expr.ident("trace_next") },
+            .{ .expression = Expr.ident("out") },
+            dsl.rangeInput(Expr.int(0), null),
         },
         .captures = &.{
             dsl.cap("cur", false),    dsl.cap("nxt", false),
             dsl.cap("row_out", true), dsl.cap("row_idx", false),
         },
-        .body = try bld.body(.{
-            lane_loop,
-            try bld.stmtDecl(.constant, "mode_term", null, mode_sw),
-            try bld.stmtAssign(try bld.index(out_deref, three_lit), mode_id),
-            try bld.stmtAssign(acc_id, try bld.call(field_add, .{ acc_id, mode_id })),
-        }),
+        .body = try row_body.body(),
     });
 
+    const err_msg = try bld.string("invalid field");
     const size_check = try bld.stmt(.@"if", &.{
-        .condition = try bld.binary(
-            .equal_equal,
-            try bld.builtinCall("@sizeOf", .{field_ty}),
-            zero_lit,
-        ),
-        .then_body = try bld.body(Block.Statement{
-            .expression = (try bld.builtinCall("@compileError", .{
-                try bld.string("invalid field"),
-            })).*,
-        }),
+        .condition = try bld.binary(.equal_equal, try bld.builtinCall("@sizeOf", .{field_ty}), 0),
+        .then_body = try bld.body(try bld.builtinCall("@compileError", .{err_msg})),
     });
-    const default_scale = try bld.binary(
-        .@"orelse",
-        try bld.ident("maybe_scale"),
-        try bld.field(field_ty, "one"),
-    );
+    var kernel_body = bld.blockBuilder(null);
+    const inc_one = try bld.stmtOpAssign(.add_wrap, step_deref, 1);
+    const inc_err = try bld.stmtOpAssign(.add_wrap, step_deref, 100);
+    try kernel_body.append(.{ .@"comptime" = try bld.body(.{size_check}) });
+    try kernel_body.append(.{ .@"defer" = try bld.body(inc_one) });
+    try kernel_body.append(.{ .@"errdefer" = try bld.body(inc_err) });
+    const field_one = try bld.field(field_ty, "one");
+    const scale_expr = try bld.binary(.@"orelse", Expr.ident("maybe_scale"), field_one);
+    _ = try kernel_body.let("scale", scale_expr);
+    const field_zero = try bld.field(field_ty, "zero");
+    try kernel_body.append(try bld.stmtDeclRaw(.variable, acc_name, field_ty, field_zero));
+    try kernel_body.append(row_loop);
+    try kernel_body.ret(acc_id);
+
     const kernel_fn = try bld.func(&.{
-        try bld.param("Field", Expression.ident("type"), .{ .qualifier = .@"comptime" }),
+        try bld.param("Field", Expr.ident("type"), .{ .qualifier = .@"comptime" }),
         try bld.param("trace_cur", const_rows, .{ .qualifier = .@"noalias" }),
         try bld.param("trace_next", const_rows, .{ .qualifier = .@"noalias" }),
-        try bld.param("out", out_rows_ty, .{ .qualifier = .@"noalias" }),
-        try bld.param("tag", Expression.ident("PacketTag"), .{}),
+        try bld.param("out", try bld.slice(row_arr, .{}), .{ .qualifier = .@"noalias" }),
+        try bld.param("tag", Expr.ident("PacketTag"), .{}),
         try bld.param("maybe_scale", try bld.opt(field_ty), .{}),
-        try bld.param("step_count", try bld.ptr(Expression.ident("usize"), .{}), .{}),
-    }, field_ty, .{
-        try bld.stmt(.@"comptime", try bld.body(.{size_check})),
-        try bld.stmt(.@"defer", try bld.body(try bld.stmtOpAssign(.add_wrap, step_deref, one_lit))),
-        try bld.stmt(.@"errdefer", try bld.body(try bld.stmtOpAssign(.add_wrap, step_deref, 100))),
-        try bld.stmtDecl(.constant, "scale", null, default_scale),
-        try bld.stmtDeclRaw(.variable, acc_name, field_ty, try bld.field(field_ty, "zero")),
-        row_loop,
-        try bld.stmtReturn(acc_id),
-    }, .{ .modifier = .@"inline", .inferred_error_set = true });
+        try bld.param("step_count", try bld.ptr(Expr.ident("usize"), .{}), .{}),
+    }, field_ty, &kernel_body, .{ .modifier = .@"inline", .inferred_error_set = true });
     try ctx.emitChecked(alloc, kernel_fn, "evaluateGateBKernel", .public);
 }
 
@@ -418,41 +384,54 @@ fn emitWorkload(alloc: Allocator, ctx: *AstContext, kind: WorkloadKind) !void {
         .diamond_dag => |levels| {
             const nodes = try allocDiamondDag(alloc, levels);
             defer alloc.free(nodes);
-            const decl: Declaration = .{ .value = nodes[levels] };
-            try ctx.emitChecked(alloc, &decl, "diamond", .public);
+            try ctx.emitChecked(alloc, Decl{ .value = nodes[levels] }, "diamond", .public);
         },
         .gate_b_mixed => try emitGateBMixedModule(alloc, ctx),
     }
 }
 
-fn measureWorkload(backing: Allocator, io: std.Io, kind: WorkloadKind, astgen: bool) !RunMetrics {
+const ExecOptions = struct {
+    check_constructed: bool = false,
+    check_roundtrip: bool = false,
+    check_astgen: bool = true,
+};
+
+fn executeWorkload(
+    backing: Allocator,
+    io: ?std.Io,
+    kind: WorkloadKind,
+    opts: ExecOptions,
+) !RunMetrics {
     var counting: CountingAllocator = .{ .backing = backing };
     const alloc = counting.allocator();
     var metrics: RunMetrics = .{};
     {
-        const emit_start = std.Io.Clock.boot.now(io);
+        const emit_start = if (io) |clock_io| std.Io.Clock.boot.now(clock_io) else undefined;
         var ctx = try AstContext.init(alloc);
         defer ctx.deinit(alloc);
         try emitWorkload(alloc, &ctx, kind);
         var owned = try ctx.finishOwned(alloc);
         defer owned.deinit(alloc);
-        metrics.build_emit_ns = elapsedNanos(io, emit_start);
+        if (io) |clock_io| metrics.build_emit_ns = elapsedNanos(clock_io, emit_start);
         metrics.node_count = owned.tree.nodes.len;
         metrics.token_count = owned.tree.tokens.len;
         metrics.extra_count = owned.tree.extra_data.len;
 
-        const render_start = std.Io.Clock.boot.now(io);
+        if (opts.check_constructed) try helpers.verifyConstructedAst(backing, &owned.tree);
+        const render_start = if (io) |clock_io| std.Io.Clock.boot.now(clock_io) else undefined;
         const rendered = try owned.renderAlloc(alloc);
         defer alloc.free(rendered);
-        metrics.render_ns = elapsedNanos(io, render_start);
+        if (io) |clock_io| metrics.render_ns = elapsedNanos(clock_io, render_start);
         metrics.rendered_bytes = rendered.len;
 
-        if (astgen) {
-            const astgen_start = std.Io.Clock.boot.now(io);
+        if (opts.check_astgen or opts.check_roundtrip) {
+            const astgen_start = if (io) |clock_io| std.Io.Clock.boot.now(clock_io) else undefined;
             var parsed = try helpers.parseActual(backing, rendered);
             defer parsed.deinit(backing);
-            try helpers.expectAstGenCleanTree(backing, parsed.tree);
-            metrics.astgen_ns = elapsedNanos(io, astgen_start);
+            if (opts.check_roundtrip)
+                try helpers.compareNormalizedAst(backing, &owned.tree, &parsed.tree);
+            if (opts.check_astgen) try helpers.expectAstGenCleanTree(backing, parsed.tree);
+            if (io) |clock_io| metrics.astgen_ns = elapsedNanos(clock_io, astgen_start);
         }
     }
     if (counting.live_bytes != 0) return error.MemoryLeakDetected;
@@ -473,11 +452,11 @@ fn writeDuration(writer: *std.Io.Writer, nanos: u64) !void {
 
 fn benchWorkload(alloc: Allocator, io: std.Io, kind: WorkloadKind) !RunMetrics {
     const sample_count = 3;
-    _ = try measureWorkload(alloc, io, kind, false);
+    _ = try executeWorkload(alloc, io, kind, .{ .check_astgen = false });
     var samples: [3][sample_count]u64 = undefined;
     var last: RunMetrics = .{};
     for (0..sample_count) |idx| {
-        last = try measureWorkload(alloc, io, kind, true);
+        last = try executeWorkload(alloc, io, kind, .{});
         samples[0][idx] = last.build_emit_ns;
         samples[1][idx] = last.render_ns;
         samples[2][idx] = last.astgen_ns;
@@ -559,57 +538,47 @@ pub fn main(init: std.process.Init) !void {
 const PropertyGenerator = struct {
     builder: *Builder,
     random: std.Random,
-    vars: []const *const Expression,
+    vars: []const *const Expr,
     label_counter: usize = 0,
 
     const PropError = Allocator.Error || zast.Error;
-    const bin_ops = std.meta.tags(Expression.BinaryOperator);
-    const unary_ops = std.meta.tags(Expression.UnaryOperator);
+    const bin_ops = std.meta.tags(Expr.BinaryOperator);
+    const unary_ops = std.meta.tags(Expr.UnaryOperator);
     const compound_ops = std.meta.tags(Block.CompoundAssignOperator);
 
     fn pick(self: *PropertyGenerator, items: anytype) std.meta.Elem(@TypeOf(items)) {
         return items[self.random.uintLessThan(usize, items.len)];
     }
-    fn subExpr(self: *PropertyGenerator, depth: usize) PropError!*const Expression {
+    fn subExpr(self: *PropertyGenerator, depth: usize) PropError!*const Expr {
         return self.genExpr(depth - 1, false);
     }
-    fn subVal(self: *PropertyGenerator, depth: usize) PropError!Expression {
+    fn subVal(self: *PropertyGenerator, depth: usize) PropError!Expr {
         return (try self.subExpr(depth)).*;
     }
-    fn exprVal(self: *PropertyGenerator, depth: usize, ctrl: bool) PropError!Expression {
+    fn exprVal(self: *PropertyGenerator, depth: usize, ctrl: bool) PropError!Expr {
         return (try self.genExpr(depth, ctrl)).*;
     }
-    fn uintVal(self: *PropertyGenerator, val: usize) PropError!Expression {
-        return (try self.builder.uint(val)).*;
+    fn subBody(self: *PropertyGenerator, depth: usize) PropError!Ctrl.Body {
+        return self.builder.body(try self.subExpr(depth));
     }
-    fn subBody(self: *PropertyGenerator, depth: usize) PropError!ControlFlow.Body {
-        return self.builder.body(Block.Statement{ .expression = try self.subVal(depth) });
-    }
-    fn oneStmtBody(self: *PropertyGenerator, depth: usize) PropError!ControlFlow.Body {
+    fn oneStmtBody(self: *PropertyGenerator, depth: usize) PropError!Ctrl.Body {
         return self.builder.body(.{try self.genStmt(depth)});
     }
-    fn prong(
-        items: ?[]const ControlFlow.SwitchCaseItem,
-        body: ControlFlow.Body,
-    ) ControlFlow.SwitchProng {
+    fn prong(items: ?[]const Ctrl.SwitchCaseItem, body: Ctrl.Body) Ctrl.SwitchProng {
         return .{ .items = items, .body = body };
     }
-    fn genLeaf(self: *PropertyGenerator) PropError!*const Expression {
+    fn genLeaf(self: *PropertyGenerator) PropError!*const Expr {
         return switch (self.random.uintLessThan(u8, 8)) {
             0, 1, 2 => self.pick(self.vars),
             3 => self.builder.uint(self.random.uintLessThan(u32, 1_000)),
             4 => self.builder.uintHex(self.random.uintLessThan(u32, 0xffff)),
             5 => Builder.boolean(self.random.boolean()),
-            6 => self.builder.enumLit("tag_val"),
-            else => self.builder.string("sample"),
+            6 => Expr.tagPtr("tag_val"),
+            else => Expr.strPtr("sample"),
         };
     }
 
-    fn genExpr(
-        self: *PropertyGenerator,
-        depth: usize,
-        allow_ctrl: bool,
-    ) PropError!*const Expression {
+    fn genExpr(self: *PropertyGenerator, depth: usize, allow_ctrl: bool) PropError!*const Expr {
         if (depth == 0) return self.genLeaf();
         const bld = self.builder;
         const bound: u8 = if (allow_ctrl) 14 else 11;
@@ -650,20 +619,16 @@ const PropertyGenerator = struct {
             8 => call_blk: {
                 const callee = try self.subExpr(depth);
                 const arg_count = self.random.uintLessThan(usize, 4);
-                var arg_buf: [3]Expression = undefined;
+                var arg_buf: [3]Expr = undefined;
                 for (arg_buf[0..arg_count]) |*slot|
                     slot.* = try self.exprVal(depth - 1, allow_ctrl);
                 break :call_blk bld.call(callee, arg_buf[0..arg_count]);
             },
-            9 => bld.expr(.initializer, &.{
-                .entries = .{ .fields = &.{
-                    .{ .name = "first", .value = try self.subVal(depth) },
-                    .{ .name = "second", .value = try self.subVal(depth) },
-                } },
-                .trailing_comma = self.random.boolean(),
-            }),
-            10 => bld.expr(.initializer, &.{
-                .entries = .{ .elements = &.{ try self.subVal(depth), try self.subVal(depth) } },
+            9 => bld.structInit(null, &.{
+                .{ .name = "first", .value = try self.subVal(depth) },
+                .{ .name = "second", .value = try self.subVal(depth) },
+            }, .{ .trailing_comma = self.random.boolean() }),
+            10 => bld.arrayInit(null, .{ try self.subExpr(depth), try self.subExpr(depth) }, .{
                 .trailing_comma = self.random.boolean(),
             }),
             11 => bld.expr(.@"if", &.{
@@ -674,12 +639,9 @@ const PropertyGenerator = struct {
             12 => bld.expr(.@"switch", &.{
                 .condition = try self.subExpr(depth),
                 .prongs = &.{
-                    prong(&.{.{ .expression = try self.uintVal(0) }}, try self.subBody(depth)),
+                    prong(&.{.{ .expression = Expr.int(0) }}, try self.subBody(depth)),
                     prong(
-                        &.{.{ .range = .{
-                            .start = try self.uintVal(1),
-                            .end = try self.uintVal(4),
-                        } }},
+                        &.{.{ .range = .{ .start = Expr.int(1), .end = Expr.int(4) } }},
                         try self.subBody(depth),
                     ),
                     prong(null, try self.subBody(depth)),
@@ -700,7 +662,7 @@ const PropertyGenerator = struct {
         };
     }
 
-    fn genStmt(self: *PropertyGenerator, depth: usize) PropError!Block.Statement {
+    fn genStmt(self: *PropertyGenerator, depth: usize) PropError!Stmt {
         const bld = self.builder;
         const next_depth = if (depth > 0) depth - 1 else 0;
         const limit: u8 = if (depth == 0) 4 else 10;
@@ -729,7 +691,7 @@ const PropertyGenerator = struct {
             5 => bld.stmt(.@"for", &.{
                 .inputs = &.{
                     .{ .expression = self.pick(self.vars).* },
-                    dsl.rangeInput(try self.uintVal(0), null),
+                    dsl.rangeInput(Expr.int(0), null),
                 },
                 .captures = &.{
                     dsl.cap(try bld.freshName("item"), false),
@@ -738,10 +700,10 @@ const PropertyGenerator = struct {
                 .body = try self.oneStmtBody(next_depth),
             }),
             6 => while_blk: {
-                const cont_expr: ControlFlow.ContinueExpression = .{ .assignment = .{
+                const cont_expr: Ctrl.ContinueExpression = .{ .assignment = .{
                     .operator = .add_wrap,
                     .target = self.pick(self.vars).*,
-                    .value = try self.uintVal(1),
+                    .value = Expr.int(1),
                 } };
                 break :while_blk bld.stmt(.@"while", &.{
                     .condition = try self.genExpr(next_depth, false),
@@ -752,10 +714,7 @@ const PropertyGenerator = struct {
             7 => bld.stmt(.expression, .{ .@"switch" = &.{
                 .condition = try self.genExpr(next_depth, false),
                 .prongs = &.{
-                    prong(
-                        &.{.{ .expression = try self.uintVal(0) }},
-                        try self.oneStmtBody(next_depth),
-                    ),
+                    prong(&.{.{ .expression = Expr.int(0) }}, try self.oneStmtBody(next_depth)),
                     prong(null, try self.oneStmtBody(next_depth)),
                 },
             } }),
@@ -769,67 +728,26 @@ const PropertyGenerator = struct {
 // Stress, determinism, limit, property, OOM, and compiled behavioral tests
 // ---------------------------------------------------------------------------
 
-fn verifyRenderedTree(
-    render_alloc: Allocator,
-    check_alloc: Allocator,
-    owned: *const AstContext.OwnedAst,
-    check_constructed: bool,
-    check_roundtrip: bool,
-    check_astgen: bool,
-) !usize {
-    if (check_constructed) try helpers.verifyConstructedAst(check_alloc, &owned.tree);
-    const rendered = try owned.renderAlloc(render_alloc);
-    defer render_alloc.free(rendered);
-    var parsed = try helpers.parseActual(check_alloc, rendered);
-    defer parsed.deinit(check_alloc);
-    if (check_roundtrip) try helpers.compareNormalizedAst(check_alloc, &owned.tree, &parsed.tree);
-    if (check_astgen) try helpers.expectAstGenCleanTree(check_alloc, parsed.tree);
-    return rendered.len;
-}
-
 fn runCheckedWorkload(
     alloc: Allocator,
     kind: WorkloadKind,
-    check_constructed: bool,
-    check_roundtrip: bool,
+    check_ast: bool,
+    roundtrip: bool,
 ) !RunMetrics {
-    var counting: CountingAllocator = .{ .backing = alloc };
-    const tracked = counting.allocator();
-    var metrics: RunMetrics = .{};
-    {
-        var ctx = try AstContext.init(tracked);
-        defer ctx.deinit(tracked);
-        try emitWorkload(tracked, &ctx, kind);
-        var owned = try ctx.finishOwned(tracked);
-        defer owned.deinit(tracked);
-        metrics = .{
-            .node_count = owned.tree.nodes.len,
-            .token_count = owned.tree.tokens.len,
-            .extra_count = owned.tree.extra_data.len,
-            .rendered_bytes = try verifyRenderedTree(
-                tracked,
-                alloc,
-                &owned,
-                check_constructed,
-                check_roundtrip,
-                true,
-            ),
-            .peak_bytes = counting.peak_bytes,
-        };
-    }
-    try testing.expectEqual(@as(usize, 0), counting.live_bytes);
-    return metrics;
+    return executeWorkload(alloc, null, kind, .{
+        .check_constructed = check_ast,
+        .check_roundtrip = roundtrip,
+    });
 }
 
 fn expectRejected(
-    expected_code: Validation.Code,
-    diag: ?Validation.Diagnostic,
+    code: Val.Code,
+    diag: ?Val.Diagnostic,
     ctx: *const AstContext,
-    require_path: bool,
+    req_path: bool,
 ) !void {
-    try testing.expect(diag != null);
-    try testing.expectEqual(expected_code, diag.?.code);
-    if (require_path) try testing.expect(diag.?.path.len > 0);
+    try testing.expectEqual(code, diag.?.code);
+    if (req_path) try testing.expect(diag.?.path.len > 0);
     try helpers.expectUntouchedContext(ctx);
 }
 
@@ -862,13 +780,13 @@ test "deep expression trees succeed at 64 and 256 and fail closed past max_depth
         .{ .{ .deep_right = 256 }, false },
     }) |case| _ = try runCheckedWorkload(alloc, case[0], case[1], false);
 
-    for ([_]struct { usize, Validation.Options }{
+    for ([_]struct { usize, Val.Options }{
         .{ 40, .{ .max_depth = 32 } },
         .{ 520, .{} },
     }) |case| {
         var ctx = try AstContext.init(alloc);
         defer ctx.deinit(alloc);
-        var diag: ?Validation.Diagnostic = null;
+        var diag: ?Val.Diagnostic = null;
         defer if (diag) |*item| item.deinit(alloc);
         const res = emitDeepExpression(alloc, &ctx, case[0], false, case[1], &diag);
         try testing.expectError(error.DepthLimitExceeded, res);
@@ -881,28 +799,27 @@ test "shared DAG emits bounded diamond and rejects exponential diamond via NodeB
     {
         const nodes = try allocDiamondDag(alloc, 8);
         defer alloc.free(nodes);
-        const decl: Declaration = .{ .value = nodes[8] };
-        const report = try Validation.validate(
+        const decl: Decl = .{ .value = nodes[8] };
+        const rep = try Val.validate(
             alloc,
             .{ .declaration = &decl },
             .{ .declaration_name = "diamond" },
             null,
         );
-        try testing.expect(report.unique_nodes < 16);
-        try testing.expect(report.estimated_emitted_nodes >= 511);
+        try testing.expect(rep.unique_nodes < 16 and rep.estimated_emitted_nodes >= 511);
         _ = try runCheckedWorkload(alloc, .{ .diamond_dag = 8 }, true, false);
     }
 
-    for ([_]struct { usize, Validation.Options }{
+    for ([_]struct { usize, Val.Options }{
         .{ 8, .{ .max_emitted_nodes = 100 } },
         .{ 25, .{} },
     }) |case| {
         const nodes = try allocDiamondDag(alloc, case[0]);
         defer alloc.free(nodes);
-        const decl: Declaration = .{ .value = nodes[case[0]] };
+        const decl: Decl = .{ .value = nodes[case[0]] };
         var ctx = try AstContext.init(alloc);
         defer ctx.deinit(alloc);
-        var diag: ?Validation.Diagnostic = null;
+        var diag: ?Val.Diagnostic = null;
         defer if (diag) |*item| item.deinit(alloc);
         const item = .{ .descriptor = &decl, .name = "diamond", .visibility = .public };
         const opts: AstContext.EmitOptions = .{ .validation = case[1], .diagnostic = &diag };
@@ -952,13 +869,13 @@ test "seeded bounded property generator preserves parser and format AST parity" 
 
         var bld = Builder.init(alloc);
         defer bld.deinit();
-        const vars = [_]*const Expression{
-            try bld.ident("alpha"), try bld.ident("beta"), try bld.ident("gamma"),
+        const vars = [_]*const Expr{
+            Expr.identPtr("alpha"), Expr.identPtr("beta"), Expr.identPtr("gamma"),
         };
         var gen: PropertyGenerator = .{ .builder = &bld, .random = random, .vars = &vars };
 
         const stmt_count = 1 + random.uintLessThan(usize, 6);
-        const stmts = try alloc.alloc(Block.Statement, stmt_count + 1);
+        const stmts = try alloc.alloc(Stmt, stmt_count + 1);
         defer alloc.free(stmts);
         for (0..stmt_count) |idx| stmts[idx] = try gen.genStmt(3);
         stmts[stmt_count] = try bld.stmtReturn(try gen.genExpr(3, true));
@@ -968,19 +885,20 @@ test "seeded bounded property generator preserves parser and format AST parity" 
             try bld.param("beta", null, .{}),
             try bld.param("gamma", null, .{}),
         }, null, stmts, .{});
-        var diag: ?Validation.Diagnostic = null;
+        var diag: ?Val.Diagnostic = null;
         defer if (diag) |*item| item.deinit(alloc);
-        _ = try Validation.validate(
-            alloc,
-            .{ .function = func_desc },
-            .{ .declaration_name = "generatedProp" },
-            &diag,
-        );
+        const opts: Val.Options = .{ .declaration_name = "generatedProp" };
+        _ = try Val.validate(alloc, .{ .function = func_desc }, opts, &diag);
         try testing.expect(diag == null);
 
         var owned = try helpers.emitOwnedDeclaration(alloc, func_desc, "generatedProp", .public);
         defer owned.deinit(alloc);
-        _ = try verifyRenderedTree(alloc, alloc, &owned, true, true, false);
+        try helpers.verifyConstructedAst(alloc, &owned.tree);
+        const rendered = try owned.renderAlloc(alloc);
+        defer alloc.free(rendered);
+        var parsed = try helpers.parseActual(alloc, rendered);
+        defer parsed.deinit(alloc);
+        try helpers.compareNormalizedAst(alloc, &owned.tree, &parsed.tree);
     }
 }
 

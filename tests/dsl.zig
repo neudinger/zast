@@ -16,7 +16,6 @@ const Qual = FnDecl.Qualifier;
 const Member = Container.Member;
 const Vis = Declaration.Visibility;
 const Stmt = Block.Statement;
-const AssignOp = Block.CompoundAssignOperator;
 const Body = ControlFlow.Body;
 const Ptr = *const Expr;
 
@@ -34,32 +33,17 @@ fn optBranch(body: ?Body) ?ControlFlow.ElseBranch {
     return if (body) |inner| .{ .body = inner } else null;
 }
 
-pub inline fn ident(comptime name: []const u8) Expr {
-    return comptime .{ .identifier = name };
-}
-pub inline fn intLit(comptime digits: []const u8) Expr {
-    return comptime .{ .integer_literal = digits };
-}
-pub inline fn strLit(comptime quoted: []const u8) Expr {
-    return comptime .{ .string_literal = quoted };
-}
-pub inline fn enumLit(comptime name: []const u8) Expr {
-    return comptime .{ .enum_literal = name };
-}
-
-pub const u8_ty = ident("u8");
-pub const u16_ty = ident("u16");
-pub const u32_ty = ident("u32");
-pub const u64_ty = ident("u64");
-pub const usize_ty = ident("usize");
-pub const bool_ty = ident("bool");
-pub const void_ty = ident("void");
-pub const type_ty = ident("type");
-pub const zero = intLit("0");
-pub const one = intLit("1");
-pub const two = intLit("2");
-pub const four = intLit("4");
-pub const eight = intLit("8");
+pub const u8_ty = Expr.ident("u8");
+pub const u32_ty = Expr.ident("u32");
+pub const u64_ty = Expr.ident("u64");
+pub const bool_ty = Expr.ident("bool");
+pub const void_ty = Expr.ident("void");
+pub const type_ty = Expr.ident("type");
+pub const zero = Expr.int(0);
+pub const one = Expr.int(1);
+pub const two = Expr.int(2);
+pub const four = Expr.int(4);
+pub const eight = Expr.int(8);
 
 pub inline fn grouped(comptime expr: Expr) Expr {
     return comptime .{ .grouped = ref(expr) };
@@ -74,15 +58,16 @@ pub inline fn singlePtr(comptime child: Expr, comptime is_const: bool) Expr {
     return comptime ptrType(.{ .child_type = ref(child), .is_const = is_const });
 }
 pub inline fn sliceType(comptime elem: Expr, comptime is_const: bool, comptime sent: ?Expr) Expr {
-    const kind: Expr.PointerType.Kind = .{ .slice = optRef(sent) };
-    return comptime ptrType(.{ .kind = kind, .child_type = ref(elem), .is_const = is_const });
+    return comptime ptrType(.{
+        .kind = .{ .slice = optRef(sent) },
+        .child_type = ref(elem),
+        .is_const = is_const,
+    });
 }
 pub inline fn arrType(comptime len: Expr, comptime child: Expr, comptime sent: ?Expr) Expr {
-    return comptime .{ .array_type = .{
-        .length = ref(len),
-        .child_type = ref(child),
-        .sentinel = optRef(sent),
-    } };
+    return comptime .{
+        .array_type = .{ .length = ref(len), .child_type = ref(child), .sentinel = optRef(sent) },
+    };
 }
 pub inline fn errUnion(comptime err_set: Expr, comptime payload: Expr) Expr {
     return comptime .{
@@ -109,40 +94,38 @@ pub inline fn unwrap(comptime base: Expr) Expr {
 }
 pub inline fn slice(
     comptime base: Expr,
-    comptime start: Expr,
+    comptime beg: Expr,
     comptime end: ?Expr,
     comptime sent: ?Expr,
 ) Expr {
-    const spec = ref(Expr.Postfix.Slice{
-        .start = ref(start),
+    const slice_op: Expr.Postfix.Operation = .{ .slice = ref(Expr.Postfix.Slice{
+        .start = ref(beg),
         .end = optRef(end),
         .sentinel = optRef(sent),
-    });
-    return comptime .{ .postfix = .{ .base = ref(base), .operation = .{ .slice = spec } } };
+    }) };
+    return comptime .{ .postfix = .{ .base = ref(base), .operation = slice_op } };
 }
 pub inline fn structInit(
     comptime typ: ?Ptr,
     comptime fields: []const Expr.InitializerField,
     comptime trail: bool,
 ) Expr {
-    const init = ref(Expr.Initializer{
+    return comptime .{ .initializer = ref(Expr.Initializer{
         .type_expression = typ,
         .entries = .{ .fields = fields },
         .trailing_comma = trail,
-    });
-    return comptime .{ .initializer = init };
+    }) };
 }
 pub inline fn arrayInit(
     comptime typ: ?Ptr,
     comptime elems: []const Expr,
     comptime trail: bool,
 ) Expr {
-    const init = ref(Expr.Initializer{
+    return comptime .{ .initializer = ref(Expr.Initializer{
         .type_expression = typ,
         .entries = .{ .elements = elems },
         .trailing_comma = trail,
-    });
-    return comptime .{ .initializer = init };
+    }) };
 }
 pub inline fn callExpr(comptime callee: Expr, comptime args: []const Expr) Expr {
     return comptime .{ .call = .{ .callee = ref(callee), .arguments = args } };
@@ -151,15 +134,11 @@ pub inline fn builtinCall(comptime name: []const u8, comptime args: []const Expr
     return comptime .{ .builtin_call = .{ .name = name, .arguments = args } };
 }
 pub inline fn ifExpr(comptime cond: Expr, comptime then_val: Expr, comptime else_val: Expr) Expr {
-    const desc = ref(ControlFlow.IfExpression{
+    return comptime .{ .@"if" = ref(ControlFlow.IfExpression{
         .condition = ref(cond),
         .then_expression = ref(then_val),
         .else_expression = ref(else_val),
-    });
-    return comptime .{ .@"if" = desc };
-}
-pub inline fn catchExpr(comptime lhs: Expr, comptime name: ?[]const u8, comptime rhs: Expr) Expr {
-    return comptime .{ .@"catch" = .{ .left = ref(lhs), .capture = name, .right = ref(rhs) } };
+    }) };
 }
 
 pub fn param(name: ?[]const u8, expr: Expr) Param {
@@ -198,28 +177,18 @@ pub fn packedStruct(backing: ?Expr, members: []const Member) Container {
         .members = members,
     };
 }
-pub inline fn constDecl(
-    comptime name: []const u8,
-    comptime type_opt: ?Expr,
-    comptime val: Expr,
-) Stmt {
+pub inline fn constDecl(comptime name: []const u8, comptime typ: ?Expr, comptime val: Expr) Stmt {
     return comptime .{ .declaration = .{
         .name = name,
-        .type_expression = optRef(type_opt),
+        .type_expression = optRef(typ),
         .value = ref(val),
     } };
 }
 pub inline fn retStmt(comptime value: ?Expr) Stmt {
     return comptime .{ .expression = .{ .@"return" = optRef(value) } };
 }
-pub inline fn blockStmt(comptime body: Block) Stmt {
-    return comptime .{ .expression = .{ .block = ref(body) } };
-}
-pub inline fn assignStmt(comptime tag: ?AssignOp, comptime target: Expr, comptime val: Expr) Stmt {
-    return comptime .{ .assignment = .{ .operator = tag, .target = target, .value = val } };
-}
 pub inline fn setStmt(comptime target: Expr, comptime val: Expr) Stmt {
-    return comptime assignStmt(null, target, val);
+    return comptime .{ .assignment = .{ .target = target, .value = val } };
 }
 pub inline fn stmtBody(comptime statement: Stmt) Body {
     return comptime .{ .statement = ref(statement) };
@@ -231,12 +200,14 @@ pub inline fn blockBody(comptime statements: []const Stmt) Body {
     return comptime .{ .block = .{ .statements = statements } };
 }
 pub inline fn breakStmt(comptime label: ?[]const u8, comptime val: ?Expr) Stmt {
-    const jump = ref(Block.Jump{ .label = label, .value = val });
-    return comptime .{ .expression = .{ .@"break" = jump } };
+    return comptime .{
+        .expression = .{ .@"break" = ref(Block.Jump{ .label = label, .value = val }) },
+    };
 }
 pub inline fn contStmt(comptime label: ?[]const u8, comptime val: ?Expr) Stmt {
-    const jump = ref(Block.Jump{ .label = label, .value = val });
-    return comptime .{ .expression = .{ .@"continue" = jump } };
+    return comptime .{
+        .expression = .{ .@"continue" = ref(Block.Jump{ .label = label, .value = val }) },
+    };
 }
 pub inline fn ifStmt(
     comptime cond: Expr,
@@ -249,19 +220,12 @@ pub inline fn ifStmt(
         .else_branch = optBranch(else_body),
     }) };
 }
-pub inline fn whileStmt(
-    comptime cond: Expr,
-    comptime body: Body,
-    comptime else_body: ?Body,
-) Stmt {
+pub inline fn whileStmt(comptime cond: Expr, comptime body: Body, comptime else_body: ?Body) Stmt {
     return comptime .{ .@"while" = ref(ControlFlow.While{
         .condition = ref(cond),
         .body = body,
         .else_branch = optBranch(else_body),
     }) };
-}
-pub inline fn switchStmt(comptime desc: ControlFlow.Switch) Stmt {
-    return comptime .{ .expression = .{ .@"switch" = ref(desc) } };
 }
 pub fn cap(name: []const u8, by_pointer: bool) ControlFlow.Capture {
     return .{ .name = name, .by_pointer = by_pointer };

@@ -179,7 +179,9 @@ test "normalized AST detects precedence, grouping, ordering, modifier, and captu
 
 test "expectConstructedAst validates parity and normalizes inline vs out-of-line layouts" {
     const alloc = testing.allocator;
-    const shift_decl: zast.Declaration = .{ .value = dsl.bin(.shl, dsl.one, dsl.intLit("3")) };
+    const shift_decl: zast.Declaration = .{
+        .value = dsl.bin(.shl, dsl.one, zast.Expression.int(3)),
+    };
     try helpers.expectRenderedNamed(shift_decl, "mask", .public, "pub const mask = 1 << 3;");
 
     // Manual out-of-line `.fn_proto_multi` and `.block_semicolon` match parsed inline tags.
@@ -200,7 +202,7 @@ test "expectConstructedAst validates parity and normalizes inline vs out-of-line
     });
     const lbrace = try out.token(.l_brace, null);
     const ret_tok = try out.token(.keyword_return, null);
-    const ret_val = try ctx.emitChild(alloc, .node, dsl.ident("value"));
+    const ret_val = try ctx.emitChild(alloc, .node, zast.Expression.ident("value"));
     const ret_node = try out.addNode(.@"return", ret_tok, .{ .opt_node = ret_val.toOptional() });
     try out.syntaxList(&.{ .semicolon, .r_brace });
     const s_beg = @backingInt(try out.addExtra(&.{@backingInt(ret_node)}));
@@ -280,7 +282,7 @@ fn wideSumSource(comptime tail: []const u8) []const u8 {
 
 test "helpers doc example renders, verifies, dumps AST, and handles oversized trees" {
     const alloc = testing.allocator;
-    const answer: zast.Declaration = .{ .value = dsl.intLit("42") };
+    const answer: zast.Declaration = .{ .value = zast.Expression.int(42) };
     const rendered = try helpers.renderNamedDescription(alloc, answer, "answer", .public);
     defer alloc.free(rendered);
     try helpers.expectFormattedSource(alloc, "pub const answer=42;", rendered);
@@ -315,7 +317,7 @@ fn oracleAllocationScenario(alloc: Allocator) !void {
     const wide = wideSumSource("beta");
     try helpers.compareNormalizedSource(alloc, wide, wide);
 
-    const decl: zast.Declaration = .{ .value = dsl.intLit("42") };
+    const decl: zast.Declaration = .{ .value = zast.Expression.int(42) };
     var owned = try helpers.emitUncheckedOwned(alloc, decl, "answer", .public);
     defer owned.deinit(alloc);
     try helpers.expectConstructedAst(alloc, &owned.tree, "pub const @\"answer\" = 42;");

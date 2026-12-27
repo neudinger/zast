@@ -55,32 +55,32 @@ const arrType = dsl.arrType;
 const errUnion = dsl.errUnion;
 const callExpr = dsl.callExpr;
 
-const lhs = dsl.ident("lhs");
-const mid = dsl.ident("mid");
-const rhs = dsl.ident("rhs");
-const end_id = dsl.ident("end");
-const val = dsl.ident("val");
-const base_id = dsl.ident("items");
-const idx_id = dsl.ident("index");
-const beg_id = dsl.ident("start");
-const sent_id = dsl.ident("sentinel");
-const ptr_id = dsl.ident("ptr");
-const maybe_id = dsl.ident("maybe");
-const left_id = dsl.ident("left");
-const right_id = dsl.ident("right");
-const val_id = dsl.ident("value");
-const data_id = dsl.ident("data");
-const zero = dsl.zero;
-const one = dsl.one;
-const two = dsl.two;
-const four = dsl.four;
-const eight = dsl.eight;
-const u8_ty = dsl.u8_ty;
-const u32_ty = dsl.u32_ty;
+const lhs = Expr.ident("lhs");
+const mid = Expr.ident("mid");
+const rhs = Expr.ident("rhs");
+const end_id = Expr.ident("end");
+const val = Expr.ident("val");
+const base_id = Expr.ident("items");
+const idx_id = Expr.ident("index");
+const beg_id = Expr.ident("start");
+const sent_id = Expr.ident("sentinel");
+const ptr_id = Expr.ident("ptr");
+const maybe_id = Expr.ident("maybe");
+const left_id = Expr.ident("left");
+const right_id = Expr.ident("right");
+const val_id = Expr.ident("value");
+const data_id = Expr.ident("data");
+const zero = Expr.int(0);
+const one = Expr.int(1);
+const two = Expr.int(2);
+const four = Expr.int(4);
+const eight = Expr.int(8);
+const u8_ty = Expr.ident("u8");
+const u32_ty = Expr.ident("u32");
 const optional_u32 = optType(u32_ty);
 const const_bytes = dsl.sliceType(u8_ty, true, null);
-const try_get_type = unr(.@"try", callExpr(dsl.ident("getType"), &.{}));
-const trace_cell = index(index(dsl.ident("trace"), dsl.ident("row")), dsl.ident("col"));
+const try_get_type = unr(.@"try", callExpr(Expr.ident("getType"), &.{}));
+const trace_cell = index(index(Expr.ident("trace"), Expr.ident("row")), Expr.ident("col"));
 
 const binary_cases = [_]struct {
     BinaryOperator,
@@ -209,7 +209,7 @@ test "optional type links its question-mark token to the child type node" {
 }
 
 test "optional types compose with identifiers, qualified types, grouping, and other optionals" {
-    const qualified = comptime field(dsl.ident("schema"), "Reading");
+    const qualified = comptime field(Expr.ident("schema"), "Reading");
     const fields = comptime [_]zast.Field{
         .{ .name = "number", .type_expression = optional_u32 },
         .{ .name = "reading", .type_expression = optType(qualified) },
@@ -245,7 +245,7 @@ test "single-item pointer types link their asterisk token to the child type node
 test "single-item pointer types compose with const qualifiers, optionals, and other types" {
     const mut_ptr = comptime singlePtr(u32_ty, false);
     const const_ptr = comptime singlePtr(u32_ty, true);
-    const qualified = comptime field(dsl.ident("schema"), "Reading");
+    const qualified = comptime field(Expr.ident("schema"), "Reading");
     const fields = comptime [_]zast.Field{
         .{ .name = "mutable", .type_expression = mut_ptr },
         .{ .name = "immutable", .type_expression = const_ptr },
@@ -271,7 +271,7 @@ test "address-of links the ampersand token to the referenced field expression" {
     const alloc = testing.allocator;
     var ctx = try AstContext.init(alloc);
     defer ctx.deinit(alloc);
-    const addr_expr = comptime unr(.address_of, field(dsl.ident("reading"), "count"));
+    const addr_expr = comptime unr(.address_of, field(Expr.ident("reading"), "count"));
     const addr_idx = @backingInt(try ctx.emitChild(alloc, .node, addr_expr));
     const tags = ctx.nodes.items(.tag);
     try testing.expectEqual(.address_of, tags[addr_idx]);
@@ -306,92 +306,72 @@ test "pointer and slice forms support every const volatile allowzero combination
     };
     for (kinds) |kind_entry| {
         const prefix, const kind = kind_entry;
-        for (0..8) |flags| {
-            for ([_]bool{ false, true }) |has_align| {
-                const is_const = flags & 1 != 0;
-                const is_vol = flags & 2 != 0;
-                const is_az = flags & 4 != 0;
-                const ptr_spec: Expr.PointerType = .{
-                    .kind = kind,
-                    .child_type = dsl.ref(u8_ty),
-                    .is_const = is_const,
-                    .is_volatile = is_vol,
-                    .is_allowzero = is_az,
-                    .alignment = if (has_align) dsl.ref(eight) else null,
-                };
-                const decl: Decl = .{ .value = .{ .pointer_type = &ptr_spec } };
-                const expected = try std.fmt.allocPrintSentinel(
-                    alloc,
-                    "pub const Generated = {s}{s}{s}{s}{s}u8;",
-                    .{
-                        prefix,
-                        if (has_align) "align(8) " else "",
-                        if (is_const) "const " else "",
-                        if (is_vol) "volatile " else "",
-                        if (is_az) "allowzero " else "",
-                    },
-                    0,
-                );
-                defer alloc.free(expected);
-                if (kind == .c and is_az) {
-                    const err = error.UnsupportedPointerQualifier;
-                    try helpers.expectCheckedRejected(decl, "Generated", err);
-                    var owned = try helpers.emitUncheckedOwned(alloc, decl, "Generated", .public);
-                    defer owned.deinit(alloc);
-                    try helpers.expectConstructedAst(alloc, &owned.tree, expected);
-                } else try helpers.expectRendered(decl, expected);
-            }
+        for (0..16) |flags| {
+            const is_const = flags & 1 != 0;
+            const is_vol = flags & 2 != 0;
+            const is_az = flags & 4 != 0;
+            const has_align = flags & 8 != 0;
+            const ptr_spec: Expr.PointerType = .{
+                .kind = kind,
+                .child_type = dsl.ref(u8_ty),
+                .is_const = is_const,
+                .is_volatile = is_vol,
+                .is_allowzero = is_az,
+                .alignment = if (has_align) dsl.ref(eight) else null,
+            };
+            const decl: Decl = .{ .value = .{ .pointer_type = &ptr_spec } };
+            const expected = try std.fmt.allocPrintSentinel(
+                alloc,
+                "pub const Generated = {s}{s}{s}{s}{s}u8;",
+                .{
+                    prefix,
+                    if (has_align) "align(8) " else "",
+                    if (is_const) "const " else "",
+                    if (is_vol) "volatile " else "",
+                    if (is_az) "allowzero " else "",
+                },
+                0,
+            );
+            defer alloc.free(expected);
+            if (kind == .c and is_az) {
+                const err = error.UnsupportedPointerQualifier;
+                try helpers.expectCheckedRejected(decl, "Generated", err);
+                var owned = try helpers.emitUncheckedOwned(alloc, decl, "Generated", .public);
+                defer owned.deinit(alloc);
+                try helpers.expectConstructedAst(alloc, &owned.tree, expected);
+            } else try helpers.expectRendered(decl, expected);
         }
     }
 }
 
 test "pointer_type addrspace emits ptr_type with exact AST parity" {
-    const alloc = testing.allocator;
-    const spacePtr = struct {
-        inline fn make(
-            comptime kind: Expr.PointerType.Kind,
-            comptime alignment: ?*const Expr,
-            comptime is_const: bool,
-        ) Expr {
-            return comptime dsl.ptrType(.{
+    const check = struct {
+        fn run(
+            kind: Expr.PointerType.Kind,
+            align_p: ?*const Expr,
+            is_const: bool,
+            name: []const u8,
+            want: [:0]const u8,
+        ) !void {
+            errdefer std.debug.print("Pointer addrspace case: {s}\n", .{name});
+            const spec: Expr.PointerType = .{
                 .kind = kind,
-                .child_type = dsl.ref(u8_ty),
-                .alignment = alignment,
-                .@"addrspace" = dsl.ref(dsl.enumLit("generic")),
+                .child_type = Expr.identPtr("u8"),
+                .alignment = align_p,
+                .@"addrspace" = Expr.tagPtr("generic"),
                 .is_const = is_const,
-            });
+            };
+            const decl: Decl = .{ .value = .{ .pointer_type = &spec } };
+            return helpers.expectRenderedTag(decl, name, .public, .root_init, .ptr_type, want);
         }
-    }.make;
-    const cases = comptime [_]struct { Expr, []const u8, [:0]const u8 }{
-        .{
-            spacePtr(.single, null, false),
-            "SingleSpace",
-            "pub const SingleSpace = *addrspace(.generic) u8;",
-        },
-        .{
-            spacePtr(.{ .many = null }, dsl.ref(four), true),
-            "ManyAlignedSpace",
-            "pub const ManyAlignedSpace = [*]align(4) addrspace(.generic) const u8;",
-        },
-        .{
-            spacePtr(.{ .slice = dsl.ref(zero) }, null, true),
-            "SliceSentSpace",
-            "pub const SliceSentSpace = [:0]addrspace(.generic) const u8;",
-        },
-        .{
-            spacePtr(.c, null, false),
-            "CPtrSpace",
-            "pub const CPtrSpace = [*c]addrspace(.generic) u8;",
-        },
-    };
-    for (cases) |entry| {
-        errdefer std.debug.print("Pointer addrspace case: {s}\n", .{entry[1]});
-        const decl: Decl = .{ .value = entry[0] };
-        var owned = try helpers.emitOwnedDeclaration(alloc, decl, entry[1], .public);
-        defer owned.deinit(alloc);
-        try testing.expectEqual(.ptr_type, owned.tree.nodeTag(helpers.rootInitNode(&owned.tree)));
-        try helpers.expectConstructedAst(alloc, &owned.tree, entry[2]);
-    }
+    }.run;
+    try check(.single, null, false, "SingleSpace", "pub const SingleSpace = " ++
+        "*addrspace(.generic) u8;");
+    try check(.{ .many = null }, Expr.intPtr(4), true, "ManyAlignedSpace", "pub const " ++
+        "ManyAlignedSpace = [*]align(4) addrspace(.generic) const u8;");
+    try check(.{ .slice = Expr.intPtr(0) }, null, true, "SliceSentSpace", "pub const " ++
+        "SliceSentSpace = [:0]addrspace(.generic) const u8;");
+    try check(.c, null, false, "CPtrSpace", "pub const CPtrSpace = [*c]addrspace(.generic) u8;");
 }
 
 test "array nodes preserve length sentinel and nested child links" {
@@ -425,55 +405,55 @@ test "array nodes preserve length sentinel and nested child links" {
 
 test "pointer layouts preserve independent sentinel alignment and element links" {
     const alloc = testing.allocator;
-    for ([_]bool{ false, true }) |has_sent| {
-        for ([_]bool{ false, true }) |has_align| {
-            var ctx = try AstContext.init(alloc);
-            defer ctx.deinit(alloc);
-            const ptr_spec: Expr.PointerType = .{
-                .kind = .{ .many = if (has_sent) dsl.ref(zero) else null },
-                .child_type = dsl.ref(u8_ty),
-                .alignment = if (has_align) dsl.ref(eight) else null,
-            };
-            const ptr_expr: Expr = .{ .pointer_type = &ptr_spec };
-            const ptr_idx = @backingInt(try ctx.emitChild(alloc, .node, ptr_expr));
-            const tags = ctx.nodes.items(.tag);
-            const main_toks = ctx.nodes.items(.main_token);
-            const extra = ctx.extra_data.items;
-            const want_tag: Ast.Node.Tag = if (has_sent and has_align)
-                .ptr_type
-            else if (has_sent)
-                .ptr_type_sentinel
-            else
-                .ptr_type_aligned;
-            try testing.expectEqual(want_tag, tags[ptr_idx]);
-            try testing.expectEqual(.l_bracket, ctx.tokens.items(.tag)[main_toks[ptr_idx]]);
-            if (has_sent and has_align) {
-                const extra_idx, const child_node = ctx.nodes.items(.data)[ptr_idx].extra_and_node;
-                const base = @backingInt(extra_idx);
-                const sent_node: Ast.Node.OptionalIndex = @fromBackingInt(extra[base]);
-                const align_node: Ast.Node.OptionalIndex = @fromBackingInt(extra[base + 1]);
-                const space_node: Ast.Node.OptionalIndex = @fromBackingInt(extra[base + 2]);
-                try testing.expect(sent_node != align_node);
-                const sent_idx = @backingInt(sent_node.unwrap().?);
-                const align_idx = @backingInt(align_node.unwrap().?);
-                try testing.expectEqual(.number_literal, tags[sent_idx]);
-                try testing.expectEqual(.number_literal, tags[align_idx]);
-                const starts = ctx.tokens.items(.start);
-                const src = ctx.source.items;
-                try testing.expectEqualStrings("0", src[starts[main_toks[sent_idx]]..][0..1]);
-                try testing.expectEqualStrings("8", src[starts[main_toks[align_idx]]..][0..1]);
-                try testing.expectEqual(.none, space_node);
-                try testing.expectEqual(.identifier, tags[@backingInt(child_node)]);
-            } else {
-                const data = ctx.nodes.items(.data)[ptr_idx].opt_node_and_node;
-                const opt_node, const child_node = data;
-                try testing.expectEqual(has_sent or has_align, opt_node != .none);
-                if (opt_node.unwrap()) |present| {
-                    try testing.expectEqual(.number_literal, tags[@backingInt(present)]);
-                }
-                try testing.expectEqual(.identifier, tags[@backingInt(child_node)]);
-                try testing.expectEqual(@as(usize, 0), extra.len);
-            }
+    for (0..4) |flags| {
+        const has_sent = flags & 1 != 0;
+        const has_align = flags & 2 != 0;
+        var ctx = try AstContext.init(alloc);
+        defer ctx.deinit(alloc);
+        const ptr_spec: Expr.PointerType = .{
+            .kind = .{ .many = if (has_sent) dsl.ref(zero) else null },
+            .child_type = dsl.ref(u8_ty),
+            .alignment = if (has_align) dsl.ref(eight) else null,
+        };
+        const ptr_expr: Expr = .{ .pointer_type = &ptr_spec };
+        const ptr_idx = @backingInt(try ctx.emitChild(alloc, .node, ptr_expr));
+        const tags = ctx.nodes.items(.tag);
+        const main_toks = ctx.nodes.items(.main_token);
+        const extra = ctx.extra_data.items;
+        const want_tag: Ast.Node.Tag = if (has_sent and has_align)
+            .ptr_type
+        else if (has_sent)
+            .ptr_type_sentinel
+        else
+            .ptr_type_aligned;
+        try testing.expectEqual(want_tag, tags[ptr_idx]);
+        try testing.expectEqual(.l_bracket, ctx.tokens.items(.tag)[main_toks[ptr_idx]]);
+        if (has_sent and has_align) {
+            const extra_idx, const child_node = ctx.nodes.items(.data)[ptr_idx].extra_and_node;
+            const base = @backingInt(extra_idx);
+            const sent_node: Ast.Node.OptionalIndex = @fromBackingInt(extra[base]);
+            const align_node: Ast.Node.OptionalIndex = @fromBackingInt(extra[base + 1]);
+            try testing.expect(sent_node != align_node);
+            const sent_idx = @backingInt(sent_node.unwrap().?);
+            const align_idx = @backingInt(align_node.unwrap().?);
+            try testing.expectEqual(.number_literal, tags[sent_idx]);
+            try testing.expectEqual(.number_literal, tags[align_idx]);
+            const starts = ctx.tokens.items(.start);
+            const src = ctx.source.items;
+            try testing.expectEqualStrings("0", src[starts[main_toks[sent_idx]]..][0..1]);
+            try testing.expectEqualStrings("8", src[starts[main_toks[align_idx]]..][0..1]);
+            try testing.expectEqual(
+                Ast.Node.OptionalIndex.none,
+                @as(Ast.Node.OptionalIndex, @fromBackingInt(extra[base + 2])),
+            );
+            try testing.expectEqual(.identifier, tags[@backingInt(child_node)]);
+        } else {
+            const opt_node, const child_node = ctx.nodes.items(.data)[ptr_idx].opt_node_and_node;
+            try testing.expectEqual(has_sent or has_align, opt_node != .none);
+            if (opt_node.unwrap()) |present|
+                try testing.expectEqual(.number_literal, tags[@backingInt(present)]);
+            try testing.expectEqual(.identifier, tags[@backingInt(child_node)]);
+            try testing.expectEqual(@as(usize, 0), extra.len);
         }
     }
 }
@@ -489,7 +469,7 @@ test "error sets support empty sets and complete escaped identifier spellings" {
 }
 
 test "error unions preserve prefix payload and left operand grouping" {
-    const read_error = comptime dsl.ident("ReadError");
+    const read_error = comptime Expr.ident("ReadError");
     const inline_errors: Expr = .{ .error_set_type = &.{ "InvalidData", "Truncated" } };
     const result_type = comptime errUnion(read_error, const_bytes);
     // These cases check syntax and precedence, including deliberately unresolved
@@ -584,17 +564,17 @@ test "multiline strings, error values, and unreachable emit with exact parity" {
 }
 
 test "ordinary and builtin calls render standard library calls and type expressions" {
-    const std_id = comptime dsl.ident("std");
+    const std_id = comptime Expr.ident("std");
     const self_ty = comptime dsl.builtinCall("@This", &.{});
-    const field_ty = comptime dsl.builtinCall("@FieldType", &.{ self_ty, dsl.strLit("\"value\"") });
-    const enum_arr = comptime callExpr(field(std_id, "EnumArray"), &.{ dsl.ident("Tag"), u32_ty });
+    const field_ty = comptime dsl.builtinCall("@FieldType", &.{ self_ty, Expr.str("value") });
+    const enum_arr = comptime callExpr(field(std_id, "EnumArray"), &.{ Expr.ident("Tag"), u32_ty });
     try helpers.expectExprCases(testing.allocator, &.{
         .{
-            callExpr(field(field(std_id, "math"), "rotl"), &.{ u8_ty, dsl.intLit("21"), one }),
+            callExpr(field(field(std_id, "math"), "rotl"), &.{ u8_ty, Expr.int(21), one }),
             "std.math.rotl(u8, 21, 1)",
         },
         .{ enum_arr, "std.EnumArray(Tag, u32)" },
-        .{ dsl.builtinCall("@import", &.{dsl.strLit("\"std\"")}), "@import(\"std\")" },
+        .{ dsl.builtinCall("@import", &.{Expr.str("std")}), "@import(\"std\")" },
         .{ self_ty, "@This()" },
         .{ field_ty, "@FieldType(@This(), \"value\")" },
         .{ optType(field_ty), "?@FieldType(@This(), \"value\")" },
@@ -603,12 +583,12 @@ test "ordinary and builtin calls render standard library calls and type expressi
 
 test "call layouts preserve tokens and ordered arguments across inline boundaries" {
     const alloc = testing.allocator;
-    const callee = comptime dsl.ident("convert");
+    const callee = comptime Expr.ident("convert");
     const arguments = comptime [_]Expr{
-        dsl.ident("first"),
-        dsl.ident("second"),
-        dsl.ident("third"),
-        dsl.ident("fourth"),
+        Expr.ident("first"),
+        Expr.ident("second"),
+        Expr.ident("third"),
+        Expr.ident("fourth"),
     };
     // Arbitrary argument counts test AST syntax, not builtin arity/type checking.
     for ([_]bool{ false, true }) |is_builtin| {
@@ -664,11 +644,11 @@ test "call layouts preserve tokens and ordered arguments across inline boundarie
 }
 
 test "calls preserve callee precedence and compose with suffix and prefix expressions" {
-    const read_fn = comptime dsl.ident("read");
-    const bytes_args = comptime [_]Expr{dsl.ident("bytes")};
+    const read_fn = comptime Expr.ident("read");
+    const bytes_args = comptime [_]Expr{Expr.ident("bytes")};
     const empty_call = comptime callExpr(read_fn, &.{});
     const read_call = comptime callExpr(read_fn, &bytes_args);
-    const std_import = comptime dsl.builtinCall("@import", &.{dsl.strLit("\"std\"")});
+    const std_import = comptime dsl.builtinCall("@import", &.{Expr.str("std")});
     // Some callees are deliberately unresolved: these assertions check grouping.
     try helpers.expectExprCases(testing.allocator, &.{
         .{ empty_call, "read()" },
@@ -703,11 +683,11 @@ test "enum literals use a period followed by an identifier main token" {
 }
 
 test "initializers render descriptors, empty values, positional elements and explicit types" {
-    const options_ty = comptime dsl.ident("Options");
+    const options_ty = comptime Expr.ident("Options");
     const fields = comptime [_]Expr.InitializerField{
-        .{ .name = "required", .value = dsl.ident("true") },
-        .{ .name = "kind", .value = dsl.enumLit("string") },
-        .{ .name = "@\"error\"", .value = dsl.enumLit("unknown") },
+        .{ .name = "required", .value = Expr.ident("true") },
+        .{ .name = "kind", .value = Expr.tag("string") },
+        .{ .name = "@\"error\"", .value = Expr.tag("unknown") },
     };
     const elements = comptime [_]Expr{ one, two };
     try helpers.expectExprCases(testing.allocator, &.{
@@ -725,7 +705,7 @@ test "initializers render descriptors, empty values, positional elements and exp
         .{ dsl.arrayInit(null, &elements, false), ".{ 1, 2 }" },
         .{ dsl.arrayInit(dsl.ref(arrType(two, u8_ty, null)), &elements, false), "[2]u8{ 1, 2 }" },
         .{
-            callExpr(dsl.ident("Schema"), &.{
+            callExpr(Expr.ident("Schema"), &.{
                 dsl.builtinCall("@This", &.{}),
                 dsl.structInit(null, &fields, false),
             }),
@@ -736,13 +716,8 @@ test "initializers render descriptors, empty values, positional elements and exp
 
 test "initializer layouts match parsed ASTs at every inline boundary and trailing comma form" {
     const alloc = testing.allocator;
-    const type_expr = comptime dsl.ident("Values");
-    const elements = comptime [_]Expr{
-        dsl.intLit("10"),
-        dsl.intLit("20"),
-        dsl.intLit("30"),
-        dsl.intLit("40"),
-    };
+    const type_expr = comptime Expr.ident("Values");
+    const elements = comptime [_]Expr{ Expr.int(10), Expr.int(20), Expr.int(30), Expr.int(40) };
     const fields = comptime [_]Expr.InitializerField{
         .{ .name = "first", .value = elements[0] },
         .{ .name = "second", .value = elements[1] },
@@ -750,96 +725,80 @@ test "initializer layouts match parsed ASTs at every inline boundary and trailin
         .{ .name = "fourth", .value = elements[3] },
     };
     // Values is deliberately unresolved: this matrix checks all parser layouts.
-    for ([_]bool{ false, true }) |named| {
-        for ([_]bool{ false, true }) |explicit_type| {
-            for ([_]bool{ false, true }) |trailing_comma| {
-                for (0..elements.len + 1) |entry_count| {
-                    var ctx = try AstContext.init(alloc);
-                    defer ctx.deinit(alloc);
-                    const init_desc: Expr.Initializer = .{
-                        .type_expression = if (explicit_type) &type_expr else null,
-                        .entries = if (named)
-                            .{ .fields = fields[0..entry_count] }
-                        else
-                            .{ .elements = elements[0..entry_count] },
-                        .trailing_comma = trailing_comma,
-                    };
-                    const init_decl: Decl = .{ .value = .{ .initializer = &init_desc } };
-                    try ctx.emitChecked(alloc, init_decl, "Generated", .public);
-                    const uses_extra = entry_count > @as(usize, if (explicit_type) 1 else 2);
-                    const extra_words: usize = if (uses_extra)
-                        entry_count + @as(usize, if (explicit_type) 2 else 0)
-                    else
-                        0;
-                    try testing.expectEqual(extra_words, ctx.extra_data.items.len);
-                    var owned = try ctx.finishOwned(alloc);
-                    defer owned.deinit(alloc);
-                    const tree = &owned.tree;
-                    var parsed = try Ast.parse(alloc, owned.source, .{ .mode = .zig });
-                    defer parsed.deinit(alloc);
-                    try testing.expectEqual(@as(usize, 0), parsed.errors.len);
-                    try testing.expectEqualSlices(
-                        Token.Tag,
-                        parsed.tokens.items(.tag),
-                        tree.tokens.items(.tag),
-                    );
-                    const init_node = helpers.rootInitNode(tree);
-                    const parsed_node = helpers.rootInitNode(&parsed);
-                    try testing.expectEqual(parsed.nodeTag(parsed_node), tree.nodeTag(init_node));
-                    try testing.expectEqual(
-                        parsed.firstToken(parsed_node),
-                        tree.firstToken(init_node),
-                    );
-                    try testing.expectEqual(
-                        parsed.lastToken(parsed_node),
-                        tree.lastToken(init_node),
-                    );
-                    const open_tok = tree.nodeMainToken(init_node);
-                    try testing.expectEqual(.l_brace, tree.tokenTag(open_tok));
-                    try testing.expectEqual(
-                        trailing_comma and entry_count != 0,
-                        tree.tokenTag(tree.lastToken(init_node) - 1) == .comma,
-                    );
-                    var entry_buf: [2]Ast.Node.Index = undefined;
-                    const is_struct = named or entry_count == 0;
-                    const child_nodes, const type_node = if (is_struct) entries_blk: {
-                        const full = tree.fullStructInit(&entry_buf, init_node).?.ast;
-                        break :entries_blk .{ full.fields, full.type_expr };
-                    } else entries_blk: {
-                        const full = tree.fullArrayInit(&entry_buf, init_node).?.ast;
-                        break :entries_blk .{ full.elements, full.type_expr };
-                    };
-                    try testing.expectEqual(explicit_type, type_node != .none);
-                    if (type_node.unwrap()) |child_ty| {
-                        try helpers.expectIdent(tree, child_ty, "Values");
-                    } else try testing.expectEqual(.period, tree.tokenTag(open_tok - 1));
-                    try testing.expectEqual(entry_count, child_nodes.len);
-                    for (child_nodes, 0..) |child_node, child_idx| {
-                        try testing.expectEqual(.number_literal, tree.nodeTag(child_node));
-                        const want_lit = elements[child_idx].integer_literal;
-                        try helpers.expectIdent(tree, child_node, want_lit);
-                        if (named) {
-                            const first_tok = tree.firstToken(child_node);
-                            try testing.expectEqual(.period, tree.tokenTag(first_tok - 3));
-                            try testing.expectEqualStrings(
-                                fields[child_idx].name,
-                                tree.tokenSlice(first_tok - 2),
-                            );
-                            try testing.expectEqual(.equal, tree.tokenTag(first_tok - 1));
-                        }
-                    }
-                    try helpers.expectConstructedAst(alloc, tree, owned.source);
+    for (0..8) |flags| {
+        const named = flags & 1 != 0;
+        const explicit_type = flags & 2 != 0;
+        const trailing_comma = flags & 4 != 0;
+        for (0..elements.len + 1) |entry_count| {
+            var ctx = try AstContext.init(alloc);
+            defer ctx.deinit(alloc);
+            const init_desc: Expr.Initializer = .{
+                .type_expression = if (explicit_type) &type_expr else null,
+                .entries = if (named)
+                    .{ .fields = fields[0..entry_count] }
+                else
+                    .{ .elements = elements[0..entry_count] },
+                .trailing_comma = trailing_comma,
+            };
+            const init_decl: Decl = .{ .value = .{ .initializer = &init_desc } };
+            try ctx.emitChecked(alloc, init_decl, "Generated", .public);
+            const uses_extra = entry_count > @as(usize, if (explicit_type) 1 else 2);
+            const extra_words: usize = if (uses_extra)
+                entry_count + @as(usize, if (explicit_type) 2 else 0)
+            else
+                0;
+            try testing.expectEqual(extra_words, ctx.extra_data.items.len);
+            var owned = try ctx.finishOwned(alloc);
+            defer owned.deinit(alloc);
+            const tree = &owned.tree;
+            var parsed = try Ast.parse(alloc, owned.source, .{ .mode = .zig });
+            defer parsed.deinit(alloc);
+            const init_node = helpers.rootInitNode(tree);
+            const parsed_node = helpers.rootInitNode(&parsed);
+            try testing.expectEqual(parsed.nodeTag(parsed_node), tree.nodeTag(init_node));
+            try testing.expectEqual(parsed.firstToken(parsed_node), tree.firstToken(init_node));
+            try testing.expectEqual(parsed.lastToken(parsed_node), tree.lastToken(init_node));
+            const open_tok = tree.nodeMainToken(init_node);
+            try testing.expectEqual(.l_brace, tree.tokenTag(open_tok));
+            try testing.expectEqual(
+                trailing_comma and entry_count != 0,
+                tree.tokenTag(tree.lastToken(init_node) - 1) == .comma,
+            );
+            var entry_buf: [2]Ast.Node.Index = undefined;
+            const child_nodes, const type_node = if (named or entry_count == 0) entries_blk: {
+                const full = tree.fullStructInit(&entry_buf, init_node).?.ast;
+                break :entries_blk .{ full.fields, full.type_expr };
+            } else entries_blk: {
+                const full = tree.fullArrayInit(&entry_buf, init_node).?.ast;
+                break :entries_blk .{ full.elements, full.type_expr };
+            };
+            try testing.expectEqual(explicit_type, type_node != .none);
+            if (type_node.unwrap()) |child_ty|
+                try helpers.expectIdent(tree, child_ty, "Values")
+            else
+                try testing.expectEqual(.period, tree.tokenTag(open_tok - 1));
+            try testing.expectEqual(entry_count, child_nodes.len);
+            for (child_nodes, 0..) |child_node, child_idx| {
+                try testing.expectEqual(.number_literal, tree.nodeTag(child_node));
+                try helpers.expectIdent(tree, child_node, elements[child_idx].integer_literal);
+                if (named) {
+                    const first_tok = tree.firstToken(child_node);
+                    try testing.expectEqual(.period, tree.tokenTag(first_tok - 3));
+                    const got_field = tree.tokenSlice(first_tok - 2);
+                    try testing.expectEqualStrings(fields[child_idx].name, got_field);
+                    try testing.expectEqual(.equal, tree.tokenTag(first_tok - 1));
                 }
             }
+            try helpers.expectConstructedAst(alloc, tree, owned.source);
         }
     }
 }
 
 test "initializers compose with type expressions, operators, calls and member access" {
-    const options_ty = comptime dsl.ident("Options");
+    const options_ty = comptime Expr.ident("Options");
     const empty_opts = comptime dsl.structInit(dsl.ref(options_ty), &.{}, false);
     const req_field = comptime [_]Expr.InitializerField{
-        .{ .name = "required", .value = dsl.ident("true") },
+        .{ .name = "required", .value = Expr.ident("true") },
     };
     const inferred = comptime dsl.structInit(null, &req_field, false);
     // Some operands are intentionally ill-typed; this checks grammar and grouping.
@@ -857,25 +816,19 @@ test "initializers compose with type expressions, operators, calls and member ac
 test "access, slice, deref, and unwrap emit exact Zig 0.17.0 tokens, tags, and extra_data" {
     const alloc = testing.allocator;
 
+    const check = emitAndCheckExpr;
     // 1. `.index` -> `.array_access`, `.l_bracket`, `.node_and_node`, 0 extra words.
-    var idx_owned = try emitAndCheckExpr(
-        alloc,
-        comptime index(base_id, idx_id),
-        .array_access,
-        .l_bracket,
-        null,
-        0,
-        "items[index]",
-    );
-    defer idx_owned.deinit(alloc);
-    const idx_tree = &idx_owned.tree;
-    const idx_pair = idx_tree.nodeData(helpers.rootInitNode(idx_tree)).node_and_node;
-    try helpers.expectIdent(idx_tree, idx_pair[0], "items");
-    try helpers.expectIdent(idx_tree, idx_pair[1], "index");
+    {
+        const idx_expr = comptime index(base_id, idx_id);
+        var owned = try check(alloc, idx_expr, .array_access, .l_bracket, null, 0, "items[index]");
+        defer owned.deinit(alloc);
+        const pair = owned.tree.nodeData(helpers.rootInitNode(&owned.tree)).node_and_node;
+        try helpers.expectIdent(&owned.tree, pair[0], "items");
+        try helpers.expectIdent(&owned.tree, pair[1], "index");
+    }
 
     // 2. All 4 slice combinations -> `.slice_open`, `.slice`, closed/open `.slice_sentinel`.
-    const SliceRow = struct { Expr, Ast.Node.Tag, usize, ?[]const u8, ?[]const u8, []const u8 };
-    const slice_cases = comptime [_]SliceRow{
+    for (comptime [_]struct { Expr, Ast.Node.Tag, usize, ?[]const u8, ?[]const u8, []const u8 }{
         .{ slice(base_id, beg_id, null, null), .slice_open, 0, null, null, "items[start..]" },
         .{ slice(base_id, beg_id, end_id, null), .slice, 2, "end", null, "items[start..end]" },
         .{
@@ -894,17 +847,8 @@ test "access, slice, deref, and unwrap emit exact Zig 0.17.0 tokens, tags, and e
             "sentinel",
             "items[start.. :sentinel]",
         },
-    };
-    for (slice_cases) |case| {
-        var owned = try emitAndCheckExpr(
-            alloc,
-            case[0],
-            case[1],
-            .l_bracket,
-            null,
-            case[2],
-            case[5],
-        );
+    }) |case| {
+        var owned = try check(alloc, case[0], case[1], .l_bracket, null, case[2], case[5]);
         defer owned.deinit(alloc);
         const info = owned.tree.fullSlice(helpers.rootInitNode(&owned.tree)).?;
         try helpers.expectIdent(&owned.tree, info.ast.sliced, "items");
@@ -913,43 +857,29 @@ test "access, slice, deref, and unwrap emit exact Zig 0.17.0 tokens, tags, and e
         try helpers.expectOptIdent(&owned.tree, info.ast.sentinel, case[4]);
     }
 
-    // 3. `.deref` -> single `.period_asterisk` token, `.node` payload, 0 extra words.
-    var deref_owned = try emitAndCheckExpr(
-        alloc,
-        comptime deref(ptr_id),
-        .deref,
-        .period_asterisk,
-        ".*",
-        0,
-        "ptr.*",
-    );
-    defer deref_owned.deinit(alloc);
-    const dtree = &deref_owned.tree;
-    try helpers.expectIdent(dtree, dtree.nodeData(helpers.rootInitNode(dtree)).node, "ptr");
+    // 3 & 4. `.deref` (`.period_asterisk`, `.node`) and `.unwrap_optional` (`.period` + `?`).
+    {
+        const deref_ex = comptime deref(ptr_id);
+        var deref_o = try check(alloc, deref_ex, .deref, .period_asterisk, ".*", 0, "ptr.*");
+        defer deref_o.deinit(alloc);
+        const deref_inner = deref_o.tree.nodeData(helpers.rootInitNode(&deref_o.tree)).node;
+        try helpers.expectIdent(&deref_o.tree, deref_inner, "ptr");
 
-    // 4. `.unwrap_optional` -> `.period` main token + `.question_mark` in `.node_and_token`.
-    var unwrap_owned = try emitAndCheckExpr(
-        alloc,
-        comptime unwrap(maybe_id),
-        .unwrap_optional,
-        .period,
-        null,
-        0,
-        "maybe.?",
-    );
-    defer unwrap_owned.deinit(alloc);
-    const utree = &unwrap_owned.tree;
-    const unw_pair = utree.nodeData(helpers.rootInitNode(utree)).node_and_token;
-    try testing.expectEqual(Token.Tag.question_mark, utree.tokenTag(unw_pair[1]));
-    try helpers.expectIdent(utree, unw_pair[0], "maybe");
+        const unw_ex = comptime unwrap(maybe_id);
+        var unw_o = try check(alloc, unw_ex, .unwrap_optional, .period, null, 0, "maybe.?");
+        defer unw_o.deinit(alloc);
+        const pair = unw_o.tree.nodeData(helpers.rootInitNode(&unw_o.tree)).node_and_token;
+        try testing.expectEqual(Token.Tag.question_mark, unw_o.tree.tokenTag(pair[1]));
+        try helpers.expectIdent(&unw_o.tree, pair[0], "maybe");
+    }
 }
 
 test "nested slices inside slice bounds preserve extra_data indices" {
     const outer = comptime slice(
-        dsl.ident("buffer"),
-        index(slice(dsl.ident("starts"), zero, one, null), zero),
-        index(slice(dsl.ident("ends"), one, two, null), zero),
-        index(slice(dsl.ident("sentinels"), zero, one, null), zero),
+        Expr.ident("buffer"),
+        index(slice(Expr.ident("starts"), zero, one, null), zero),
+        index(slice(Expr.ident("ends"), one, two, null), zero),
+        index(slice(Expr.ident("sentinels"), zero, one, null), zero),
     );
     try helpers.expectExpr(
         testing.allocator,
@@ -964,7 +894,7 @@ test "dot-leading slice upper bounds group cleanly for ordinary and sentinel sli
     const limit_field = comptime field(limit_struct, "limit");
     const tuple_init = comptime dsl.arrayInit(null, &.{ one, two }, false);
     const tuple_idx = comptime index(tuple_init, zero);
-    const enum_bound = comptime dsl.enumLit("limit");
+    const enum_bound = comptime Expr.tag("limit");
     const sat_bin = comptime bin(.add_sat, limit_field, one);
     const ptr_deref = comptime deref(field(tuple_idx, "ptr"));
     const enum_len = comptime callExpr(field(enum_bound, "len"), &.{});
@@ -995,12 +925,12 @@ test "dot-leading slice upper bounds group cleanly for ordinary and sentinel sli
 
 test "postfix access precedence, chaining, grouping, and type composition preserve ASTs" {
     const sum = comptime bin(.add, left_id, right_id);
-    const get_slice = comptime callExpr(dsl.ident("getSlice"), &.{val_id});
-    const try_opt = comptime unr(.@"try", callExpr(dsl.ident("getOpt"), &.{}));
-    const opts_init = comptime dsl.structInit(dsl.ref(dsl.ident("Options")), &.{}, false);
-    const err_item = comptime errUnion(dsl.ident("ErrorSet"), dsl.ident("Item"));
-    const off_plus = comptime bin(.add, dsl.ident("offset"), one);
-    const types_zero = comptime index(dsl.ident("types"), zero);
+    const get_slice = comptime callExpr(Expr.ident("getSlice"), &.{val_id});
+    const try_opt = comptime unr(.@"try", callExpr(Expr.ident("getOpt"), &.{}));
+    const opts_init = comptime dsl.structInit(Expr.identPtr("Options"), &.{}, false);
+    const err_item = comptime errUnion(Expr.ident("ErrorSet"), Expr.ident("Item"));
+    const off_plus = comptime bin(.add, Expr.ident("offset"), one);
+    const types_zero = comptime index(Expr.ident("types"), zero);
 
     for (comptime [_]Expr{
         field(base_id, "len"),
@@ -1012,7 +942,7 @@ test "postfix access precedence, chaining, grouping, and type composition preser
 
     try helpers.expectExprCases(testing.allocator, &.{
         .{ trace_cell, "trace[row][col]" },
-        .{ index(dsl.ident("current"), off_plus), "current[offset + 1]" },
+        .{ index(Expr.ident("current"), off_plus), "current[offset + 1]" },
         .{
             unwrap(deref(field(index(get_slice, off_plus), "field"))),
             "getSlice(value)[offset + 1].field.*.?",
@@ -1030,17 +960,17 @@ test "postfix access precedence, chaining, grouping, and type composition preser
         .{ unwrap(try_opt), "(try getOpt()).?" },
         .{ index(opts_init, zero), "(Options{})[0]" },
         .{ deref(opts_init), "(Options{}).*" },
-        .{ deref(optType(dsl.ident("Item"))), "(?Item).*" },
+        .{ deref(optType(Expr.ident("Item"))), "(?Item).*" },
         .{ unwrap(err_item), "(ErrorSet!Item).?" },
         .{ unr(.negation, index(base_id, idx_id)), "-items[index]" },
         .{ unr(.address_of, index(base_id, idx_id)), "&items[index]" },
-        .{ unr(.bool_not, index(dsl.ident("flags"), idx_id)), "!flags[index]" },
+        .{ unr(.bool_not, index(Expr.ident("flags"), idx_id)), "!flags[index]" },
         .{ bin(.add, index(base_id, zero), index(base_id, one)), "items[0] + items[1]" },
         .{
-            slice(dsl.ident("buffer"), off_plus, bin(.sub, dsl.ident("limit"), one), null),
+            slice(Expr.ident("buffer"), off_plus, bin(.sub, Expr.ident("limit"), one), null),
             "buffer[offset + 1 .. limit - 1]",
         },
-        .{ errUnion(index(dsl.ident("errors"), zero), u32_ty), "errors[0]!u32" },
+        .{ errUnion(index(Expr.ident("errors"), zero), u32_ty), "errors[0]!u32" },
         .{ optType(types_zero), "?types[0]" },
         .{ dsl.structInit(dsl.ref(types_zero), &.{}, false), "types[0]{}" },
         .{ index(grouped(base_id), idx_id), "(items)[index]" },
@@ -1050,7 +980,7 @@ test "postfix access precedence, chaining, grouping, and type composition preser
     // Suffix access inside `TypeExpr` slots emits without spurious parens.
     const alias_fn: zast.FunctionDeclaration = comptime .{
         .parameters = &.{dsl.param(null, types_zero)},
-        .return_type = index(dsl.ident("types"), one),
+        .return_type = index(Expr.ident("types"), one),
     };
     try helpers.expectRenderedNamed(
         Decl{ .value = Expr.fromType(&alias_fn) },
@@ -1063,7 +993,7 @@ test "postfix access precedence, chaining, grouping, and type composition preser
 test "lvalue assignments accept indexing, nested indexing, dereference, and unwrap targets" {
     const data_slice = comptime slice(data_id, zero, two, null);
     const update_fn: zast.FunctionDeclaration = .{ .body = .{ .statements = &.{
-        dsl.setStmt(index(dsl.ident("constraints"), zero), val_id),
+        dsl.setStmt(index(Expr.ident("constraints"), zero), val_id),
         dsl.setStmt(trace_cell, bin(.add, left_id, right_id)),
         dsl.setStmt(deref(ptr_id), val_id),
         dsl.setStmt(field(index(base_id, idx_id), "field"), val_id),
@@ -1123,8 +1053,8 @@ test "binary operator table covers every Zig 0.17.0 operator and AST layout" {
     }
 
     const alloc = testing.allocator;
-    const left_val = comptime dsl.ident("left_value");
-    const right_val = comptime dsl.ident("right_value");
+    const left_val = comptime Expr.ident("left_value");
+    const right_val = comptime Expr.ident("right_value");
 
     for (binary_cases) |case| {
         const oper, const sym, const tok_tag, const node_tag, const want_prec = case;
@@ -1169,7 +1099,7 @@ test "unary operator table covers every Zig 0.17.0 operator and AST layout" {
     }
 
     const alloc = testing.allocator;
-    const operand = comptime dsl.ident("operand");
+    const operand = comptime Expr.ident("operand");
 
     for (unary_cases) |case| {
         const oper, const sym, const tok_tag, const node_tag = case;
@@ -1191,9 +1121,9 @@ test "unary operator table covers every Zig 0.17.0 operator and AST layout" {
 
 test "binary precedence, associativity, comparison, and bitwise grouping preserve ASTs" {
     const alloc = testing.allocator;
-    const err_one = comptime dsl.ident("ErrorFirst");
-    const err_two = comptime dsl.ident("ErrorSecond");
-    const err_three = comptime dsl.ident("ErrorThird");
+    const err_one = comptime Expr.ident("ErrorFirst");
+    const err_two = comptime Expr.ident("ErrorSecond");
+    const err_three = comptime Expr.ident("ErrorThird");
     const add_lm = comptime bin(.add, lhs, mid);
     const sub_right = comptime bin(.sub, lhs, bin(.sub, mid, rhs));
     const sub_left = comptime bin(.sub, bin(.sub, lhs, mid), rhs);
@@ -1276,15 +1206,15 @@ test "unary stacking, spacing hazards, suffix, type-prefix, floor, and grouping"
     const bool_or_pair = comptime bin(.bool_or, lhs, rhs);
     const neg_val = comptime unr(.negation, val);
     const not_val = comptime unr(.bool_not, val);
-    const not_item = comptime unr(.bool_not, dsl.ident("ItemType"));
-    const addr_item = comptime unr(.address_of, dsl.ident("ItemType"));
-    const read_err = comptime dsl.ident("ReadError");
-    const opts_init = comptime dsl.structInit(dsl.ref(dsl.ident("Options")), &.{}, false);
+    const not_item = comptime unr(.bool_not, Expr.ident("ItemType"));
+    const addr_item = comptime unr(.address_of, Expr.ident("ItemType"));
+    const read_err = comptime Expr.ident("ReadError");
+    const opts_init = comptime dsl.structInit(Expr.identPtr("Options"), &.{}, false);
     const grouped_add = comptime grouped(bin(.add, mid, rhs));
 
     try helpers.expectExprCases(alloc, &.{
         .{ unr(.negation, bin(.shl, one, four)), "-(1 << 4)" },
-        .{ unr(.address_of, field(dsl.ident("reading"), "count")), "&reading.count" },
+        .{ unr(.address_of, field(Expr.ident("reading"), "count")), "&reading.count" },
         .{ unr(.negation, add_lm), "-(lhs + mid)" },
         .{ unr(.negation, bin(.add_wrap, lhs, mid)), "-(lhs +% mid)" },
         .{ unr(.bool_not, bin(.equal_equal, lhs, mid)), "!(lhs == mid)" },
@@ -1305,7 +1235,7 @@ test "unary stacking, spacing hazards, suffix, type-prefix, floor, and grouping"
         .{ field(neg_val, "field"), "(-val).field" },
         .{ callExpr(neg_val, &.{}), "(-val)()" },
         // All 6 internal TypeExpr child slots require `.type_prefix`, grouping `.prefix` operands.
-        .{ errUnion(dsl.ident("ErrorSet"), not_item), "ErrorSet!(!ItemType)" },
+        .{ errUnion(Expr.ident("ErrorSet"), not_item), "ErrorSet!(!ItemType)" },
         .{ optType(neg_val), "?(-val)" },
         .{ arrType(four, not_item, null), "[4](!ItemType)" },
         .{ singlePtr(not_item, false), "*(!ItemType)" },
@@ -1344,11 +1274,15 @@ test "unary stacking, spacing hazards, suffix, type-prefix, floor, and grouping"
 
 test "TypeExpr annotation paths group lower-precedence operators and preserve normal types" {
     const alloc = testing.allocator;
-    const merged_errors = comptime bin(.merge_error_sets, dsl.ident("First"), dsl.ident("Second"));
-    const not_item_type = comptime unr(.bool_not, dsl.ident("ItemType"));
-    const error_union_u32 = comptime errUnion(dsl.ident("ErrorSet"), u32_ty);
-    const first_val = comptime dsl.ident("first");
-    const item_val = comptime dsl.ident("item");
+    const merged_errors = comptime bin(
+        .merge_error_sets,
+        Expr.ident("First"),
+        Expr.ident("Second"),
+    );
+    const not_item_type = comptime unr(.bool_not, Expr.ident("ItemType"));
+    const error_union_u32 = comptime errUnion(Expr.ident("ErrorSet"), u32_ty);
+    const first_val = comptime Expr.ident("first");
+    const item_val = comptime Expr.ident("item");
 
     const TypeCase = struct { []const u8, []const u8, Expr, []const u8, Ast.Node.Tag, bool };
     const type_cases = [_]TypeCase{
@@ -1373,37 +1307,36 @@ test "TypeExpr annotation paths group lower-precedence operators and preserve no
     // 1. Variable annotations (`emitChecked` and local `Block.Statement.declaration`).
     for (type_cases) |case| {
         const init_expr = if (std.mem.eql(u8, case[0], "flagged")) item_val else first_val;
-        const decl: Decl = .{ .type_expression = case[2], .value = init_expr };
-        var owned = try helpers.emitOwnedDeclaration(alloc, decl, case[0], .public);
-        defer owned.deinit(alloc);
-        const expected = try std.fmt.allocPrintSentinel(
+        var owned = try helpers.emitOwnedDeclaration(
             alloc,
-            "pub const {s}: {s} = {s};",
-            .{ case[0], case[3], init_expr.identifier },
-            0,
+            Decl{ .type_expression = case[2], .value = init_expr },
+            case[0],
+            .public,
         );
+        defer owned.deinit(alloc);
+        const expected = try std.fmt.allocPrintSentinel(alloc, "pub const {s}: {s} = {s};", .{
+            case[0], case[3], init_expr.identifier,
+        }, 0);
         defer alloc.free(expected);
         try helpers.expectConstructedAst(alloc, &owned.tree, expected);
         const vdecl = owned.tree.fullVarDecl(owned.tree.rootDecls()[0]).?;
         try expectTypeNode(&owned.tree, vdecl.ast.type_node.unwrap().?, case[4], case[5]);
     }
-
-    const local_fn: zast.FunctionDeclaration = .{
-        .body = .{ .statements = &.{dsl.constDecl("value", merged_errors, first_val)} },
-    };
-    var local_owned = try helpers.emitOwnedDeclaration(alloc, local_fn, "localBinding", .public);
-    defer local_owned.deinit(alloc);
-    try helpers.expectConstructedAst(
-        alloc,
-        &local_owned.tree,
-        "pub fn localBinding() void { const value: (First || Second) = first; }",
-    );
-    const ltree = &local_owned.tree;
-    _, const body_node = ltree.nodeData(ltree.rootDecls()[0]).node_and_node;
-    var stmt_buf: [2]Ast.Node.Index = undefined;
-    const first_stmt = ltree.blockStatements(&stmt_buf, body_node).?[0];
-    const local_type = ltree.fullVarDecl(first_stmt).?.ast.type_node.unwrap().?;
-    try expectGroupedNode(ltree, local_type, .merge_error_sets);
+    {
+        const local_fn: zast.FunctionDeclaration = .{
+            .body = .{ .statements = &.{dsl.constDecl("value", merged_errors, first_val)} },
+        };
+        var owned = try helpers.emitOwnedDeclaration(alloc, local_fn, "localBinding", .public);
+        defer owned.deinit(alloc);
+        const tree = &owned.tree;
+        try helpers.expectConstructedAst(alloc, tree, "pub fn localBinding() void { " ++
+            "const value: (First || Second) = first; }");
+        var sbuf: [2]Ast.Node.Index = undefined;
+        const body = tree.nodeData(tree.rootDecls()[0]).node_and_node[1];
+        const stmt = tree.blockStatements(&sbuf, body).?[0];
+        const ltype = tree.fullVarDecl(stmt).?.ast.type_node.unwrap().?;
+        try expectGroupedNode(tree, ltype, .merge_error_sets);
+    }
 
     // 2. Container fields (`Field.emit` in `Container` struct and union kinds).
     var container_members: [type_cases.len]zast.Container.Member = undefined;
@@ -1425,10 +1358,10 @@ test "TypeExpr annotation paths group lower-precedence operators and preserve no
         defer owned.deinit(alloc);
         const tree = &owned.tree;
         try helpers.expectConstructedAst(alloc, tree, entry[2]);
-        var mem_buf: [2]Ast.Node.Index = undefined;
-        const members = tree.fullContainerDecl(&mem_buf, helpers.rootInitNode(tree)).?.ast.members;
-        for (members, type_cases) |member, case| {
-            const ftype = tree.fullContainerField(member).?.ast.type_expr.unwrap().?;
+        var mbuf: [2]Ast.Node.Index = undefined;
+        const members = tree.fullContainerDecl(&mbuf, helpers.rootInitNode(tree)).?.ast.members;
+        for (members, type_cases) |mem, case| {
+            const ftype = tree.fullContainerField(mem).?.ast.type_expr.unwrap().?;
             try expectTypeNode(tree, ftype, case[4], case[5]);
         }
     }
@@ -1440,61 +1373,51 @@ test "TypeExpr annotation paths group lower-precedence operators and preserve no
             mem: Allocator,
             is_named: bool,
             name: []const u8,
-            fn_decl: zast.FunctionDeclaration,
+            decl: zast.FunctionDeclaration,
             src: [:0]const u8,
             params: []const Slot,
             ret: ?Slot,
         ) !void {
-            const alias: Decl = .{ .value = Expr.fromType(&fn_decl) };
+            const alias: Decl = .{ .value = Expr.fromType(&decl) };
             var owned = if (is_named)
-                try helpers.emitOwnedDeclaration(mem, fn_decl, name, .public)
+                try helpers.emitOwnedDeclaration(mem, decl, name, .public)
             else
                 try helpers.emitOwnedDeclaration(mem, alias, name, .public);
             defer owned.deinit(mem);
             const tree = &owned.tree;
             try helpers.expectConstructedAst(mem, tree, src);
             const proto = if (is_named) proto_blk: {
-                const decl_node = tree.rootDecls()[0];
-                try testing.expectEqual(.fn_decl, tree.nodeTag(decl_node));
-                break :proto_blk tree.nodeData(decl_node).node_and_node[0];
+                try testing.expectEqual(.fn_decl, tree.nodeTag(tree.rootDecls()[0]));
+                break :proto_blk tree.nodeData(tree.rootDecls()[0]).node_and_node[0];
             } else helpers.rootInitNode(tree);
             if (params.len <= 1) try testing.expectEqual(.fn_proto_simple, tree.nodeTag(proto));
             var buf: [1]Ast.Node.Index = undefined;
             const full = tree.fullFnProto(&buf, proto).?;
             var iter = full.iterate(tree);
-            for (params) |slot|
+            for (params) |slot| {
                 try expectTypeNode(tree, iter.next().?.type_expr.?, slot[0], slot[1]);
-            if (ret) |slot|
+            }
+            if (ret) |slot| {
                 try expectTypeNode(tree, full.ast.return_type.unwrap().?, slot[0], slot[1]);
+            }
         }
     }.run;
 
-    const norm_params = [_]zast.FunctionDeclaration.Parameter{
+    const merged_slot = [_]Slot{.{ .merge_error_sets, true }};
+    const FnDecl = zast.FunctionDeclaration;
+    const merged_fn: FnDecl = .{ .parameters = &.{dsl.param("value", merged_errors)} };
+    const anon_fn: FnDecl = .{ .parameters = &.{dsl.param(null, merged_errors)} };
+    try checkFn(alloc, true, "accept", merged_fn, "pub fn accept(value: " ++
+        "(First || Second)) void {}", &merged_slot, null);
+    try checkFn(alloc, false, "Accept", anon_fn, "pub const Accept = " ++
+        "fn ((First || Second)) void;", &merged_slot, null);
+    try checkFn(alloc, true, "acceptNormal", .{ .parameters = &.{
         dsl.param("result", error_union_u32),
         dsl.param("maybe", optional_u32),
         dsl.param("bytes", const_bytes),
-    };
-    const norm_slots = [_]Slot{
+    } }, "pub fn acceptNormal(result: ErrorSet!u32, maybe: ?u32, bytes: []const u8) void {}", &.{
         .{ .error_union, false }, .{ .optional_type, false }, .{ .ptr_type_aligned, false },
-    };
-    const merged_slot = [_]Slot{.{ .merge_error_sets, true }};
-    for ([_]struct {
-        bool,
-        []const u8,
-        []const zast.FunctionDeclaration.Parameter,
-        [:0]const u8,
-        []const Slot,
-    }{
-        .{ true, "accept", &.{dsl.param("value", merged_errors)}, "pub fn accept(" ++
-            "value: (First || Second)) void {}", &merged_slot },
-        .{ false, "Accept", &.{dsl.param(null, merged_errors)}, "pub const Accept = " ++
-            "fn ((First || Second)) void;", &merged_slot },
-        .{ true, "acceptNormal", &norm_params, "pub fn acceptNormal(result: ErrorSet!u32, " ++
-            "maybe: ?u32, bytes: []const u8) void {}", &norm_slots },
-    }) |spec| {
-        const decl: zast.FunctionDeclaration = .{ .parameters = spec[2] };
-        try checkFn(alloc, spec[0], spec[1], decl, spec[3], spec[4], null);
-    }
+    }, null);
 
     const ret_first = comptime [_]Block.Statement{dsl.retStmt(first_val)};
     const anon_ret = type_cases ++ [_]TypeCase{
@@ -1561,13 +1484,13 @@ test "Expression.Precedence ordering is strictly monotonic and 64-bit size stays
         .{ field(lhs, "value"), .suffix },
         .{ callExpr(lhs, &.{}), .suffix },
         .{ one, .primary },
-        .{ dsl.strLit("\"text\""), .primary },
+        .{ Expr.str("text"), .primary },
         .{ .{ .char_literal = "'z'" }, .primary },
         .{ .{ .multiline_string_literal = &.{"line"} }, .primary },
         .{ .{ .error_value = "Failed" }, .primary },
         .{ .unreachable_literal, .primary },
         .{ val, .primary },
-        .{ dsl.enumLit("ready"), .primary },
+        .{ Expr.tag("ready"), .primary },
         .{ .{ .error_set_type = &.{"Failed"} }, .primary },
         .{ dsl.builtinCall("@This", &.{}), .primary },
         .{ dsl.structInit(null, &.{}, false), .primary },
@@ -1628,23 +1551,23 @@ fn basicTypeAllocationScenario(alloc: Allocator) !void {
     defer ctx.deinit(alloc);
     _ = try ctx.emitChild(alloc, .node, optional_u32);
     _ = try ctx.emitChild(alloc, .node, comptime optType(singlePtr(u32_ty, true)));
-    _ = try ctx.emitChild(alloc, .node, comptime unr(.address_of, dsl.ident("counter")));
+    _ = try ctx.emitChild(alloc, .node, comptime unr(.address_of, Expr.ident("counter")));
 }
 
 fn compoundTypeAllocationScenario(alloc: Allocator) !void {
     const compound_type = comptime type_blk: {
         const many_ptr = dsl.ptrType(.{
-            .kind = .{ .many = dsl.ref(zero) },
+            .kind = .{ .many = Expr.intPtr(0) },
             .child_type = dsl.ref(arrType(four, u8_ty, zero)),
-            .alignment = dsl.ref(four),
+            .alignment = Expr.intPtr(4),
             .is_const = true,
             .is_volatile = true,
             .is_allowzero = true,
         });
         const ptr_slice = dsl.ptrType(.{
-            .kind = .{ .slice = dsl.ref(zero) },
+            .kind = .{ .slice = Expr.intPtr(0) },
             .child_type = dsl.ref(many_ptr),
-            .alignment = dsl.ref(four),
+            .alignment = Expr.intPtr(4),
         });
         const err_set: Expr = .{ .error_set_type = &.{ "InvalidData", "@\"error\"" } };
         break :type_blk errUnion(err_set, ptr_slice);
@@ -1654,7 +1577,7 @@ fn compoundTypeAllocationScenario(alloc: Allocator) !void {
 
 fn nestedCallAllocationScenario(alloc: Allocator) !void {
     const expr = comptime expr_blk: {
-        const nested_call = callExpr(dsl.ident("build"), &.{ one, two, dsl.intLit("3") });
+        const nested_call = callExpr(Expr.ident("build"), &.{ one, two, Expr.int(3) });
         const builtin = dsl.builtinCall("@TypeOf", &.{ nested_call, nested_call, nested_call });
         break :expr_blk callExpr(nested_call, &.{
             builtin,
@@ -1662,21 +1585,21 @@ fn nestedCallAllocationScenario(alloc: Allocator) !void {
             dsl.builtinCall("@This", &.{}),
         });
     };
-    const rendered = try helpers.renderDescription(alloc, Decl{ .value = expr });
-    defer alloc.free(rendered);
-    try helpers.expectFormattedSource(
+    try helpers.expectRenderedAlloc(
         alloc,
+        Decl{ .value = expr },
+        "Generated",
+        .public,
         "pub const Generated = build(1, 2, 3)(" ++
             "@TypeOf(build(1, 2, 3), build(1, 2, 3), build(1, 2, 3)), build(1, 2, 3), @This());",
-        rendered,
     );
 }
 
 fn nestedInitializerAllocationScenario(alloc: Allocator) !void {
     const outer = comptime init_blk: {
-        const type_expr = dsl.ident("Values");
+        const type_expr = Expr.ident("Values");
         const empty_init = dsl.structInit(null, &.{}, false);
-        const elems = [_]Expr{ dsl.enumLit("unknown"), dsl.enumLit("string"), empty_init };
+        const elems = [_]Expr{ Expr.tag("unknown"), Expr.tag("string"), empty_init };
         const positional = dsl.arrayInit(dsl.ref(type_expr), &elems, false);
         const nested = dsl.structInit(dsl.ref(type_expr), &.{
             .{ .name = "first", .value = positional },
@@ -1689,14 +1612,14 @@ fn nestedInitializerAllocationScenario(alloc: Allocator) !void {
             .{ .name = "empty", .value = empty_init },
         }, true);
     };
-    const rendered = try helpers.renderDescription(alloc, Decl{ .value = outer });
-    defer alloc.free(rendered);
-    try helpers.expectFormattedSource(
+    try helpers.expectRenderedAlloc(
         alloc,
+        Decl{ .value = outer },
+        "Generated",
+        .public,
         "pub const Generated = .{ .nested = Values{ .first = Values{ .unknown, .string, .{} }, " ++
             ".second = .{ .unknown, .string, .{} }, .third = Values(.unknown, .string, .{}), }, " ++
             ".positional = Values{ .unknown, .string, .{} }, .empty = .{}, };",
-        rendered,
     );
 }
 
@@ -1705,25 +1628,22 @@ fn accessAllocationScenario(alloc: Allocator) !void {
         slice(deref(unwrap(maybe_id)), bin(.add, beg_id, one), end_id, zero),
         idx_id,
     );
-    const stmt = comptime dsl.setStmt(trace_cell, rhs_expr);
-    var owned = try helpers.emitOwnedDeclaration(
+    const func: zast.FunctionDeclaration = .{
+        .body = .{ .statements = &.{comptime dsl.setStmt(trace_cell, rhs_expr)} },
+    };
+    try helpers.expectRenderedAlloc(
         alloc,
-        zast.FunctionDeclaration{ .body = .{ .statements = &.{stmt} } },
+        func,
         "apply",
         .public,
-    );
-    defer owned.deinit(alloc);
-    try helpers.expectConstructedAst(
-        alloc,
-        &owned.tree,
         "pub fn apply() void { trace[row][col] = maybe.?.*[start + 1 .. end :0][index]; }",
     );
 }
 
 fn operatorAllocationScenario(alloc: Allocator) !void {
     const root_expr = comptime expr_blk: {
-        const flag = dsl.ident("flag");
-        const scaled = bin(.mul, dsl.ident("scale"), grouped(bin(.sub, lhs, bin(.sub, mid, rhs))));
+        const flag = Expr.ident("flag");
+        const scaled = bin(.mul, Expr.ident("scale"), grouped(bin(.sub, lhs, bin(.sub, mid, rhs))));
         const shifted = bin(.shl, unr(.negation_wrap, scaled), mid);
         const mixed = bin(.bit_or, bin(.bit_and, shifted, lhs), unr(.bit_not, rhs));
         break :expr_blk bin(
@@ -1732,11 +1652,10 @@ fn operatorAllocationScenario(alloc: Allocator) !void {
             bin(.bool_or, flag, unr(.bool_not, flag)),
         );
     };
-    var owned = try emitValue(alloc, root_expr);
-    defer owned.deinit(alloc);
     const expected: [:0]const u8 = "pub const Generated = " ++
         "(-%(scale * (lhs - (mid - rhs))) << mid & lhs) | ~rhs == 0 and (flag or !flag);";
-    try helpers.expectConstructedAst(alloc, &owned.tree, expected);
+    const decl: Decl = .{ .value = root_expr };
+    try helpers.expectRenderedAlloc(alloc, decl, "Generated", .public, expected);
 }
 
 test "type expression emission and rendering clean up allocation failures" {
@@ -1762,7 +1681,6 @@ test "deeply nested multi-tier operator emission cleans up every allocation fail
 
 test "float_literal and Literal.float emit, validate, and preserve 40-byte Expression size" {
     const alloc = testing.allocator;
-    if (@sizeOf(usize) == 8) try comptime testing.expectEqual(@as(usize, 40), @sizeOf(Expr));
 
     // Direct spelling emission (decimal, exponent, hex float) with parser & AstGen parity.
     for ([_]struct { []const u8, [:0]const u8 }{
@@ -1774,23 +1692,19 @@ test "float_literal and Literal.float emit, validate, and preserve 40-byte Expre
         try zast.Literal.validate(.float, case[0]);
         try zast.Literal.validate(.number, case[0]);
         try testing.expectError(error.InvalidLiteral, zast.Literal.validate(.integer, case[0]));
-        const decl: zast.Declaration = .{ .value = .{ .float_literal = case[0] } };
-        var owned = try helpers.emitOwnedDeclaration(alloc, decl, "value", .public);
-        defer owned.deinit(alloc);
-        try helpers.expectConstructedAst(alloc, &owned.tree, case[1]);
-        try helpers.expectAstGenCleanTree(alloc, owned.tree);
+        const decl: Decl = .{ .value = .{ .float_literal = case[0] } };
+        try helpers.expectRenderedAstGen(alloc, decl, "value", .public, case[1]);
     }
 
     // Invalid spellings rejected by Literal.validate(.float, ...).
-    for ([_][]const u8{ "", "42", "0xff", "-1.5", "+1.5", "1.", "01.5", "nan", "inf" }) |bad| {
+    for ([_][]const u8{ "", "42", "0xff", "-1.5", "+1.5", "1.", "01.5", "nan", "inf" }) |bad|
         try testing.expectError(error.InvalidLiteral, zast.Literal.validate(.float, bad));
-    }
 
     // Literal.float across float widths, whole numbers, negative zero, extreme exponents, NaN/Inf.
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const mem = arena.allocator();
-    const cases = .{
+    inline for (.{
         .{ 0.0, "pub const value = 0.0;" },
         .{ -0.0, "pub const value = -0.0;" },
         .{ @as(f64, -0.0), "pub const value = -0.0;" },
@@ -1799,14 +1713,9 @@ test "float_literal and Literal.float emit, validate, and preserve 40-byte Expre
         .{ @as(f64, 1.5), "pub const value = 1.5;" },
         .{ @as(f80, 3.5), "pub const value = 3.5;" },
         .{ @as(f128, 1e100), "pub const value = 1e100;" },
-    };
-    inline for (cases) |case| {
-        const expr = try zast.Literal.float(mem, case[0]);
-        const decl: zast.Declaration = .{ .value = expr };
-        var owned = try helpers.emitOwnedDeclaration(alloc, decl, "value", .public);
-        defer owned.deinit(alloc);
-        try helpers.expectConstructedAst(alloc, &owned.tree, case[1]);
-        try helpers.expectAstGenCleanTree(alloc, owned.tree);
+    }) |case| {
+        const decl: Decl = .{ .value = try zast.Literal.float(mem, case[0]) };
+        try helpers.expectRenderedAstGen(alloc, decl, "value", .public, case[1]);
     }
 
     // Extreme f128 max uses scientific fallback and parses back cleanly.
@@ -1818,22 +1727,15 @@ test "float_literal and Literal.float emit, validate, and preserve 40-byte Expre
     );
 
     // Non-finite floats fail with zero allocation.
-    var zero_alloc = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-    for ([_]f64{
-        std.math.nan(f64),
-        std.math.inf(f64),
-        -std.math.inf(f64),
-    }) |non_finite| {
-        try testing.expectError(
-            error.InvalidLiteral,
-            zast.Literal.float(zero_alloc.allocator(), non_finite),
-        );
+    var zero_guard = helpers.ZeroAlloc.init(alloc);
+    for ([_]f64{ std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64) }) |non_finite| {
+        const res = zast.Literal.float(zero_guard.allocator(), non_finite);
+        try testing.expectError(error.InvalidLiteral, res);
     }
-    try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
+    try zero_guard.expectNone();
 }
 
 test "comptime static leaf and descriptor value helpers emit cleanly with zero allocations" {
-    const alloc = testing.allocator;
     const Param = zast.FunctionDeclaration.Parameter;
     const Stmt = zast.Block.Statement;
     const Member = zast.Container.Member;
@@ -1872,11 +1774,10 @@ test "comptime static leaf and descriptor value helpers emit cleanly with zero a
             .{ .function = .{ .name = "run", .declaration = &func_desc, .visibility = .public } },
         },
     };
-    var owned = try helpers.emitOwnedDeclaration(alloc, record, "StaticDemo", .public);
-    defer owned.deinit(alloc);
-    try helpers.expectConstructedAst(
-        alloc,
-        &owned.tree,
+    try helpers.expectRenderedNamed(
+        record,
+        "StaticDemo",
+        .public,
         \\pub const StaticDemo = struct {
         \\    pub const limit: u32 = 16;
         \\    pub const Mut = *u8;
@@ -1899,104 +1800,13 @@ test "comptime static leaf and descriptor value helpers emit cleanly with zero a
 
 test "Expression.typeOf and typeOfPtr reflect Zig types at comptime with zero allocation" {
     const alloc = testing.allocator;
-    const ErrSet = error{ Invalid, Missing };
-    const LargeErrSet = error{
-        Err00,
-        Err01,
-        Err02,
-        Err03,
-        Err04,
-        Err05,
-        Err06,
-        Err07,
-        Err08,
-        Err09,
-        Err10,
-        Err11,
-        Err12,
-        Err13,
-        Err14,
-        Err15,
-        Err16,
-        Err17,
-        Err18,
-        Err19,
-        Err20,
-        Err21,
-        Err22,
-        Err23,
-        Err24,
-        Err25,
-        Err26,
-        Err27,
-        Err28,
-        Err29,
-        Err30,
-        Err31,
-        Err32,
-        Err33,
-        Err34,
-        Err35,
-    };
-    const cases = .{
-        .{ void, "pub const T = void;" },
-        .{ bool, "pub const T = bool;" },
-        .{ u8, "pub const T = u8;" },
-        .{ usize, "pub const T = usize;" },
-        .{ f64, "pub const T = f64;" },
-        .{ noreturn, "pub const T = noreturn;" },
-        .{ type, "pub const T = type;" },
-        .{ anyopaque, "pub const T = anyopaque;" },
-        .{ *anyopaque, "pub const T = *anyopaque;" },
-        .{ *const anyopaque, "pub const T = *const anyopaque;" },
-        .{ ?u64, "pub const T = ?u64;" },
-        .{ []const u8, "pub const T = []const u8;" },
-        .{ [:0]const u8, "pub const T = [:0]const u8;" },
-        .{ [*:0]const u8, "pub const T = [*:0]const u8;" },
-        .{ [*c]const u8, "pub const T = [*c]const u8;" },
-        .{ *const [3]u64, "pub const T = *const [3]u64;" },
-        .{ [4:0]u8, "pub const T = [4:0]u8;" },
-        .{ [2:-1]i8, "pub const T = [2:-1]i8;" },
-        .{ [2:true]bool, "pub const T = [2:true]bool;" },
-        .{ [2:null]?*u8, "pub const T = [2:null]?*u8;" },
-        .{ []const []const ?u32, "pub const T = []const []const ?u32;" },
-        .{ *allowzero align(8) volatile u32, "pub const T = *allowzero align(8) volatile u32;" },
-        .{ anyerror!u32, "pub const T = anyerror!u32;" },
-        .{ ErrSet![:0]const u8, "pub const T = error{ Invalid, Missing }![:0]const u8;" },
-        .{
-            LargeErrSet,
-            "pub const T = error{ Err00, Err01, Err02, Err03, Err04, Err05, Err06, Err07, " ++
-                "Err08, Err09, Err10, Err11, Err12, Err13, Err14, Err15, Err16, Err17, Err18, " ++
-                "Err19, Err20, Err21, Err22, Err23, Err24, Err25, Err26, Err27, Err28, Err29, " ++
-                "Err30, Err31, Err32, Err33, Err34, Err35 };",
-        },
-        .{ error{type}, "pub const T = error{ @\"type\" };" },
-        .{ error{@"while"}, "pub const T = error{ @\"while\" };" },
-        .{ error{_}, "pub const T = error{ @\"_\" };" },
-        .{ error{@"a-b"}, "pub const T = error{ @\"a-b\" };" },
-        .{
-            *const fn (noalias *u32, ...) callconv(.c) void,
-            "pub const T = *const fn (noalias *u32, ...) callconv(.c) void;",
-        },
-        .{
-            *const fn (u32) callconv(.@"inline") u32,
-            "pub const T = *const fn (u32) callconv(.@\"inline\") u32;",
-        },
-    };
-    inline for (cases) |case| {
+    inline for (helpers.type_of_cases) |case| {
+        const want = "pub const T = " ++ case[1] ++ ";";
         const val_expr = comptime Expr.typeOf(case[0]);
         const ptr_expr = comptime Expr.typeOfPtr(case[0]);
         try testing.expectEqual(ptr_expr, comptime Expr.typeOfPtr(case[0]));
-        const decl: Decl = .{ .value = val_expr };
-        var owned = try helpers.emitOwnedDeclaration(alloc, decl, "T", .public);
-        defer owned.deinit(alloc);
-        try helpers.expectConstructedAst(alloc, &owned.tree, case[1]);
-        try helpers.expectAstGenCleanTree(alloc, owned.tree);
-
-        const ptr_decl: Decl = .{ .value = ptr_expr.* };
-        var ptr_owned = try helpers.emitOwnedDeclaration(alloc, ptr_decl, "T", .public);
-        defer ptr_owned.deinit(alloc);
-        try helpers.expectConstructedAst(alloc, &ptr_owned.tree, case[1]);
+        try helpers.expectRenderedAstGen(alloc, Decl{ .value = val_expr }, "T", .public, want);
+        try helpers.expectRenderedAlloc(alloc, Decl{ .value = ptr_expr.* }, "T", .public, want);
     }
 
     // Composing typeOfPtr into a static descriptor requires zero runtime allocation.

@@ -36,42 +36,30 @@ inline fn sliceExpr(comptime base: Expr, comptime spec: Expr.Postfix.Slice) Expr
 
 pub fn main(init: std.process.Init) !void {
     const byte_ptr = Expr.identPtr("u8");
-    const zero = Expr.int(0);
     const items = Expr.ident("items");
-    const unwrapped: Expr = .{ .postfix = .{
-        .base = Expr.identPtr("maybe_out"),
-        .operation = .unwrap_optional,
-    } };
-    const sent_slice: Expr = .{ .pointer_type = &.{
-        .kind = .{ .slice = Expr.intPtr(0) },
-        .child_type = byte_ptr,
-        .is_const = true,
-    } };
+    const zero_ptr = Expr.intPtr(0);
+    const one_ptr = Expr.intPtr(1);
+    const two_ptr = Expr.intPtr(2);
+    const unwrapped: Expr = .{
+        .postfix = .{ .base = Expr.identPtr("maybe_out"), .operation = .unwrap_optional },
+    };
+    const head = sliceExpr(items, .{ .start = zero_ptr, .end = two_ptr, .sentinel = zero_ptr });
+    const rest = sliceExpr(items, .{ .start = one_ptr, .sentinel = zero_ptr });
     const inspect: zast.FunctionDeclaration = .{
         .parameters = &.{
-            Param.typed("items", sent_slice),
-            Param.typed("maybe_out", .{ .optional_type = ast.ref(Expr.ptrTo(byte_ptr)) }),
+            Param.typed("items", Expr.typeOf([:0]const u8)),
+            Param.typed("maybe_out", Expr.typeOf(?*u8)),
         },
         .return_type = Expr.constSliceOf(byte_ptr),
         .body = .{ .statements = &.{
-            Stmt.let("first", ast.ref(ast.index(items, zero))),
-            Stmt.let("head", ast.ref(sliceExpr(items, .{
-                .start = Expr.intPtr(0),
-                .end = Expr.intPtr(2),
-                .sentinel = Expr.intPtr(0),
-            }))),
-            Stmt.let("tail", ast.ref(sliceExpr(items, .{ .start = Expr.intPtr(1) }))),
-            Stmt.let("rest", ast.ref(sliceExpr(items, .{
-                .start = Expr.intPtr(1),
-                .sentinel = Expr.intPtr(0),
-            }))),
+            Stmt.let("first", ast.ref(ast.index(items, Expr.int(0)))),
+            Stmt.let("head", ast.ref(head)),
+            Stmt.let("tail", ast.ref(sliceExpr(items, .{ .start = one_ptr }))),
+            Stmt.let("rest", ast.ref(rest)),
             Stmt.assign(ast.deref(unwrapped), Expr.ident("first")),
             Stmt.assign(Expr.ident("_"), Expr.ident("head")),
             Stmt.assign(Expr.ident("_"), Expr.ident("rest")),
-            ast.ret(sliceExpr(Expr.ident("tail"), .{
-                .start = Expr.intPtr(0),
-                .end = Expr.intPtr(1),
-            })),
+            ast.ret(sliceExpr(Expr.ident("tail"), .{ .start = zero_ptr, .end = one_ptr })),
         } },
     };
     try support.printDeclaration(init, &inspect, "inspect", .public);

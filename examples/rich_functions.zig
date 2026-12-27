@@ -12,40 +12,29 @@
 
 const std = @import("std");
 const zast = @import("zast");
-const printDeclaration = @import("support.zig").printDeclaration;
+const support = @import("support.zig");
+const ast = support.ast;
+const Expr = zast.Expression;
+const Param = zast.FunctionDeclaration.Parameter;
+const Stmt = zast.Block.Statement;
 
 pub fn main(init: std.process.Init) !void {
-    const value_type: zast.Expression = .{ .identifier = "Value" };
-    const result_type: zast.Expression = .{ .error_union_type = .{
-        .error_set = &.{ .identifier = "anyerror" },
-        .payload_type = &value_type,
+    const value_type = Expr.ident("Value");
+    const result_type: Expr = .{ .error_union_type = .{
+        .error_set = Expr.identPtr("anyerror"),
+        .payload_type = Expr.identPtr("Value"),
     } };
     const function: zast.FunctionDeclaration = .{
         .parameters = &.{
-            .{
-                .name = "Value",
-                .qualifier = .@"comptime",
-                .type_spec = .{ .explicit = .{ .identifier = "type" } },
-            },
-            .{ .name = "value", .type_spec = .{ .explicit = result_type } },
+            Param.comptimeTyped("Value", Expr.ident("type")),
+            Param.typed("value", result_type),
         },
         .return_type = result_type,
         .body = .{ .statements = &.{
-            .{ .declaration = .{
-                .name = "result",
-                .kind = .variable,
-                .type_expression = &value_type,
-                .value = &.{ .identifier = "undefined" },
-            } },
-            .{ .assignment = .{
-                .target = .{ .identifier = "result" },
-                .value = .{ .unary = .{
-                    .operator = .@"try",
-                    .operand = &.{ .identifier = "value" },
-                } },
-            } },
-            .{ .expression = .{ .@"return" = &.{ .identifier = "result" } } },
+            ast.localVar("result", value_type, Expr.ident("undefined")),
+            Stmt.assign(Expr.ident("result"), ast.unary(.@"try", Expr.ident("value"))),
+            Stmt.ret(Expr.identPtr("result")),
         } },
     };
-    try printDeclaration(init, &function, "forward", .public);
+    try support.printDeclaration(init, &function, "forward", .public);
 }

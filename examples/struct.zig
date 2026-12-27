@@ -21,50 +21,37 @@
 
 const std = @import("std");
 const zast = @import("zast");
-const printDeclarations = @import("support.zig").printDeclarations;
+const support = @import("support.zig");
+const ast = support.ast;
+const Expr = zast.Expression;
+const Param = zast.FunctionDeclaration.Parameter;
 
 pub fn main(init: std.process.Init) !void {
     const get_count: zast.FunctionDeclaration = .{
-        .parameters = &.{.{
-            .name = "self",
-            .type_spec = .{ .explicit = .{
-                .pointer_type = &.{ .child_type = &.{ .identifier = "Counter" }, .is_const = true },
-            } },
-        }},
-        .return_type = .{ .identifier = "u32" },
-        .body = .{ .statements = &.{.{ .expression = .{ .@"return" = &.{ .postfix = .{
-            .base = &.{ .identifier = "self" },
-            .operation = .{ .field = "count" },
-        } } } }} },
+        .parameters = &.{Param.typed("self", Expr.constPtrTo(Expr.identPtr("Counter")))},
+        .return_type = Expr.ident("u32"),
+        .body = .{ .statements = &.{ast.ret(ast.field(Expr.ident("self"), "count"))} },
     };
     const counter: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
-        .{ .field = .{
-            .name = "count",
-            .type_expression = .{ .identifier = "u32" },
-            .value = .{ .integer_literal = "7" },
-        } },
-        .{ .field = .{
-            .name = "enabled",
-            .type_expression = .{ .identifier = "bool" },
-            .value = .{ .identifier = "true" },
-        } },
+        ast.fieldMem("count", Expr.ident("u32"), Expr.int(7)),
+        ast.fieldMem("enabled", Expr.ident("bool"), Expr.ident("true")),
         .{ .function = .{ .name = "getCount", .declaration = &get_count, .visibility = .public } },
     } };
     const point: zast.Container = .{
         .kind = .{ .@"struct" = .{ .layout = .@"extern" } },
         .members = &.{
-            .{ .field = .{ .name = "horizontal", .type_expression = .{ .identifier = "f32" } } },
-            .{ .field = .{ .name = "vertical", .type_expression = .{ .identifier = "f32" } } },
+            ast.fieldMem("horizontal", Expr.ident("f32"), null),
+            ast.fieldMem("vertical", Expr.ident("f32"), null),
         },
     };
     const flags: zast.Container = .{
         .kind = .{ .@"struct" = .{ .layout = .@"packed" } },
         .members = &.{
-            .{ .field = .{ .name = "enabled", .type_expression = .{ .identifier = "bool" } } },
-            .{ .field = .{ .name = "priority", .type_expression = .{ .identifier = "u7" } } },
+            ast.fieldMem("enabled", Expr.ident("bool"), null),
+            ast.fieldMem("priority", Expr.ident("u7"), null),
         },
     };
-    try printDeclarations(init, .{
+    try support.printDeclarations(init, .{
         .{ &counter, "Counter", .public },
         .{ &point, "Point", .public },
         .{ &flags, "Flags", .public },

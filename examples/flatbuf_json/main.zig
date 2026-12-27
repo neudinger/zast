@@ -29,12 +29,8 @@ pub fn toAst(allocator: std.mem.Allocator, schema: Schema) !zast.AstContext.Owne
             const value = std.math.cast(u8, enum_value.value) orelse return error.InvalidEnumValue;
             try enum_desc.enumTag(enum_value.name, value);
         }
-        try context.emitChecked(
-            allocator,
-            try enum_desc.finish(),
-            try builder.escape(schema_enum.name),
-            .public,
-        );
+        const enum_name = try builder.escape(schema_enum.name);
+        try context.emitChecked(allocator, try enum_desc.finish(), enum_name, .public);
     }
 
     for (schema.objects) |object| {
@@ -48,12 +44,8 @@ pub fn toAst(allocator: std.mem.Allocator, schema: Schema) !zast.AstContext.Owne
                 return error.InvalidDefault;
             try struct_desc.field(field.name, zast.Expression.ident("u32"), default_val, .{});
         }
-        try context.emitChecked(
-            allocator,
-            try struct_desc.finish(),
-            try builder.escape(object.name),
-            .public,
-        );
+        const obj_name = try builder.escape(object.name);
+        try context.emitChecked(allocator, try struct_desc.finish(), obj_name, .public);
     }
     return context.finishOwned(allocator);
 }
@@ -64,7 +56,6 @@ pub fn main(init: std.process.Init) !void {
     defer parsed.deinit();
     var owned = try toAst(allocator, parsed.value);
     defer owned.deinit(allocator);
-    const rendered = try owned.renderAlloc(allocator);
-    defer allocator.free(rendered);
-    try std.Io.File.stdout().writeStreamingAll(init.io, rendered);
+    var out = std.Io.File.stdout().writer(init.io, &.{});
+    try owned.render(allocator, &out.interface);
 }

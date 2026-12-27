@@ -33,9 +33,10 @@ const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const Token = std.zig.Token;
 const AstContext = zast.AstContext;
+const Expr = zast.Expression;
 const Vis = zast.Declaration.Visibility;
 
-const answer_decl: zast.Declaration = .{ .value = dsl.intLit("42") };
+const answer_decl: zast.Declaration = .{ .value = Expr.int(42) };
 
 // Emits one token and node before failing to test mid-emission context poisoning.
 const FailingEmitter = struct {
@@ -176,8 +177,8 @@ test "repeat finalization and failed emitChecked/finishOwned enforce lifecycle s
     var oom_ctx = try AstContext.init(alloc);
     defer oom_ctx.deinit(alloc);
     try oom_ctx.emitChecked(alloc, answer_decl, "answer", .public);
-    var failing = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-    try testing.expectError(error.OutOfMemory, oom_ctx.finishOwned(failing.allocator()));
+    var zero = helpers.ZeroAlloc.init(alloc);
+    try testing.expectError(error.OutOfMemory, oom_ctx.finishOwned(zero.allocator()));
     try expectPoisonedOrFinalized(alloc, &oom_ctx, .failed);
 }
 
@@ -272,10 +273,8 @@ test "child slot reservations enforce sentinel fill and sequential emission" {
     };
     const failing_type: FailingType = .{};
     const failed_call: zast.Declaration = .{ .value = .{ .call = .{
-        .callee = dsl.ref(dsl.ident("combine")),
-        .arguments = &.{
-            dsl.ident("first"), zast.Expression.fromType(&failing_type), dsl.ident("third"),
-        },
+        .callee = Expr.identPtr("combine"),
+        .arguments = &.{ Expr.ident("first"), Expr.fromType(&failing_type), Expr.ident("third") },
     } } };
     const call_res = failed_ctx.emitChecked(alloc, failed_call, "broken", .private);
     try testing.expectError(error.MissingFieldType, call_res);
@@ -289,9 +288,9 @@ test "child slot reservations enforce sentinel fill and sequential emission" {
         .parameters = &.{dsl.param("value", dsl.u32_ty)},
         .return_type = dsl.u32_ty,
         .body = .{ .statements = &.{
-            dsl.constDecl("first", null, dsl.ident("value")),
-            dsl.constDecl("second", null, dsl.ident("first")),
-            dsl.retStmt(dsl.ident("second")),
+            dsl.constDecl("first", null, Expr.ident("value")),
+            dsl.constDecl("second", null, Expr.ident("first")),
+            dsl.retStmt(Expr.ident("second")),
         } },
     };
     try helpers.expectRenderedNamed(three_stmt_fn, "forward", .public,
@@ -390,8 +389,8 @@ test "AstContext emitRoot, emitChild, and finish emit values and pointers with c
             name: []const u8,
             vis: Vis,
         ) !void {
-            const decl: zast.Declaration = .{ .value = .{ .integer_literal = self.value } };
-            try helpers.emitUncheckedDecl(mem, ctx, decl, name, vis);
+            const item: zast.Declaration = .{ .value = .{ .integer_literal = self.value } };
+            try helpers.emitUncheckedDecl(mem, ctx, item, name, vis);
         }
     };
 
@@ -449,17 +448,12 @@ test "AstContext emitRoot, emitChild, and finish emit values and pointers with c
     }
 
     // 2. Checked `emitRoot(.doc, ...)` records path `"doc_comment"` and leaves context untouched.
-    {
-        var ctx = try AstContext.init(alloc);
-        defer ctx.deinit(alloc);
-        var diag: ?zast.Validation.Diagnostic = null;
-        defer if (diag) |*item| item.deinit(alloc);
-        const doc_res = ctx.emitRoot(alloc, .doc, "bad\tline", .{ .diagnostic = &diag });
-        try testing.expectError(error.InvalidLiteral, doc_res);
-        try testing.expectEqual(zast.Diagnostics.Code.invalid_literal, diag.?.code);
-        try testing.expectEqualStrings("doc_comment", diag.?.path);
-        try helpers.expectUntouchedContext(&ctx);
-    }
+    try helpers.expectDocRejected(
+        "bad\tline",
+        error.InvalidLiteral,
+        .invalid_literal,
+        "doc_comment",
+    );
 
     // 3. `emitChild` (.member, .type_expr, .node) accepts values and pointers without root
     // registration, returning concrete `zast.EmitError!Ast.Node.Index`.
@@ -476,7 +470,7 @@ test "AstContext emitRoot, emitChild, and finish emit values and pointers with c
         try expectEmitChildConcrete(alloc, &ctx, .type_expr, type_items);
         const block: zast.Block = .{ .statements = &.{dsl.retStmt(null)} };
         const if_stmt: zast.ControlFlow.If = .{
-            .condition = dsl.ref(dsl.ident("ready")),
+            .condition = Expr.identPtr("ready"),
             .then_body = dsl.blockBody(&.{dsl.retStmt(null)}),
         };
         const fld: zast.Field = .{ .name = "item", .type_expression = dsl.u8_ty };

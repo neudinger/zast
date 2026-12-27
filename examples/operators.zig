@@ -31,6 +31,18 @@ pub fn main(init: std.process.Init) !void {
         ),
     };
     const left = Expr.ident("left");
+    const scaled = ast.bin(.mul_wrap, ast.bin(.add_wrap, left, Expr.ident("right")), Expr.int(2));
+    const masked = ast.bin(.bit_and, ast.unary(.bit_not, left), Expr.int(15));
+    const wrapped = ast.bin(
+        .add_wrap,
+        .{ .grouped = ast.ref(ast.unary(.negation_wrap, Expr.ident("delta"))) },
+        Expr.int(1),
+    );
+    const cond = ast.bin(
+        .bool_or,
+        ast.bin(.greater_or_equal, Expr.ident("scaled"), Expr.ident("masked")),
+        ast.bin(.equal_equal, Expr.ident("wrapped"), Expr.int(0)),
+    );
     const combine: zast.FunctionDeclaration = .{
         .parameters = &.{
             Param.typed("flag", Expr.ident("bool")),
@@ -40,29 +52,12 @@ pub fn main(init: std.process.Init) !void {
         },
         .return_type = Expr.ident("bool"),
         .body = .{ .statements = &.{
-            Stmt.let("scaled", ast.ref(ast.bin(
-                .mul_wrap,
-                ast.bin(.add_wrap, left, Expr.ident("right")),
-                Expr.int(2),
-            ))),
-            Stmt.let("masked", ast.ref(ast.bin(.bit_and, ast.unary(.bit_not, left), Expr.int(15)))),
-            Stmt.let("wrapped", ast.ref(ast.bin(
-                .add_wrap,
-                .{ .grouped = ast.ref(ast.unary(.negation_wrap, Expr.ident("delta"))) },
-                Expr.int(1),
-            ))),
-            ast.ret(ast.bin(
-                .bool_and,
-                ast.unary(.bool_not, Expr.ident("flag")),
-                ast.bin(
-                    .bool_or,
-                    ast.bin(.greater_or_equal, Expr.ident("scaled"), Expr.ident("masked")),
-                    ast.bin(.equal_equal, Expr.ident("wrapped"), Expr.int(0)),
-                ),
-            )),
+            Stmt.let("scaled", ast.ref(scaled)),
+            Stmt.let("masked", ast.ref(masked)),
+            Stmt.let("wrapped", ast.ref(wrapped)),
+            ast.ret(ast.bin(.bool_and, ast.unary(.bool_not, Expr.ident("flag")), cond)),
         } },
     };
-
     try support.printDeclarations(init, .{
         .{ zast.Declaration{ .value = .{ .function_type = &callback } }, "Callback", .public },
         .{ &combine, "combine", .public },

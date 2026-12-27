@@ -29,10 +29,6 @@ const Decl = zast.Declaration;
 const Expr = zast.Expression;
 const FnDecl = zast.FunctionDeclaration;
 
-const structOf = dsl.structOf;
-const enumOf = dsl.enumOf;
-const unionOf = dsl.unionOf;
-
 test "type adapters borrow descriptors and defer emission without root registration" {
     const Alias = struct {
         name: []const u8,
@@ -67,12 +63,12 @@ test "type adapters borrow descriptors and defer emission without root registrat
 
 test "anonymous enum arguments preserve call ranges and register only the enclosing declaration" {
     const allocator = testing.allocator;
-    const tags = enumOf(dsl.u8_ty, &.{
+    const tags = dsl.enumOf(dsl.u8_ty, &.{
         dsl.fieldMem("none", null, dsl.zero),
         dsl.fieldMem("text", null, dsl.one),
     });
     const counts: Expr = .{ .call = .{
-        .callee = dsl.ref(dsl.field(dsl.ident("std"), "EnumArray")),
+        .callee = dsl.ref(dsl.field(Expr.ident("std"), "EnumArray")),
         .arguments = &.{ Expr.fromType(&tags), dsl.u32_ty },
     } };
     const counts_decl: Decl = .{ .value = counts };
@@ -101,13 +97,13 @@ test "anonymous enum arguments preserve call ranges and register only the enclos
 }
 
 test "anonymous types compose in union tags, payload fields, pointers and initializers" {
-    const tags = enumOf(dsl.u8_ty, &.{
+    const tags = dsl.enumOf(dsl.u8_ty, &.{
         dsl.fieldMem("none", null, dsl.zero),
         dsl.fieldMem("value", null, dsl.one),
     });
-    const record = structOf(&.{dsl.fieldMem("count", dsl.u32_ty, dsl.zero)});
+    const record = dsl.structOf(&.{dsl.fieldMem("count", dsl.u32_ty, dsl.zero)});
     const record_type = Expr.fromType(&record);
-    const payload = unionOf(
+    const payload = dsl.unionOf(
         .{ .enum_type = Expr.fromType(&tags) },
         &.{ dsl.tagMem("none"), dsl.fieldMem("value", record_type, null) },
     );
@@ -145,10 +141,10 @@ test "borrowed function types omit bodies and group before suffix expressions" {
 
 test "comptime parameters preserve modifiers and nested type nodes in multi-parameter prototypes" {
     const allocator = testing.allocator;
-    const options = structOf(&.{dsl.fieldMem("enabled", dsl.bool_ty, null)});
+    const options = dsl.structOf(&.{dsl.fieldMem("enabled", dsl.bool_ty, null)});
     const callback: FnDecl = .{
         .parameters = &.{
-            dsl.qualParam("capacity", .@"comptime", dsl.usize_ty),
+            dsl.qualParam("capacity", .@"comptime", Expr.ident("usize")),
             dsl.param("options", Expr.fromType(&options)),
         },
         .return_type = dsl.type_ty,
@@ -180,8 +176,8 @@ test "comptime parameters preserve modifiers and nested type nodes in multi-para
 test "adapted validation and custom child errors propagate through nested declarations" {
     const allocator = testing.allocator;
     const bad_enum: Container = .{ .kind = .{ .@"enum" = .{ .non_exhaustive = true } } };
-    const bad_union = unionOf(.untagged, &.{dsl.tagMem("missing")});
-    const bad_struct = structOf(&.{dsl.tagMem("missing")});
+    const bad_union = dsl.unionOf(.untagged, &.{dsl.tagMem("missing")});
+    const bad_struct = dsl.structOf(&.{dsl.tagMem("missing")});
     const cases = [_]struct { []const u8, Expr, anyerror }{
         .{ "enum", Expr.fromType(&bad_enum), error.MissingBackingType },
         .{ "union", Expr.fromType(&bad_union), error.MissingFieldType },
@@ -189,10 +185,7 @@ test "adapted validation and custom child errors propagate through nested declar
     };
     for (cases) |case| {
         errdefer std.debug.print("Adapted validation case: {s}\n", .{case[0]});
-        var context = try zast.AstContext.init(allocator);
-        defer context.deinit(allocator);
-        try testing.expectError(case[2], context.emitChild(allocator, .node, case[1]));
-        try helpers.expectUntouchedContext(&context);
+        try helpers.expectChildRejected(.node, case[1], case[2]);
     }
 
     const RejectedType = struct {
@@ -206,47 +199,46 @@ test "adapted validation and custom child errors propagate through nested declar
         .return_type = dsl.type_ty,
         .body = .{ .statements = &.{.{ .expression = .{ .@"return" = &rejected_expr } }} },
     };
-    const outer = structOf(&.{dsl.fnMem("Factory", &factory, .private)});
+    const outer = dsl.structOf(&.{dsl.fnMem("Factory", &factory, .private)});
     try testing.expectError(error.InvalidLifecycle, helpers.renderDescription(allocator, &outer));
 }
 
 fn nestedTypeAllocationScenario(allocator: Allocator) !void {
-    const options = structOf(&.{dsl.fieldMem("force_defaults", dsl.bool_ty, dsl.ident("false"))});
-    const payload = unionOf(.inferred, &.{
+    const options = dsl.structOf(&.{
+        dsl.fieldMem("force_defaults", dsl.bool_ty, Expr.ident("false")),
+    });
+    const payload = dsl.unionOf(.inferred, &.{
         dsl.tagMem("none"),
         dsl.fieldMem("count", dsl.u32_ty, null),
     });
-    const local = structOf(&.{dsl.fieldMem("value", dsl.u32_ty, null)});
-    const storage_type = structOf(&.{
+    const local = dsl.structOf(&.{dsl.fieldMem("value", dsl.u32_ty, null)});
+    const storage_type = dsl.structOf(&.{
         dsl.fieldMem(
             "buffer",
-            dsl.arrType(dsl.ident("capacity"), dsl.u8_ty, null),
-            dsl.ident("undefined"),
+            dsl.arrType(Expr.ident("capacity"), dsl.u8_ty, null),
+            Expr.ident("undefined"),
         ),
-        dsl.fieldMem("options", dsl.ident("WriteOptions"), dsl.structInit(null, &.{}, false)),
-        dsl.fieldMem("extra", dsl.ident("LocalAlias"), dsl.ident("undefined")),
+        dsl.fieldMem("options", Expr.ident("WriteOptions"), dsl.structInit(null, &.{}, false)),
+        dsl.fieldMem("extra", Expr.ident("LocalAlias"), Expr.ident("undefined")),
     });
     const local_expr = Expr.fromType(&local);
     const storage_expr = Expr.fromType(&storage_type);
     const factory: FnDecl = .{
-        .parameters = &.{dsl.qualParam("capacity", .@"comptime", dsl.usize_ty)},
+        .parameters = &.{dsl.qualParam("capacity", .@"comptime", Expr.ident("usize"))},
         .return_type = dsl.type_ty,
         .body = .{ .statements = &.{
             .{ .declaration = .{ .name = "Local", .value = &local_expr } },
-            dsl.constDecl("LocalAlias", null, dsl.ident("Local")),
+            dsl.constDecl("LocalAlias", null, Expr.ident("Local")),
             .{ .expression = .{ .@"return" = &storage_expr } },
         } },
     };
-    const outer = structOf(&.{
+    const outer = dsl.structOf(&.{
         dsl.declMem("WriteOptions", .public, &.{ .value = Expr.fromType(&options) }),
         dsl.declMem("Payload", .public, &.{ .value = Expr.fromType(&payload) }),
         dsl.fnMem("Storage", &factory, .public),
     });
     const outer_decl: Decl = .{ .value = Expr.fromType(&outer) };
-    const rendered = try helpers.renderDescription(allocator, outer_decl);
-    defer allocator.free(rendered);
-    try helpers.expectFormattedSource(
-        allocator,
+    try helpers.expectRenderedAlloc(allocator, outer_decl, "Generated", .public,
         \\pub const Generated = struct {
         \\    pub const WriteOptions = struct { force_defaults: bool = false, };
         \\    pub const Payload = union(enum) { none, count: u32, };
@@ -260,8 +252,6 @@ fn nestedTypeAllocationScenario(allocator: Allocator) !void {
         \\        };
         \\    }
         \\};
-    ,
-        rendered,
     );
 }
 
@@ -271,12 +261,12 @@ test "nested namespace types and returned structs preserve ranges across allocat
 
 test "first-class container and function_type variants match fromType and support EmitError" {
     const allocator = testing.allocator;
-    const tag_enum = enumOf(null, &.{ dsl.tagMem("alpha"), dsl.tagMem("beta") });
+    const tag_enum = dsl.enumOf(null, &.{ dsl.tagMem("alpha"), dsl.tagMem("beta") });
     const from_container = Expr.fromType(&tag_enum);
     try testing.expect(from_container == .container);
     try testing.expectEqual(&tag_enum, from_container.container);
 
-    const tagged_union = unionOf(.{ .enum_type = .{ .container = &tag_enum } }, &.{
+    const tagged_union = dsl.unionOf(.{ .enum_type = .{ .container = &tag_enum } }, &.{
         dsl.fieldMem("alpha", dsl.u32_ty, null),
         dsl.fieldMem("beta", dsl.bool_ty, null),
     });
@@ -289,7 +279,7 @@ test "first-class container and function_type variants match fromType and suppor
     const sig_with_body: FnDecl = .{
         .parameters = &.{dsl.param(null, dsl.u32_ty)},
         .return_type = dsl.bool_ty,
-        .body = .{ .statements = &.{dsl.retStmt(dsl.ident("true"))} },
+        .body = .{ .statements = &.{dsl.retStmt(Expr.ident("true"))} },
     };
     const from_func = Expr.fromType(&sig_with_body);
     try testing.expect(from_func == .function_type);
@@ -300,28 +290,15 @@ test "first-class container and function_type variants match fromType and suppor
     var context = try zast.AstContext.init(allocator);
     defer context.deinit(allocator);
     _ = context.emitChild(allocator, .node, dsl.u32_ty) catch |err| switch (err) {
-        error.OutOfMemory,
-        error.IndexOverflow,
-        error.MissingRootNode,
-        error.InvalidRootNode,
-        error.InvalidLifecycle,
-        error.MissingTokenSpelling,
-        error.InvalidAstInvariant,
-        error.InvalidComptimeDeclaration,
-        error.InvalidDeclaration,
-        error.MissingBackingType,
-        error.MissingFieldType,
-        error.InvalidFieldQualifier,
-        error.NonContiguousFields,
-        error.UnexpectedBackingType,
-        error.MissingParameterName,
-        error.InvalidFunctionModifier,
-        error.UnexpectedFunctionBody,
-        error.ParameterCountMismatch,
-        error.EmptyForInputs,
-        error.CaptureCountMismatch,
-        error.InvalidBranchStatement,
-        error.InvalidSwitchProng,
-        => return err,
+        error.OutOfMemory, error.IndexOverflow, error.MissingRootNode => return err,
+        error.InvalidRootNode, error.InvalidLifecycle, error.MissingTokenSpelling => return err,
+        error.InvalidAstInvariant, error.InvalidComptimeDeclaration => return err,
+        error.InvalidDeclaration, error.MissingBackingType, error.MissingFieldType => return err,
+        error.InvalidFieldQualifier, error.NonContiguousFields => return err,
+        error.UnexpectedBackingType, error.MissingParameterName => return err,
+        error.InvalidFunctionModifier, error.UnexpectedFunctionBody => return err,
+        error.ParameterCountMismatch, error.EmptyForInputs => return err,
+        error.CaptureCountMismatch, error.InvalidBranchStatement => return err,
+        error.InvalidSwitchProng => return err,
     };
 }

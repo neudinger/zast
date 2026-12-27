@@ -176,12 +176,70 @@ pub fn expectRendered(description: anytype, expected_source: [:0]const u8) !void
     try expectRenderedNamed(description, "Generated", .public, expected_source);
 }
 
-/// Emit `description` as a named declaration, verifying raw token/AST parity and formatting.
-pub fn expectRenderedNamed(desc: anytype, name: []const u8, vis: Vis, want: [:0]const u8) !void {
-    var owned = try emitOwnedDeclaration(testing.allocator, desc, name, vis);
-    defer owned.deinit(testing.allocator);
-    try expectConstructedAst(testing.allocator, &owned.tree, want);
+/// Emit `desc` as a named declaration with `alloc`, verifying raw token/AST parity and formatting.
+pub fn expectRenderedAlloc(
+    alloc: Allocator,
+    desc: anytype,
+    name: []const u8,
+    vis: Vis,
+    want: [:0]const u8,
+) !void {
+    var owned = try emitOwnedDeclaration(alloc, desc, name, vis);
+    defer owned.deinit(alloc);
+    try expectConstructedAst(alloc, &owned.tree, want);
 }
+
+/// Emit `desc` as a named declaration, verifying raw token/AST parity and formatting.
+pub fn expectRenderedNamed(desc: anytype, name: []const u8, vis: Vis, want: [:0]const u8) !void {
+    return expectRenderedAlloc(testing.allocator, desc, name, vis, want);
+}
+
+/// Emit `desc` as a named declaration, verifying AST parity, formatting, and clean AstGen lowering.
+pub fn expectRenderedAstGen(
+    alloc: Allocator,
+    desc: anytype,
+    name: []const u8,
+    vis: Vis,
+    want: [:0]const u8,
+) !void {
+    var owned = try emitOwnedDeclaration(alloc, desc, name, vis);
+    defer owned.deinit(alloc);
+    try expectConstructedAst(alloc, &owned.tree, want);
+    try expectAstGenCleanTree(alloc, owned.tree);
+}
+
+/// Emit `desc` as a named declaration, asserting `expected_tag` on the root declaration or its
+/// initializer node and verifying raw token/AST parity and formatting.
+pub fn expectRenderedTag(
+    desc: anytype,
+    name: []const u8,
+    vis: Vis,
+    target: enum { root_decl, root_init },
+    want_tag: Ast.Node.Tag,
+    want: [:0]const u8,
+) !void {
+    const alloc = testing.allocator;
+    var owned = try emitOwnedDeclaration(alloc, desc, name, vis);
+    defer owned.deinit(alloc);
+    const node = if (target == .root_decl) owned.tree.rootDecls()[0] else rootInitNode(&owned.tree);
+    try testing.expectEqual(want_tag, owned.tree.nodeTag(node));
+    try expectConstructedAst(alloc, &owned.tree, want);
+}
+
+/// Guard asserting a failing allocator (`fail_index = 0`) records zero allocation attempts.
+pub const ZeroAlloc = struct {
+    failing: testing.FailingAllocator,
+
+    pub fn init(backing: Allocator) ZeroAlloc {
+        return .{ .failing = testing.FailingAllocator.init(backing, .{ .fail_index = 0 }) };
+    }
+    pub fn allocator(self: *ZeroAlloc) Allocator {
+        return self.failing.allocator();
+    }
+    pub fn expectNone(self: *const ZeroAlloc) !void {
+        try testing.expectEqual(@as(usize, 0), self.failing.alloc_index);
+    }
+};
 
 /// Copy `rendered` into a zero-terminated slice, parse as Zig, and reject syntax errors.
 ///
@@ -293,17 +351,59 @@ fn expectDiagnostic(maybe_diag: ?Diag, code: Code, path: []const u8) !void {
     try testing.expectEqualStrings(path, info.path);
 }
 
-fn expectRootReject(
-    comptime kind: anytype,
+/// Assert that `ctx.emitRoot` rejects `item` with `opts`, `err`, diagnostic `code`, and `path`.
+pub fn expectEmitRootRejected(
+    ctx: *AstContext,
+    comptime kind: AstContext.RootKind,
     item: anytype,
-    opts: AstContext.EmitOptions,
+    opts: ?ValOpts,
+    err: anyerror,
+    code: Code,
+    path: []const u8,
+) !void {
+    const alloc = testing.allocator;
+    var diag: ?Diag = null;
+    defer if (diag) |*entry| entry.deinit(alloc);
+    try testing.expectError(err, ctx.emitRoot(alloc, kind, item, .{
+        .validation = opts,
+        .diagnostic = &diag,
+    }));
+    try expectDiagnostic(diag, code, path);
+}
+
+fn expectFreshRootRejected(
+    comptime kind: AstContext.RootKind,
+    item: anytype,
+    opts: ?ValOpts,
+    err: anyerror,
+    diag_want: ?struct { Code, []const u8 },
+) !void {
+    const alloc = testing.allocator;
+    var ctx = try AstContext.init(alloc);
+    defer ctx.deinit(alloc);
+    if (diag_want) |want| {
+        try expectEmitRootRejected(&ctx, kind, item, opts, err, want[0], want[1]);
+    } else try testing.expectError(err, ctx.emitRoot(alloc, kind, item, .{ .validation = opts }));
+    try testing.expectEqual(AstContext.LifecycleState.building, ctx.state);
+    try expectUntouchedContext(&ctx);
+}
+
+/// Assert that checked `AstContext.emitRoot(.doc, ...)` rejects `doc`, leaving a fresh context
+/// untouched and in `.building`.
+pub fn expectDocRejected(doc: []const u8, err: anyerror, code: Code, path: []const u8) !void {
+    return expectFreshRootRejected(.doc, doc, .{}, err, .{ code, path });
+}
+
+/// Assert that `AstContext.emitChild` rejects `item` on a fresh context without mutating buffers.
+pub fn expectChildRejected(
+    comptime kind: AstContext.ChildKind,
+    item: anytype,
     err: anyerror,
 ) !void {
     const alloc = testing.allocator;
     var ctx = try AstContext.init(alloc);
     defer ctx.deinit(alloc);
-    try testing.expectError(err, ctx.emitRoot(alloc, kind, item, opts));
-    try testing.expectEqual(AstContext.LifecycleState.building, ctx.state);
+    try testing.expectError(err, ctx.emitChild(alloc, kind, item));
     try expectUntouchedContext(&ctx);
 }
 
@@ -339,18 +439,15 @@ pub fn expectCheckedRejectedNamed(
     code: Code,
     path: []const u8,
 ) !void {
-    var diag: ?Diag = null;
-    defer if (diag) |*item| item.deinit(testing.allocator);
     const item = .{ .descriptor = desc, .name = name, .visibility = Vis.public };
-    try expectRootReject(.decl, item, .{ .validation = opts, .diagnostic = &diag }, err);
-    try expectDiagnostic(diag, code, path);
+    return expectFreshRootRejected(.decl, item, opts, err, .{ code, path });
 }
 
 /// Assert that `AstContext.emitChecked` rejects `description` with `expected_error`,
 /// leaving a fresh context untouched and still in `.building`.
 pub fn expectCheckedRejected(desc: anytype, name: []const u8, err: anyerror) !void {
     const item = .{ .descriptor = desc, .name = name, .visibility = Vis.public };
-    try expectRootReject(.decl, item, .{}, err);
+    return expectFreshRootRejected(.decl, item, .{}, err, null);
 }
 
 /// Assert that both `Validation.validate` and `AstContext.emitChecked` reject `target`/`desc`.
@@ -374,7 +471,7 @@ pub fn expectCheckedTestRejected(
     path: []const u8,
 ) !void {
     try expectValidationRejected(.{ .@"test" = &test_decl }, err, code, path);
-    try expectRootReject(.@"test", test_decl, .{}, err);
+    return expectFreshRootRejected(.@"test", test_decl, .{}, err, null);
 }
 
 /// Root emitter wrapping `emitChild(.type_expr, ...)` for an anonymous type descriptor.
@@ -405,26 +502,66 @@ pub fn AnonTypeEmitter(comptime Descriptor: type) type {
     };
 }
 
-/// Expression and expected right-hand-side text pair for `expectExprCases`.
-pub const ExprPair = struct { Expr, []const u8 };
-
-/// Emit `expr` as `pub const Generated = <expr>;` and compare against `expected_expr`.
-pub fn expectExpr(alloc: Allocator, expr: Expr, expected_expr: []const u8) !void {
-    const src = try std.fmt.allocPrintSentinel(
-        alloc,
-        "pub const Generated = {s};",
-        .{expected_expr},
-        0,
-    );
+/// Emit `expr` as `pub const Generated = <expr>;` and compare against `want_expr`.
+pub fn expectExpr(alloc: Allocator, expr: Expr, want_expr: []const u8) !void {
+    const src = try std.fmt.allocPrintSentinel(alloc, "pub const Generated = {s};", .{
+        want_expr,
+    }, 0);
     defer alloc.free(src);
     errdefer std.debug.print("Expression case ({s}): {s}\n", .{ @tagName(expr), src });
-    const decl: zast.Declaration = .{ .value = expr };
-    var owned = try emitOwnedDeclaration(alloc, decl, "Generated", .public);
-    defer owned.deinit(alloc);
-    try expectConstructedAst(alloc, &owned.tree, src);
+    try expectRenderedAlloc(alloc, zast.Declaration{ .value = expr }, "Generated", .public, src);
 }
 
 /// Verify a list of `{ expr, expected_rhs }` pairs via `expectExpr`.
-pub fn expectExprCases(allocator: Allocator, cases: []const ExprPair) !void {
+pub fn expectExprCases(allocator: Allocator, cases: []const struct { Expr, []const u8 }) !void {
     for (cases) |case| try expectExpr(allocator, case[0], case[1]);
 }
+
+const ReflectedErrSet = error{ Invalid, Missing };
+const LargeReflectedErrSet =
+    error{ Err00, Err01, Err02, Err03, Err04, Err05, Err06, Err07, Err08 } ||
+    error{ Err09, Err10, Err11, Err12, Err13, Err14, Err15, Err16, Err17 } ||
+    error{ Err18, Err19, Err20, Err21, Err22, Err23, Err24, Err25, Err26 } ||
+    error{ Err27, Err28, Err29, Err30, Err31, Err32, Err33, Err34, Err35 };
+
+/// Shared Zig type-reflection parity table (`{ type, expected_type_source }`) for
+/// `Expression.typeOf` and `Builder.typeOf`.
+pub const type_of_cases = .{
+    .{ void, "void" },                                 .{ bool, "bool" },
+    .{ u8, "u8" },                                     .{ usize, "usize" },
+    .{ f64, "f64" },                                   .{ noreturn, "noreturn" },
+    .{ type, "type" },                                 .{ anyopaque, "anyopaque" },
+    .{ *anyopaque, "*anyopaque" },                     .{ *const anyopaque, "*const anyopaque" },
+    .{ ?u64, "?u64" },                                 .{ []const u8, "[]const u8" },
+    .{ [:0]const u8, "[:0]const u8" },                 .{ [*:0]const u8, "[*:0]const u8" },
+    .{ [*c]const u8, "[*c]const u8" },                 .{ *const [3]u64, "*const [3]u64" },
+    .{ [4:0]u8, "[4:0]u8" },                           .{ [2:-1]i8, "[2:-1]i8" },
+    .{ [2:true]bool, "[2:true]bool" },                 .{ [2:null]?*u8, "[2:null]?*u8" },
+    .{ []const []const ?u32, "[]const []const ?u32" },
+    .{
+        *allowzero align(8) volatile u32,
+        "*allowzero align(8) volatile u32",
+    },
+    .{ anyerror!u32, "anyerror!u32" },
+    .{
+        ReflectedErrSet![:0]const u8,
+        "error{ Invalid, Missing }![:0]const u8",
+    },
+    .{
+        LargeReflectedErrSet,
+        "error{ Err00, Err01, Err02, Err03, Err04, Err05, Err06, Err07, " ++
+            "Err08, Err09, Err10, Err11, Err12, Err13, Err14, Err15, Err16, Err17, Err18, " ++
+            "Err19, Err20, Err21, Err22, Err23, Err24, Err25, Err26, Err27, Err28, Err29, " ++
+            "Err30, Err31, Err32, Err33, Err34, Err35 }",
+    },
+    .{ error{type}, "error{ @\"type\" }" },            .{ error{@"while"}, "error{ @\"while\" }" },
+    .{ error{_}, "error{ @\"_\" }" },                  .{ error{@"a-b"}, "error{ @\"a-b\" }" },
+    .{
+        *const fn (noalias *u32, ...) callconv(.c) void,
+        "*const fn (noalias *u32, ...) callconv(.c) void",
+    },
+    .{
+        *const fn (u32) callconv(.@"inline") u32,
+        "*const fn (u32) callconv(.@\"inline\") u32",
+    },
+};
