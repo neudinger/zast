@@ -218,7 +218,12 @@ test "direct, indirect, slice, block, statement, and control-flow cycles fail wi
     cyclic_block.statements = &block_stmts;
 
     var cyclic_stmt = dsl.contStmt(null, null);
-    cyclic_stmt = dsl.ifStmt(flag, .{ .block = .{} }, .{ .statement = &cyclic_stmt });
+    const cyclic_if_stmt: ControlFlow.If = .{
+        .condition = &flag,
+        .then_body = .{ .block = .{} },
+        .else_branch = .{ .body = .{ .statement = &cyclic_stmt } },
+    };
+    cyclic_stmt = .{ .@"if" = &cyclic_if_stmt };
     const wrapper: Block = .{ .statements = &.{cyclic_stmt} };
 
     var cyclic_if: ControlFlow.IfExpression = .{
@@ -230,7 +235,7 @@ test "direct, indirect, slice, block, statement, and control-flow cycles fail wi
     cyclic_if.else_expression = &if_val;
 
     var cyclic_cont: ControlFlow.ContinueExpression = .{ .expression = leaf };
-    const while_blk: Block = .{ .statements = &.{.{ .@"while" = .{
+    const while_blk: Block = .{ .statements = &.{.{ .@"while" = &.{
         .condition = &flag,
         .continue_expression = &cyclic_cont,
         .body = .{ .block = .{} },
@@ -244,7 +249,7 @@ test "direct, indirect, slice, block, statement, and control-flow cycles fail wi
         .{ .{ .expression = &node_a }, "binary.left -> binary.right -> unary.operand" },
         .{ .{ .expression = &cyclic_args[0] }, "arguments[0]" },
         .{ .{ .block = &cyclic_block }, "statements[0] -> block" },
-        .{ .{ .block = &wrapper }, "statements[0] -> if.else_body -> if.else_body" },
+        .{ .{ .block = &wrapper }, "statements[0] -> if.else_body" },
         .{ .{ .expression = &if_val }, "if.else_expression" },
         .{
             .{ .block = &while_blk },
@@ -430,7 +435,7 @@ test "structural validation covers pointers, containers, functions, control flow
         },
         .{ dsl.structOf(&.{
             dsl.fieldMem("first", dsl.u8_ty, null),
-            dsl.declMem("flag", .private, .{ .value = dsl.ident("true") }),
+            dsl.declMem("flag", .private, &.{ .value = dsl.ident("true") }),
             dsl.fieldMem("late", dsl.u8_ty, null),
         }), error.NonContiguousFields, "members[2]" },
     }) |case| {
@@ -458,7 +463,7 @@ test "structural validation covers pointers, containers, functions, control flow
         "member(\"broken\") -> parameters[0]",
     );
 
-    const local_decl = dsl.constDecl("tmp", null, dsl.one);
+    const local_decl = comptime dsl.constDecl("tmp", null, dsl.one);
     for ([_]struct { Block.Statement, anyerror, []const u8 }{
         .{
             dsl.ifStmt(dsl.ident("cond"), .{ .statement = &local_decl }, null),
@@ -515,15 +520,14 @@ test "W6 validation rejects bad docs, tests, decl/fn/field qualifiers, and liter
         }) |case| try rejVal(case[0], error.InvalidLiteral, .invalid_literal, case[1]);
     }
 
-    const local_doc_fn: FunctionDeclaration = .{ .body = .{ .statements = &.{.{
-        .declaration = .{
-            .name = "local",
-            .declaration = .{ .doc_comment = "forbidden on local", .value = dsl.one },
-        },
-    }} } };
-    const doc_path = "body -> statements[0] -> doc_comment";
-    const doc_target: Validation.Target = .{ .function = &local_doc_fn };
-    try rejBoth(doc_target, local_doc_fn, "badLocal", inv_decl, .invalid_descriptor, doc_path);
+    // Global-only qualifiers are unrepresentable on Declaration.Local at compile time,
+    // and local-only `is_comptime` is unrepresentable on global Declaration.
+    comptime {
+        std.debug.assert(!@hasField(Declaration, "is_comptime"));
+        for ([_][]const u8{
+            "doc_comment", "modifier", "is_threadlocal", "addrspace", "linksection",
+        }) |global_only| std.debug.assert(!@hasField(Declaration.Local, global_only));
+    }
 
     const doc_sig: FunctionDeclaration = .{
         .doc_comment = "not allowed on fn type",
@@ -600,24 +604,42 @@ test "W6 validation rejects bad docs, tests, decl/fn/field qualifiers, and liter
         const target: Validation.Target = .{ .declaration = &case[0] };
         try rejBoth(target, case[0], "bad_decl", inv_decl, .invalid_descriptor, case[1]);
     }
-    for ([_]struct { Declaration, []const u8 }{
-        .{ .{ .modifier = .@"export", .value = dsl.one }, "modifier" },
-        .{ .{
-            .kind = .variable,
-            .modifier = .{ .@"extern" = null },
-            .type_expression = dsl.ident("i32"),
-        }, "modifier" },
-        .{ .{ .kind = .variable, .is_threadlocal = true, .value = dsl.zero }, "is_threadlocal" },
-        .{ .{ .@"addrspace" = dsl.enumLit("generic"), .value = dsl.one }, "addrspace" },
-        .{ .{ .@"linksection" = dsl.strLit("\".data\""), .value = dsl.one }, "linksection" },
+    for ([_]struct { Declaration.Local, anyerror, Diagnostics.Code, []const u8 }{
+        .{
+            .{ .name = "local", .type_expression = Expression.identPtr("u32") },
+            inv_decl,
+            .invalid_descriptor,
+            "value",
+        },
+        .{
+            .{ .name = "local", .kind = .variable, .is_comptime = true },
+            inv_decl,
+            .invalid_descriptor,
+            "value",
+        },
+        .{
+            .{ .name = "local", .is_comptime = true, .value = Expression.intPtr(1) },
+            error.InvalidComptimeDeclaration,
+            .invalid_descriptor,
+            "is_comptime",
+        },
+        .{
+            .{ .name = "_", .value = Expression.intPtr(1) },
+            error.InvalidIdentifier,
+            .invalid_identifier,
+            "declaration.name",
+        },
     }) |case| {
-        const wrap_fn: FunctionDeclaration = .{ .body = .{ .statements = &.{.{
-            .declaration = .{ .name = "local", .declaration = case[0] },
-        }} } };
-        const path = try std.fmt.allocPrint(alloc, "body -> statements[0] -> {s}", .{case[1]});
+        const wrap_fn: FunctionDeclaration = .{
+            .body = .{ .statements = &.{.{ .declaration = case[0] }} },
+        };
+        const path = try std.fmt.allocPrint(alloc, "body -> statements[0] -> {s}", .{case[3]});
         defer alloc.free(path);
         const target: Validation.Target = .{ .function = &wrap_fn };
-        try rejBoth(target, wrap_fn, "badFn", inv_decl, .invalid_descriptor, path);
+        if (case[2] == .invalid_descriptor)
+            try rejBoth(target, wrap_fn, "badFn", case[1], case[2], path)
+        else
+            try rejVal(target, case[1], case[2], path);
     }
     for ([_][]const u8{ "unquoted", "\"\"", "\"a\\x00b\"" }) |bad_lib| {
         const bad_ext: Declaration = .{
@@ -674,12 +696,16 @@ test "W6 validation rejects bad docs, tests, decl/fn/field qualifiers, and liter
         } }}), "field(\"slot\")" },
         .{
             "enum align",
-            dsl.enumOf(null, &.{.{ .field = .{ .name = "first", .alignment = dsl.four } }}),
+            dsl.enumOf(null, &.{.{
+                .field = .{ .name = "first", .alignment = Expression.intPtr(4) },
+            }}),
             "field(\"first\")",
         },
         .{
             "union untyped align",
-            dsl.unionOf(.inferred, &.{.{ .field = .{ .name = "empty", .alignment = dsl.four } }}),
+            dsl.unionOf(.inferred, &.{.{
+                .field = .{ .name = "empty", .alignment = Expression.intPtr(4) },
+            }}),
             "field(\"empty\")",
         },
         .{
@@ -716,7 +742,7 @@ test "W6 validation rejects bad docs, tests, decl/fn/field qualifiers, and liter
             dsl.packedStruct(null, &.{.{ .field = .{
                 .name = "bits",
                 .type_expression = dsl.u8_ty,
-                .alignment = dsl.four,
+                .alignment = Expression.intPtr(4),
             } }}),
             "field(\"bits\")",
         },
@@ -835,7 +861,7 @@ test "container and function_type expressions validate cycles, structure, and me
     try testing.expectEqual(@as(usize, 0), report.opaque_nodes_seen);
 
     const dual_box = dsl.structOf(&.{
-        dsl.declMem("Callback", .private, .{ .value = .{ .function_type = &fn_bad_body } }),
+        dsl.declMem("Callback", .private, &.{ .value = .{ .function_type = &fn_bad_body } }),
         dsl.fnMem("impl", &fn_bad_body, .private),
     });
     try testing.expectError(

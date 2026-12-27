@@ -460,18 +460,18 @@ test "Builder constructs types, operators, access, control flow, and declaration
     _ = try fn_body.let("casted", casted_expr);
     _ = try fn_body.let("inv", negated);
     try fn_body.append(.{ .expression = .{ .block = &undef_blk } });
-    try fn_body.append(.{ .@"for" = .{
+    try fn_body.append(.{ .@"for" = &.{
         .inputs = &.{ .{ .expression = items }, dsl.rangeInput(zero.*, null) },
         .captures = &.{ dsl.cap("slot", false), dsl.cap("index", false) },
         .body = try bld.body(.{
-            try bld.stmt(.@"if", .{
+            try bld.stmt(.@"if", &.{
                 .condition = try bld.binary(.equal_equal, slot, zero),
                 .then_body = .{ .statement = &cont_stmt },
             }),
             try bld.stmtAssign(total, cond_val),
         }),
     } });
-    try fn_body.append(.{ .@"for" = .{
+    try fn_body.append(.{ .@"for" = &.{
         .is_inline = true,
         .inputs = &.{dsl.rangeInput(zero.*, four.*)},
         .captures = &.{dsl.cap("_", false)},
@@ -479,7 +479,7 @@ test "Builder constructs types, operators, access, control flow, and declaration
             try bld.stmtAssign(Expression.ident("_"), try bld.unary(.address_of, total)),
         }),
     } });
-    try fn_body.append(.{ .@"while" = .{
+    try fn_body.append(.{ .@"while" = &.{
         .condition = try bld.binary(.less_than, total, four),
         .continue_expression = &cont_assign,
         .body = try bld.body(.{brk_stmt}),
@@ -625,7 +625,7 @@ test "Builder freshName and escape slices reuse arena storage in O(1) without do
     const val = try bld.ident("val");
     const decl_stmt = try bld.stmtDeclRaw(.constant, esc_kw, null, zero);
     const catch_expr = try bld.expr(.@"catch", .{ .left = val, .capture = esc_cap, .right = zero });
-    const for_stmt = try bld.stmt(.@"for", .{
+    const for_stmt = try bld.stmt(.@"for", &.{
         .inputs = &.{.{ .expression = val.* }},
         .captures = &.{dsl.cap(esc_disc, false)},
         .body = .{ .block = .{} },
@@ -670,14 +670,18 @@ fn buildFromMutableStackBuffers(bld: *Builder) !struct {
     var stack_inner: Block.Statement = .{ .expression = .{ .@"return" = &stack_field } };
     var stack_inner_stmts = [_]Block.Statement{stack_inner};
     var stack_nested_blk: Block = .{ .statements = &stack_inner_stmts };
+    var stack_for: zast.ControlFlow.For = .{
+        .inputs = &.{.{ .expression = stack_ident }},
+        .captures = &.{dsl.cap(&cap_buf, false)},
+        .body = .{ .statement = &stack_inner },
+    };
     var stack_body = [_]Block.Statement{
-        dsl.constDecl(&local_buf, stack_type, stack_ident),
-        dsl.forStmt(
-            &.{.{ .expression = stack_ident }},
-            &.{dsl.cap(&cap_buf, false)},
-            .{ .statement = &stack_inner },
-            null,
-        ),
+        .{ .declaration = .{
+            .name = &local_buf,
+            .type_expression = &stack_type,
+            .value = &stack_ident,
+        } },
+        .{ .@"for" = &stack_for },
         .{ .expression = .{ .block = &stack_nested_blk } },
     };
     var stack_params = [_]FunctionDeclaration.Parameter{
@@ -691,7 +695,7 @@ fn buildFromMutableStackBuffers(bld: *Builder) !struct {
     var stack_decl: Declaration = .{ .type_expression = stack_type, .value = stack_ident };
     var stack_mems = [_]Container.Member{
         dsl.fieldMem(&field_buf, stack_type, stack_ident),
-        dsl.declMem(&local_buf, .public, stack_decl),
+        dsl.declMem(&local_buf, .public, &stack_decl),
         dsl.fnMem(&param_buf, copied_fn, .public),
     };
     const record = try bld.create(Container, dsl.structOf(&stack_mems));
@@ -715,6 +719,7 @@ fn buildFromMutableStackBuffers(bld: *Builder) !struct {
     stack_inner = .{ .expression = .{ .@"continue" = &.{} } };
     stack_inner_stmts[0] = stack_inner;
     stack_nested_blk = .{};
+    stack_for.inputs = &.{};
     stack_body[0] = stack_inner;
     stack_params[0] = FunctionDeclaration.Parameter.anytypeParam("CLOBBER");
     stack_decl = .{ .kind = .variable, .value = dsl.zero };
@@ -794,21 +799,20 @@ test "Builder validates aggregate and nested external expression spellings recur
     }
 
     for ([_][]const u8{ "a-b", "_", "u32", "const" }) |bad_name| {
-        const bad_stmt = dsl.constDecl(bad_name, null, zero.*);
+        const bad_stmt: Block.Statement = .{ .declaration = .{ .name = bad_name, .value = zero } };
         const body: Block = .{ .statements = &.{bad_stmt} };
         try testing.expectError(bad_id_err, bld.make(Block, body));
         try testing.expectError(bad_id_err, bld.create(FunctionDeclaration, .{ .body = body }));
         try expectBadBox(&bld, bad_id_err, struct_k, &.{dsl.fnMem(bad_name, valid_fn, .private)});
-        const bad_decl = dsl.declMem(bad_name, .private, valid_decl.*);
+        const bad_decl = dsl.declMem(bad_name, .private, valid_decl);
         try expectBadBox(&bld, bad_id_err, struct_k, &.{bad_decl});
     }
 
-    const bad_cap_blk: Block = .{ .statements = &.{dsl.forStmt(
-        &.{.{ .expression = zero.* }},
-        &.{dsl.cap("a-b", false)},
-        .{ .block = .{} },
-        null,
-    )} };
+    const bad_cap_blk: Block = .{ .statements = &.{.{ .@"for" = &.{
+        .inputs = &.{.{ .expression = zero.* }},
+        .captures = &.{dsl.cap("a-b", false)},
+        .body = .{ .block = .{} },
+    } }} };
     try testing.expectError(bad_id_err, bld.stmt(.expression, .{ .block = &bad_cap_blk }));
 
     for ([_]struct { []const u8, anyerror }{
@@ -1015,9 +1019,9 @@ fn buildW6Bundle(bld: *Builder, spec: W6Spec) !W6Bundle {
         .modifier = .@"export",
         .is_threadlocal = true,
         .type_expression = u32_ty.*,
-        .alignment = align_eight.*,
-        .@"addrspace" = generic_space.*,
-        .@"linksection" = section_expr.*,
+        .alignment = align_eight,
+        .@"addrspace" = generic_space,
+        .@"linksection" = section_expr,
         .value = (try bld.uint(7)).*,
     } else .{
         .doc_comment = spec.doc,
@@ -1030,8 +1034,8 @@ fn buildW6Bundle(bld: *Builder, spec: W6Spec) !W6Bundle {
         .modifier = .{ .@"extern" = spec.lib },
         .parameters = &.{FunctionDeclaration.Parameter.typed("code", u32_ty.*)},
         .is_var_args = true,
-        .@"addrspace" = generic_space.*,
-        .@"linksection" = section_expr.*,
+        .@"addrspace" = generic_space,
+        .@"linksection" = section_expr,
         .return_type = c_int_ty.*,
     });
     const built_test = try bld.make(Declaration.Test, .{
@@ -1047,7 +1051,7 @@ fn buildW6Bundle(bld: *Builder, spec: W6Spec) !W6Bundle {
                 .is_comptime = true,
                 .name = "tag",
                 .type_expression = u8_ty.*,
-                .alignment = align_eight.*,
+                .alignment = align_eight,
                 .value = (try bld.uint(1)).*,
             } },
             .{ .@"test" = built_test },
@@ -1494,7 +1498,7 @@ test "Builder combinators normalize operands, build types/calls/inits, and valid
             try bld.index(Expr.ident("state"), 0),
         ),
         try bld.stmtAssign(try bld.deref(Expr.ident("extra")), init_arr),
-        try bld.stmt(.@"if", .{
+        try bld.stmt(.@"if", &.{
             .condition = try bld.unary(.bool_not, Expr.ident("flag")),
             .then_body = try bld.body(&.{try bld.stmtAssign(Expr.ident("_"), target_path)}),
             .else_branch = .{ .body = try bld.body(try bld.stmtReturn(init_rec)) },

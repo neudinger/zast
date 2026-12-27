@@ -49,7 +49,7 @@
 //!     .captures = &.{.{ .name = "index" }},
 //!     .body = .{ .block = .{ .statements = &loop_body } },
 //! };
-//! const statements = [_]Block.Statement{.{ .@"for" = loop }};
+//! const statements = [_]Block.Statement{.{ .@"for" = &loop }};
 //! const body_node = try context.emitChild(allocator, .node, Block{ .statements = &statements });
 //! // Attach body_node to a FunctionDeclaration.
 //! ```
@@ -170,7 +170,7 @@ pub const IfExpression = struct {
 ///
 /// Emits `.if_simple` when `else_branch == null` and `.@"if"` (with `Ast.Node.If`)
 /// when `else_branch` is present. Chain `else if` by setting `else_branch` to
-/// `.{ .body = .{ .statement = &.{ .@"if" = next_if } } }`.
+/// `.{ .body = .{ .statement = &.{ .@"if" = &next_if } } }`.
 pub const If = struct {
     /// Boolean, optional, or error-union condition expression inside `(...)`.
     condition: *const Expression,

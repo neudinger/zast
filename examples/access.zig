@@ -54,17 +54,17 @@ pub fn main(init: std.process.Init) !void {
         },
         .return_type = Expr.constSliceOf(byte_ptr),
         .body = .{ .statements = &.{
-            Stmt.let("first", ast.index(items, zero)),
-            Stmt.let("head", sliceExpr(items, .{
+            Stmt.let("first", ast.ref(ast.index(items, zero))),
+            Stmt.let("head", ast.ref(sliceExpr(items, .{
                 .start = Expr.intPtr(0),
                 .end = Expr.intPtr(2),
                 .sentinel = Expr.intPtr(0),
-            })),
-            Stmt.let("tail", sliceExpr(items, .{ .start = Expr.intPtr(1) })),
-            Stmt.let("rest", sliceExpr(items, .{
+            }))),
+            Stmt.let("tail", ast.ref(sliceExpr(items, .{ .start = Expr.intPtr(1) }))),
+            Stmt.let("rest", ast.ref(sliceExpr(items, .{
                 .start = Expr.intPtr(1),
                 .sentinel = Expr.intPtr(0),
-            })),
+            }))),
             Stmt.assign(ast.deref(unwrapped), Expr.ident("first")),
             Stmt.assign(Expr.ident("_"), Expr.ident("head")),
             Stmt.assign(Expr.ident("_"), Expr.ident("rest")),

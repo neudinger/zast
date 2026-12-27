@@ -150,7 +150,7 @@ pub fn main(init: std.process.Init) !void {
         try builder.index(Expr.ident("row"), column),
         break_col,
     );
-    const column_loop = try builder.stmt(.@"while", .{
+    const column_loop = try builder.stmt(.@"while", &.{
         .label = "col_loop",
         .condition = try builder.binary(.less_than, column, row_len),
         .continue_expression = &.{ .assignment = .{
@@ -160,13 +160,13 @@ pub fn main(init: std.process.Init) !void {
         } },
         .body = try builder.body(&.{
             try builder.stmtDecl(.constant, "entry", null, entry_val),
-            try builder.stmt(.@"if", .{
+            try builder.stmt(.@"if", &.{
                 .condition = try builder.binary(.equal_equal, entry, 0),
                 .then_body = try builder.body(zast.Block.Statement{
                     .expression = .{ .@"continue" = &.{ .label = "row_loop" } },
                 }),
             }),
-            try builder.stmt(.@"if", .{
+            try builder.stmt(.@"if", &.{
                 .condition = try builder.binary(.greater_or_equal, entry, Expr.ident("threshold")),
                 .then_body = try builder.body(&.{
                     try builder.stmtAssign(Expr.ident("found"), entry),
@@ -178,7 +178,7 @@ pub fn main(init: std.process.Init) !void {
     const guard_block = try builder.expr(.block, &.{
         .label = "guard_blk",
         .statements = &.{
-            try builder.stmt(.@"if", .{
+            try builder.stmt(.@"if", &.{
                 .condition = try builder.binary(.equal_equal, row_len, 0),
                 .then_body = try builder.body(zast.Block.Statement{
                     .expression = .{ .@"break" = &.{ .label = "guard_blk" } },
@@ -190,7 +190,7 @@ pub fn main(init: std.process.Init) !void {
     });
     var scan_body = builder.blockBuilder(null);
     const found = try scan_body.varDecl("found", opt_word, zast.Builder.nullExpr());
-    try scan_body.append(try builder.stmt(.@"for", .{
+    try scan_body.append(try builder.stmt(.@"for", &.{
         .label = "row_loop",
         .inputs = &.{.{ .expression = Expr.ident("rows") }},
         .captures = &.{.{ .name = "row" }},

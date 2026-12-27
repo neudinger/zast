@@ -226,19 +226,20 @@ fn nestedTypeAllocationScenario(allocator: Allocator) !void {
         dsl.fieldMem("options", dsl.ident("WriteOptions"), dsl.structInit(null, &.{}, false)),
         dsl.fieldMem("extra", dsl.ident("LocalAlias"), dsl.ident("undefined")),
     });
+    const local_expr = Expr.fromType(&local);
     const storage_expr = Expr.fromType(&storage_type);
     const factory: FnDecl = .{
         .parameters = &.{dsl.qualParam("capacity", .@"comptime", dsl.usize_ty)},
         .return_type = dsl.type_ty,
         .body = .{ .statements = &.{
-            dsl.constDecl("Local", null, Expr.fromType(&local)),
+            .{ .declaration = .{ .name = "Local", .value = &local_expr } },
             dsl.constDecl("LocalAlias", null, dsl.ident("Local")),
             .{ .expression = .{ .@"return" = &storage_expr } },
         } },
     };
     const outer = structOf(&.{
-        dsl.declMem("WriteOptions", .public, .{ .value = Expr.fromType(&options) }),
-        dsl.declMem("Payload", .public, .{ .value = Expr.fromType(&payload) }),
+        dsl.declMem("WriteOptions", .public, &.{ .value = Expr.fromType(&options) }),
+        dsl.declMem("Payload", .public, &.{ .value = Expr.fromType(&payload) }),
         dsl.fnMem("Storage", &factory, .public),
     });
     const outer_decl: Decl = .{ .value = Expr.fromType(&outer) };

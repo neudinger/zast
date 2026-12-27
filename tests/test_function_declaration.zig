@@ -58,11 +58,11 @@ const bool_ty = dsl.bool_ty;
 const void_ty = dsl.void_ty;
 const type_ty = dsl.type_ty;
 const elem_ty = dsl.ident("Elem");
-const align_16 = dsl.intLit("16");
-const space_generic = dsl.enumLit("generic");
-const section_hot = dsl.strLit("\".text.hot\"");
-const callconv_c = dsl.enumLit("c");
-const callconv_inline = dsl.enumLit("@\"inline\"");
+const align_16 = Expr.intPtr(16);
+const space_generic = Expr.tagPtr("generic");
+const section_hot = Expr.strPtr(".text.hot");
+const callconv_c = Expr.tagPtr("c");
+const callconv_inline = Expr.tagPtr("@\"inline\"");
 const elem_array_ptr = dsl.singlePtr(dsl.arrType(dsl.intLit("9"), elem_ty, null), true);
 const elem_slice = dsl.sliceType(elem_ty, false, null);
 const c_str_type = dsl.ptrType(.{
@@ -316,7 +316,8 @@ test "function bodies, returns, nested blocks, and generic setters render with p
                 .body = .{ .statements = &.{
                     .{ .declaration = .{
                         .name = "result",
-                        .declaration = .{ .kind = .variable, .value = try_decode },
+                        .kind = .variable,
+                        .value = dsl.ref(try_decode),
                     } },
                     setStmt(dsl.ident("result"), try_decode),
                     setStmt(dsl.ident("_"), try_decode),
@@ -1086,7 +1087,7 @@ test "modifier, extern body, library, and function_type clause errors report exa
         .{ "modifier", .{ .modifier = .@"inline" } },
         .{ "alignment", .{ .alignment = align_16 } },
         .{ "addrspace", .{ .@"addrspace" = space_generic } },
-        .{ "linksection", .{ .@"linksection" = dsl.strLit("\".text\"") } },
+        .{ "linksection", .{ .@"linksection" = Expr.strPtr(".text") } },
         .{ "inferred_error_set", .{ .inferred_error_set = true } },
     };
     for (fn_type_cases) |case| {
@@ -1159,7 +1160,7 @@ fn expectRejectedMatrixCase(alloc: Allocator, is_named: bool, decl: *const FnDec
 
 test "modifier, !T, align, addrspace, linksection, and callconv matrix matches Zig AstGen" {
     const alloc = testing.allocator;
-    const section_text = dsl.strLit("\".text\"");
+    const section_text = Expr.strPtr(".text");
     const unnamed_param = [_]Param{param(null, u32_ty)};
     const modifiers = [_]struct { FnDecl.Modifier, []const u8 }{
         .{ .none, "" },
@@ -1290,8 +1291,8 @@ test "Builder constructs functions with extern libraries, noalias, !T, align, an
         .modifier = .{ .@"extern" = quoted_lib },
         .parameters = &.{ param("count", word_id), param("mask", word_id) },
         .return_type = word_id,
-        .alignment = (try bld.uint(16)).*,
-        .calling_convention = (try bld.enumLit("c")).*,
+        .alignment = try bld.uint(16),
+        .calling_convention = try bld.enumLit("c"),
     });
     try expectProto(
         .pub_fn,
@@ -1326,7 +1327,7 @@ test "Builder constructs functions with extern libraries, noalias, !T, align, an
 
     const bare_extern = try bld.create(FnDecl, .{
         .modifier = .{ .@"extern" = null },
-        .calling_convention = (try bld.enumLit("inline")).*,
+        .calling_convention = try bld.enumLit("inline"),
     });
     try expectProto(
         .priv_fn,
@@ -1369,7 +1370,8 @@ fn functionBlockOomScenario(alloc: Allocator) !void {
     const inner: Block = .{ .statements = &.{
         .{ .declaration = .{
             .name = "first",
-            .declaration = .{ .kind = .variable, .value = dsl.ident("value") },
+            .kind = .variable,
+            .value = Expr.identPtr("value"),
         } },
         setStmt(dsl.ident("first"), comptime unr(.@"try", decode_call)),
         constDecl("second", null, dsl.ident("first")),

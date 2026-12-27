@@ -275,7 +275,7 @@ fn emitGateBMixedModule(alloc: Allocator, ctx: *AstContext) !void {
         try bld.index(next_row, col_idx),
         try bld.index(cur_row, col_idx),
     });
-    const lane_loop = try bld.stmt(.@"for", .{
+    const lane_loop = try bld.stmt(.@"for", &.{
         .is_inline = true,
         .inputs = &.{dsl.rangeInput(zero_lit.*, three_lit.*)},
         .captures = &.{dsl.cap("col_idx", false)},
@@ -336,7 +336,7 @@ fn emitGateBMixedModule(alloc: Allocator, ctx: *AstContext) !void {
         },
     });
 
-    const row_loop = try bld.stmt(.@"for", .{
+    const row_loop = try bld.stmt(.@"for", &.{
         .inputs = &.{
             .{ .expression = Expression.ident("trace_cur") },
             .{ .expression = Expression.ident("trace_next") },
@@ -355,7 +355,7 @@ fn emitGateBMixedModule(alloc: Allocator, ctx: *AstContext) !void {
         }),
     });
 
-    const size_check = try bld.stmt(.@"if", .{
+    const size_check = try bld.stmt(.@"if", &.{
         .condition = try bld.binary(
             .equal_equal,
             try bld.builtinCall("@sizeOf", .{field_ty}),
@@ -718,7 +718,7 @@ const PropertyGenerator = struct {
                 try self.genExpr(next_depth, true),
             ),
             3 => bld.stmt(.expression, try self.exprVal(next_depth, true)),
-            4 => bld.stmt(.@"if", .{
+            4 => bld.stmt(.@"if", &.{
                 .condition = try self.genExpr(next_depth, false),
                 .then_body = try self.oneStmtBody(next_depth),
                 .else_branch = if (self.random.boolean())
@@ -726,7 +726,7 @@ const PropertyGenerator = struct {
                 else
                     null,
             }),
-            5 => bld.stmt(.@"for", .{
+            5 => bld.stmt(.@"for", &.{
                 .inputs = &.{
                     .{ .expression = self.pick(self.vars).* },
                     dsl.rangeInput(try self.uintVal(0), null),
@@ -743,7 +743,7 @@ const PropertyGenerator = struct {
                     .target = self.pick(self.vars).*,
                     .value = try self.uintVal(1),
                 } };
-                break :while_blk bld.stmt(.@"while", .{
+                break :while_blk bld.stmt(.@"while", &.{
                     .condition = try self.genExpr(next_depth, false),
                     .continue_expression = if (self.random.boolean()) &cont_expr else null,
                     .body = try self.oneStmtBody(next_depth),

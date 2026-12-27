@@ -54,11 +54,12 @@ fn setFn(comptime sig: anytype, comptime target: Expr, comptime val: Expr) FnDec
 }
 
 fn varDecl(comptime name: []const u8, comptime typ: []const u8, comptime val: Expr) Stmt {
-    return .{ .declaration = .{ .name = name, .declaration = .{
+    return comptime .{ .declaration = .{
+        .name = name,
         .kind = .variable,
-        .type_expression = dsl.ident(typ),
-        .value = val,
-    } } };
+        .type_expression = dsl.ref(dsl.ident(typ)),
+        .value = dsl.ref(val),
+    } };
 }
 
 fn asU64(comptime val: Expr) Expr {
@@ -199,7 +200,7 @@ const smoke_functions = [_]struct { []const u8, FnDecl }{
         )),
     )}) },
     .{ "optionalFallback", fnBody(.{ .{ "maybe", opt_u64 }, .{ "fallback", "u64" } }, "u64", &.{
-        .{ .@"if" = .{
+        .{ .@"if" = &.{
             .condition = dsl.ref(opt),
             .payload_capture = dsl.cap("found", false),
             .then_body = dsl.stmtBody(retStmt(dsl.ident("found"))),
@@ -207,7 +208,7 @@ const smoke_functions = [_]struct { []const u8, FnDecl }{
         } },
     }) },
     .{ "errorFallback", fnBody(.{ .{ "result", err_u64 }, .{ "fallback", "u64" } }, "u64", &.{
-        .{ .@"if" = .{
+        .{ .@"if" = &.{
             .condition = dsl.ref(dsl.ident("result")),
             .payload_capture = dsl.cap("found", false),
             .then_body = blockBody(&.{retStmt(dsl.ident("found"))}),
@@ -223,7 +224,7 @@ const smoke_functions = [_]struct { []const u8, FnDecl }{
         blockBody(&.{setStmt(item_deref, bin(.add, item_deref, index_as_u64))}),
         null,
     )}) },
-    .{ "unrolledSquares", fnBody(.{.{ "out", ptr_arr_four }}, "void", &.{.{ .@"for" = .{
+    .{ "unrolledSquares", fnBody(.{.{ "out", ptr_arr_four }}, "void", &.{.{ .@"for" = &.{
         .is_inline = true,
         .inputs = &.{dsl.rangeInput(zero, four)},
         .captures = &.{dsl.cap("index", false)},
@@ -234,7 +235,7 @@ const smoke_functions = [_]struct { []const u8, FnDecl }{
     .{ "sumEvenUntilZero", fnBody(.{.{ "values", const_u64s }}, "u64", &.{
         varDecl("total", "u64", zero),
         varDecl("index", "usize", zero),
-        .{ .@"while" = .{
+        .{ .@"while" = &.{
             .condition = dsl.ref(index_lt_len),
             .continue_expression = &index_step,
             .body = blockBody(&.{
@@ -248,7 +249,7 @@ const smoke_functions = [_]struct { []const u8, FnDecl }{
     }) },
     .{ "findFirstZero", fnBody(.{.{ "values", const_u64s }}, "usize", &.{
         varDecl("index", "usize", zero),
-        .{ .@"while" = .{
+        .{ .@"while" = &.{
             .condition = dsl.ref(index_lt_len),
             .continue_expression = &index_step,
             .body = blockBody(&.{dsl.ifStmt(bin(.equal_equal, cur_elem, zero), brk_body, null)}),

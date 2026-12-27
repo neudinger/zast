@@ -327,10 +327,10 @@ Call `Identifier` (`escape`, `validateRaw`, `decode`, `validate`),
 `Identifier.NameScope` (`reserve`, `reserveRaw`, `contains`, `fresh`),
 `Literal` (`uint`, `int`, `float`, `bigUint`, `string`, `char`, `boolean`,
 `null_value`, `undefined_value`, and `validate`), and zero-allocation comptime
-helpers (`Expression.ident`/`identPtr`/`int`/`intPtr`/`tag`/`str`/`err`/
-`ptrTo`/`constPtrTo`/`sliceOf`/`constSliceOf`, `FunctionDeclaration.Parameter`,
-`Block.Statement`, and `Container.Member`) directly with borrowed descriptors
-without `Builder`.
+helpers (`Expression.ident`/`identPtr`/`int`/`intPtr`/`tag`/`tagPtr`/`str`/
+`strPtr`/`err`/`ptrTo`/`constPtrTo`/`sliceOf`/`constSliceOf`,
+`FunctionDeclaration.Parameter`, `Block.Statement`, and `Container.Member`)
+directly with borrowed descriptors without `Builder`.
 
 ## 23. Owning builder
 

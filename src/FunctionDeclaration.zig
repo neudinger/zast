@@ -150,6 +150,7 @@
 //! const error_type: Expression = .{ .identifier = "anyerror" };
 //! const decode_function: Expression = .{ .identifier = "decode" };
 //! const result_ident: Expression = .{ .identifier = "result" };
+//! const undef_ident: Expression = .{ .identifier = "undefined" };
 //! const decode_call: Expression = .{ .call = .{
 //!     .callee = &decode_function, .arguments = &.{value_type},
 //! } };
@@ -163,10 +164,12 @@
 //!         .error_set = &error_type, .payload_type = &value_type,
 //!     } },
 //!     .body = .{ .statements = &.{
-//!         .{ .declaration = .{ .name = "result", .declaration = .{
-//!             .kind = .variable, .type_expression = value_type,
-//!             .value = .{ .identifier = "undefined" },
-//!         } } },
+//!         .{ .declaration = .{
+//!             .name = "result",
+//!             .kind = .variable,
+//!             .type_expression = &value_type,
+//!             .value = &undef_ident,
+//!         } },
 //!         .{ .assignment = .{
 //!             .target = result_ident,
 //!             .value = .{ .unary = .{ .operator = .@"try", .operand = &decode_call } },
@@ -258,12 +261,12 @@
 //!             .type_spec = .{ .explicit = .{ .pointer_type = &const_many } },
 //!         },
 //!     },
-//!     .calling_convention = .{ .enum_literal = "c" },
+//!     .calling_convention = Expression.tagPtr("c"),
 //! };
 //! try context.emitChecked(allocator, copy_extern, "copyBytes", .public);
 //! const read_byte: FunctionDeclaration = .{
 //!     .modifier = .@"inline",
-//!     .alignment = .{ .integer_literal = "16" },
+//!     .alignment = Expression.intPtr(16),
 //!     .inferred_error_set = true,
 //!     .return_type = .{ .identifier = "u8" },
 //!     .body = .{ .statements = &.{.{ .expression = .{ .@"return" = &zero_lit } }} },
@@ -301,8 +304,8 @@
 //!         .type_spec = .{ .explicit = .{ .pointer_type = &fmt_ptr } },
 //!     }},
 //!     .is_var_args = true,
-//!     .@"linksection" = .{ .string_literal = "\".text.log\"" },
-//!     .calling_convention = .{ .enum_literal = "c" },
+//!     .@"linksection" = Expression.strPtr(".text.log"),
+//!     .calling_convention = Expression.tagPtr("c"),
 //! };
 //! try context.emitChecked(allocator, log_fn, "logLine", .public);
 //! ```
@@ -447,22 +450,26 @@ modifier: Modifier = .none,
 /// False preserves `return_type` verbatim. Rejected on `emitType` and `.@"extern"`
 /// prototypes (`InvalidFunctionModifier`).
 inferred_error_set: bool = false,
-/// Optional function alignment expression emitted as `align(expr)` after `)`.
+/// Optional borrowed function alignment expression emitted as `align(expr)` after `)`.
 /// Null omits `align(...)`. Rejected on `emitType` (`InvalidFunctionModifier`).
 /// Child expressions remain borrowed until emission ends.
-alignment: ?Expression = null,
-/// Optional address-space expression emitted as `addrspace(expr)` after `align(...)`.
+alignment: ?*const Expression = null,
+/// Optional borrowed address-space expression emitted as `addrspace(expr)` after `align(...)`.
 /// Null omits `addrspace(...)`. Rejected on `emitType` (`InvalidFunctionModifier`).
 /// Child expressions remain borrowed until emission ends.
-@"addrspace": ?Expression = null,
-/// Optional link-section expression emitted as `linksection(expr)` after `addrspace(...)`.
+@"addrspace": ?*const Expression = null,
+/// Optional borrowed link-section expression emitted as `linksection(expr)` after `addrspace(...)`.
 /// Null omits `linksection(...)`. Rejected on `emitType` (`InvalidFunctionModifier`).
 /// Child expressions remain borrowed until emission ends.
-@"linksection": ?Expression = null,
-/// Optional calling-convention expression emitted as `callconv(expr)` after `linksection(...)`.
-/// Null omits `callconv(...)`. Allowed on `emitType`; rejected with `.@"inline"`
-/// (`InvalidFunctionModifier`). Child expressions remain borrowed until emission ends.
-calling_convention: ?Expression = null,
+@"linksection": ?*const Expression = null,
+/// Optional borrowed calling-convention expression emitted as `callconv(expr)` after
+/// `linksection(...)`. Null omits `callconv(...)`. Allowed on `emitType`; rejected with
+/// `.@"inline"` (`InvalidFunctionModifier`). Child expressions remain borrowed until emission ends.
+calling_convention: ?*const Expression = null,
+
+comptime {
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(Self) <= 168);
+}
 
 /// Emit `fn (parameters[, ...]) [callconv(expr)] ReturnType` and return its node.
 ///

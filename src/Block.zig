@@ -28,12 +28,10 @@
 //! ## Example
 //!
 //! ```zig
+//! const answer_val: Expression = .{ .integer_literal = "42" };
 //! const answer_ident: Expression = .{ .identifier = "answer" };
 //! const statements = [_]Block.Statement{
-//!     .{ .declaration = .{
-//!         .name = "answer",
-//!         .declaration = .{ .value = .{ .integer_literal = "42" } },
-//!     } },
+//!     .{ .declaration = .{ .name = "answer", .value = &answer_val } },
 //!     .{ .expression = .{ .@"return" = &answer_ident } },
 //! };
 //! const body: Block = .{ .statements = &statements };
@@ -191,13 +189,9 @@ pub const Statement = union(enum) {
     /// nested `{ ... }` blocks, and `[label:] switch`); Zig checks whether its
     /// result may be ignored.
     expression: Expression,
-    /// A named local `const`/`var`. Its initializer and annotation reuse `Declaration`.
-    declaration: struct {
-        /// Complete identifier spelling for the local binding.
-        name: []const u8,
-        /// Binding kind, optional type annotation, and required initializer.
-        declaration: Declaration,
-    },
+    /// A compact local `const`/`var` binding (`Declaration.Local`), omitting global-only
+    /// qualifiers at compile time.
+    declaration: Declaration.Local,
     /// `target = value;` or `target op= value;`. Assignment is a statement, not a value expression.
     ///
     /// Zig checks that `target` is writable, or `_` to discard a plain assignment.
@@ -207,12 +201,12 @@ pub const Statement = union(enum) {
     /// Example: `.{ .assignment = .{ .target = .{ .identifier = "count" },
     /// .value = .{ .integer_literal = "42" } } }` emits `count = 42;`.
     assignment: Assignment,
-    /// Statement conditional `if (cond) [|val|] then_body [else [|err|] else_body]`.
-    @"if": ControlFlow.If,
-    /// Loop `[label:] [inline] for (inputs...) |captures...| body [else else_body]`.
-    @"for": ControlFlow.For,
-    /// Loop `[label:] [inline] while (cond) [|val|] [: (cont)] body [else [|err|] else_body]`.
-    @"while": ControlFlow.While,
+    /// Borrowed statement conditional `if (cond) [|val|] then_body [else [|err|] else_body]`.
+    @"if": *const ControlFlow.If,
+    /// Borrowed loop `[label:] [inline] for (inputs...) |captures...| body [else else_body]`.
+    @"for": *const ControlFlow.For,
+    /// Borrowed loop `[label:] [inline] while (cond) [|val|] [: (cont)] body [else [|err|] else_body]`.
+    @"while": *const ControlFlow.While,
     /// Compile-time statement `comptime { ... }` or `comptime expr;`.
     @"comptime": ControlFlow.Body,
     /// Scope-exit cleanup `defer { ... }` or `defer expr;` (block-level only).
@@ -220,9 +214,13 @@ pub const Statement = union(enum) {
     /// Error-path cleanup `errdefer { ... }` or `errdefer expr;` (block-level only).
     @"errdefer": ControlFlow.Body,
 
-    /// Local constant binding `const name = value;`.
-    pub fn let(name: []const u8, value: Expression) Statement {
-        return .{ .declaration = .{ .name = name, .declaration = .{ .value = value } } };
+    comptime {
+        if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(Statement) <= 96);
+    }
+
+    /// Local constant binding `const name = value.*;`.
+    pub fn let(name: []const u8, value: *const Expression) Statement {
+        return .{ .declaration = .{ .name = name, .value = value } };
     }
 
     /// Plain assignment statement `target = value;`.
@@ -251,10 +249,8 @@ pub const Statement = union(enum) {
         if (mode != .block_statement)
             try descriptor_check.branchStatement(.{ .statement = &statement }, false);
         const node = switch (statement) {
-            .declaration => |bind| {
-                return bind.declaration.emit(out, .{ .name = bind.name, .scope = .local });
-            },
-            inline .@"if", .@"for", .@"while" => |control| return ControlFlow.emit(control, out),
+            .declaration => |local| return local.emit(out),
+            inline .@"if", .@"for", .@"while" => |control| return ControlFlow.emit(control.*, out),
             inline .@"comptime", .@"defer", .@"errdefer" => |body, kind| {
                 try descriptor_check.branchStatement(body, false);
                 const tok = try out.token(@field(TokenTag, "keyword_" ++ @tagName(kind)), null);

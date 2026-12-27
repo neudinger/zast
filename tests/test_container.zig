@@ -177,9 +177,9 @@ test "struct fields compose types, layouts, declarations, and methods" {
     const default_decl: Decl = .{ .type_expression = u32_ty, .value = dsl.intLit("7") };
     const counter_decl: Decl = .{ .kind = .variable, .type_expression = u32_ty, .value = dsl.zero };
     const surrounded = structOf(&.{
-        dsl.declMem("default_count", .public, default_decl),
+        dsl.declMem("default_count", .public, &default_decl),
         fieldMem("count", u32_ty, dsl.ident("default_count")),
-        dsl.declMem("counter", .public, counter_decl),
+        dsl.declMem("counter", .public, &counter_decl),
     });
     try helpers.expectRendered(
         &surrounded,
@@ -220,7 +220,7 @@ test "struct errors are rejected before any AST writes even through borrowed ali
             "split struct fields",
             structOf(&.{
                 fieldMem("first", u32_ty, null),
-                dsl.declMem("answer", .private, .{ .value = dsl.intLit("42") }),
+                dsl.declMem("answer", .private, &.{ .value = dsl.intLit("42") }),
                 fieldMem("second", u32_ty, null),
             }),
             error.NonContiguousFields,
@@ -283,7 +283,7 @@ test "packed structs with explicit backing types match parser and container_decl
             dsl.packedStruct(u64_ty, &.{
                 fieldMem("low", u32_ty, null),
                 fieldMem("high", u32_ty, null),
-                dsl.declMem("bit_width", .public, .{
+                dsl.declMem("bit_width", .public, &.{
                     .type_expression = u8_ty,
                     .value = dsl.intLit("64"),
                 }),
@@ -452,7 +452,7 @@ test "enum descriptors borrow fields, compute values, and support qualified back
     };
     const method_enum = enumOf(dsl.field(dsl.ident("tags"), "Raw"), &.{
         fieldMem("ok", null, dsl.zero),
-        dsl.declMem("default_status", .public, .{ .value = dsl.enumLit("ok") }),
+        dsl.declMem("default_status", .public, &.{ .value = dsl.enumLit("ok") }),
         dsl.fnMem("isOk", &is_ok, .public),
     });
     try helpers.expectRenderedNamed(
@@ -630,7 +630,7 @@ test "nested container test members preserve trailing layout and reject invalid 
     const suite_middle = structOf(&.{
         fieldMem("value", u32_ty, null),
         .{ .@"test" = doctest },
-        dsl.declMem("sentinel", .private, .{ .value = dsl.one }),
+        dsl.declMem("sentinel", .private, &.{ .value = dsl.one }),
     });
     try helpers.expectRenderedNamed(
         &suite_middle,
@@ -682,11 +682,15 @@ test "field comptime and align qualifiers emit all container_field tags and vali
             .type_expression = u8_ty,
             .value = dsl.one,
         } },
-        .{ .field = .{ .name = "aligned", .type_expression = u32_ty, .alignment = dsl.eight } },
+        .{ .field = .{
+            .name = "aligned",
+            .type_expression = u32_ty,
+            .alignment = Expr.intPtr(8),
+        } },
         .{ .field = .{
             .name = "both",
             .type_expression = u64_ty,
-            .alignment = dsl.intLit("16"),
+            .alignment = Expr.intPtr(16),
             .value = dsl.intLit("42"),
         } },
     });
@@ -704,7 +708,7 @@ test "field comptime and align qualifiers emit all container_field tags and vali
 
     const aligned_union = unionOf(.inferred, &.{
         tagMem("none"),
-        .{ .field = .{ .name = "wide", .type_expression = u64_ty, .alignment = dsl.eight } },
+        .{ .field = .{ .name = "wide", .type_expression = u64_ty, .alignment = Expr.intPtr(8) } },
     });
     try helpers.expectRenderedNamed(
         &aligned_union,
@@ -724,7 +728,7 @@ test "field comptime and align qualifiers emit all container_field tags and vali
                             .is_comptime = is_comptime,
                             .name = "slot",
                             .type_expression = u32_ty,
-                            .alignment = if (has_align) dsl.eight else null,
+                            .alignment = if (has_align) Expr.intPtr(8) else null,
                             .value = if (has_default) dsl.one else null,
                         } }},
                     };
@@ -754,7 +758,7 @@ test "union and enum containers reject non-contiguous fields with Validation par
         "container fields must be one contiguous group",
         Diagnostics.errorDetail(error.NonContiguousFields),
     );
-    const sentinel_decl = dsl.declMem("tag", .private, .{ .value = dsl.one });
+    const sentinel_decl = dsl.declMem("tag", .private, &.{ .value = dsl.one });
     const first_u32 = fieldMem("first", u32_ty, null);
     const second_u8 = fieldMem("second", u8_ty, null);
     const split_cases = [_]struct { []const u8, Container }{

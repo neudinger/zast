@@ -177,7 +177,7 @@ pub fn fieldMem(name: []const u8, type_expr: ?Expr, val: ?Expr) Member {
 pub fn tagMem(name: []const u8) Member {
     return .{ .field = .{ .name = name } };
 }
-pub fn declMem(name: []const u8, vis: Vis, decl: Declaration) Member {
+pub fn declMem(name: []const u8, vis: Vis, decl: *const Declaration) Member {
     return .{ .declaration = .{ .name = name, .visibility = vis, .declaration = decl } };
 }
 pub fn fnMem(name: []const u8, decl: *const FnDecl, vis: Vis) Member {
@@ -198,9 +198,16 @@ pub fn packedStruct(backing: ?Expr, members: []const Member) Container {
         .members = members,
     };
 }
-pub fn constDecl(name: []const u8, type_opt: ?Expr, val: Expr) Stmt {
-    const decl: Declaration = .{ .type_expression = type_opt, .value = val };
-    return .{ .declaration = .{ .name = name, .declaration = decl } };
+pub inline fn constDecl(
+    comptime name: []const u8,
+    comptime type_opt: ?Expr,
+    comptime val: Expr,
+) Stmt {
+    return comptime .{ .declaration = .{
+        .name = name,
+        .type_expression = optRef(type_opt),
+        .value = ref(val),
+    } };
 }
 pub inline fn retStmt(comptime value: ?Expr) Stmt {
     return comptime .{ .expression = .{ .@"return" = optRef(value) } };
@@ -231,17 +238,27 @@ pub inline fn contStmt(comptime label: ?[]const u8, comptime val: ?Expr) Stmt {
     const jump = ref(Block.Jump{ .label = label, .value = val });
     return comptime .{ .expression = .{ .@"continue" = jump } };
 }
-pub inline fn ifStmt(comptime cond: Expr, then_body: Body, else_body: ?Body) Stmt {
-    return .{ .@"if" = .{
+pub inline fn ifStmt(
+    comptime cond: Expr,
+    comptime then_body: Body,
+    comptime else_body: ?Body,
+) Stmt {
+    return comptime .{ .@"if" = ref(ControlFlow.If{
         .condition = ref(cond),
         .then_body = then_body,
         .else_branch = optBranch(else_body),
-    } };
+    }) };
 }
-pub inline fn whileStmt(comptime cond: Expr, body: Body, else_body: ?Body) Stmt {
-    return .{
-        .@"while" = .{ .condition = ref(cond), .body = body, .else_branch = optBranch(else_body) },
-    };
+pub inline fn whileStmt(
+    comptime cond: Expr,
+    comptime body: Body,
+    comptime else_body: ?Body,
+) Stmt {
+    return comptime .{ .@"while" = ref(ControlFlow.While{
+        .condition = ref(cond),
+        .body = body,
+        .else_branch = optBranch(else_body),
+    }) };
 }
 pub inline fn switchStmt(comptime desc: ControlFlow.Switch) Stmt {
     return comptime .{ .expression = .{ .@"switch" = ref(desc) } };
@@ -252,16 +269,16 @@ pub fn cap(name: []const u8, by_pointer: bool) ControlFlow.Capture {
 pub fn rangeInput(start: Expr, end: ?Expr) ControlFlow.ForInput {
     return .{ .range = .{ .start = start, .end = end } };
 }
-pub fn forStmt(
-    inputs: []const ControlFlow.ForInput,
-    captures: []const ControlFlow.Capture,
-    body: Body,
-    else_body: ?Body,
+pub inline fn forStmt(
+    comptime inputs: []const ControlFlow.ForInput,
+    comptime captures: []const ControlFlow.Capture,
+    comptime body: Body,
+    comptime else_body: ?Body,
 ) Stmt {
-    return .{ .@"for" = .{
+    return comptime .{ .@"for" = ref(ControlFlow.For{
         .inputs = inputs,
         .captures = captures,
         .body = body,
         .else_body = else_body,
-    } };
+    }) };
 }

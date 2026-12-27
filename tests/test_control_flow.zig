@@ -66,20 +66,24 @@ const breakStmt = dsl.breakStmt;
 const contStmt = dsl.contStmt;
 const catchExpr = dsl.catchExpr;
 
-fn itemsFor(body: Body, else_body: ?Body) Stmt {
-    return forStmt(&items_input, &item_cap, body, else_body);
+inline fn itemsFor(comptime body: Body, comptime else_body: ?Body) Stmt {
+    return comptime forStmt(&items_input, &item_cap, body, else_body);
 }
 
 fn prong(items: ?[]const ControlFlow.SwitchCaseItem, body: Body) ControlFlow.SwitchProng {
     return .{ .items = items, .body = body };
 }
 
-fn whileCont(
+inline fn whileCont(
     comptime cond: Expr,
-    cont: *const ControlFlow.ContinueExpression,
-    body: Body,
+    comptime cont: *const ControlFlow.ContinueExpression,
+    comptime body: Body,
 ) Stmt {
-    return .{ .@"while" = .{ .condition = ref(cond), .continue_expression = cont, .body = body } };
+    return comptime .{ .@"while" = ref(ControlFlow.While{
+        .condition = ref(cond),
+        .continue_expression = cont,
+        .body = body,
+    }) };
 }
 
 fn makeFunc(statements: []const Stmt) FnDecl {
@@ -232,7 +236,7 @@ test "if statements verify exact compact, full, capture, and else-if AST layouts
     {
         var owned = try expectSingle(
             alloc,
-            .{ .@"if" = .{
+            .{ .@"if" = &.{
                 .condition = ref(maybe_id),
                 .payload_capture = cap("value", true),
                 .then_body = stmtBody(setStmt(dsl.deref(val_id), one)),
@@ -255,7 +259,7 @@ test "if statements verify exact compact, full, capture, and else-if AST layouts
     {
         var owned = try expectSingle(
             alloc,
-            .{ .@"if" = .{
+            .{ .@"if" = &.{
                 .condition = ref(res_id),
                 .payload_capture = cap("value", false),
                 .then_body = stmtBody(setStmt(lhs_id, val_id)),
@@ -441,7 +445,7 @@ test "for and inline for verify compact, multi-input, range, pointer capture, an
         step_body,
         null,
     );
-    const inline_rng: Stmt = .{ .@"for" = .{
+    const inline_rng: Stmt = .{ .@"for" = &.{
         .is_inline = true,
         .inputs = &.{rangeInput(zero, eight)},
         .captures = &index_cap,
@@ -453,7 +457,7 @@ test "for and inline for verify compact, multi-input, range, pointer capture, an
         step_body,
         null,
     );
-    const multi_nested: Stmt = .{ .@"for" = .{
+    const multi_nested: Stmt = .{ .@"for" = &.{
         .is_inline = true,
         .inputs = &.{
             .{ .expression = items_id },
@@ -561,7 +565,11 @@ test "for range upper bounds group dot-leading expressions to avoid ellipsis col
     for (cases) |case| {
         errdefer std.debug.print("for range: {s}\n", .{case[1]});
         const inputs = [_]ControlFlow.ForInput{rangeInput(zero, case[0])};
-        const stmt = forStmt(&inputs, &index_cap, step_body, null);
+        const stmt: Stmt = .{ .@"for" = &.{
+            .inputs = &inputs,
+            .captures = &index_cap,
+            .body = step_body,
+        } };
         var owned = try expectSingle(alloc, stmt, .for_simple, case[1]);
         owned.deinit(alloc);
     }
@@ -585,7 +593,7 @@ test "while and inline while verify simple, continue, capture, and else AST layo
     };
     const cases = [_]WhileCase{
         .{
-            .stmt = .{ .@"while" = .{
+            .stmt = .{ .@"while" = &.{
                 .condition = ref(next_call),
                 .payload_capture = cap("item", false),
                 .body = step_body,
@@ -600,7 +608,7 @@ test "while and inline while verify simple, continue, capture, and else AST layo
             .expected = "while (index < limit) : (index = index + 1) { step(); }",
         },
         .{
-            .stmt = .{ .@"while" = .{
+            .stmt = .{ .@"while" = &.{
                 .is_inline = true,
                 .condition = ref(cond_id),
                 .continue_expression = &done_cont,
@@ -612,7 +620,7 @@ test "while and inline while verify simple, continue, capture, and else AST layo
             .expected = "inline while (cond) : (done()) { step(); }",
         },
         .{
-            .stmt = .{ .@"while" = .{
+            .stmt = .{ .@"while" = &.{
                 .condition = ref(res_id),
                 .payload_capture = cap("item", true),
                 .body = step_body,
@@ -625,7 +633,7 @@ test "while and inline while verify simple, continue, capture, and else AST layo
             .expected = "while (result) |*item| { step(); } else |err| { fallback(); }",
         },
         .{
-            .stmt = .{ .@"while" = .{
+            .stmt = .{ .@"while" = &.{
                 .is_inline = true,
                 .condition = ref(idx_lt_lim),
                 .continue_expression = &index_step,
@@ -697,11 +705,11 @@ test "break, continue, and nested control flow verify exact AST layouts" {
 
 test "control-flow pre-write validation rejects invalid descriptors without mutating context" {
     const alloc = testing.allocator;
-    const local_decl = dsl.constDecl("local", null, one);
-    const inner_if = ifStmt(alt_cond, step_body, null);
-    const inner_for = itemsFor(step_body, null);
-    const inner_while = whileStmt(alt_cond, step_body, null);
-    const two_caps = [_]ControlFlow.Capture{ cap("first", false), cap("second", false) };
+    const local_decl = comptime dsl.constDecl("local", null, one);
+    const inner_if = comptime ifStmt(alt_cond, step_body, null);
+    const inner_for = comptime itemsFor(step_body, null);
+    const inner_while = comptime whileStmt(alt_cond, step_body, null);
+    const two_caps = comptime [_]ControlFlow.Capture{ cap("first", false), cap("second", false) };
     const bad_decl_body: Body = .{ .statement = &local_decl };
 
     const cases = [_]struct { Stmt, zast.DescriptorError }{
@@ -793,12 +801,10 @@ test "comptime expressions, statements, comptime var, and rejection rules" {
             }) },
             .{ .declaration = .{
                 .name = "slot",
-                .declaration = .{
-                    .kind = .variable,
-                    .is_comptime = true,
-                    .type_expression = dsl.usize_ty,
-                    .value = zero,
-                },
+                .kind = .variable,
+                .is_comptime = true,
+                .type_expression = Expr.identPtr("usize"),
+                .value = Expr.intPtr(0),
             } },
             .{ .@"comptime" = stmtBody(dsl.assignStmt(.add, dsl.ident("slot"), one)) },
             dsl.constDecl("first", null, .{ .@"comptime" = ref(sum_expr) }),
@@ -819,35 +825,29 @@ test "comptime expressions, statements, comptime var, and rejection rules" {
         "pub const Sig = fn () (comptime acc + rhs);",
     );
 
-    const root_comptime_var: Decl = .{ .kind = .variable, .is_comptime = true, .value = one };
-    const comptime_const: Decl = .{ .kind = .constant, .is_comptime = true, .value = one };
-    const bad_struct = dsl.structOf(&.{dsl.declMem("bad", .private, root_comptime_var)});
+    // Global `comptime var` is unrepresentable on `Declaration`; local `comptime const`
+    // is rejected pre-write by both raw emission and `Validation`.
+    comptime std.debug.assert(!@hasField(Decl, "is_comptime"));
     const bad_local_fn = makeFunc(&.{
-        .{ .declaration = .{ .name = "bad", .declaration = comptime_const } },
+        .{ .declaration = .{
+            .name = "bad",
+            .kind = .constant,
+            .is_comptime = true,
+            .value = Expr.intPtr(1),
+        } },
     });
 
     var raw_context = try AstContext.init(alloc);
     defer raw_context.deinit(alloc);
     try testing.expectError(
         error.InvalidComptimeDeclaration,
-        helpers.emitUncheckedDecl(alloc, &raw_context, root_comptime_var, "bad", .private),
-    );
-    try testing.expectError(
-        error.InvalidComptimeDeclaration,
-        helpers.emitUncheckedDecl(alloc, &raw_context, bad_struct, "BadStruct", .public),
+        raw_context.emitChild(alloc, .node, bad_local_fn.body.statements[0].declaration),
     );
     try helpers.expectUntouchedContext(&raw_context);
-
-    for ([_]Validation.Target{
-        .{ .declaration = &root_comptime_var },
-        .{ .container = &bad_struct },
-        .{ .function = &bad_local_fn },
-    }) |target| {
-        try testing.expectError(
-            error.InvalidComptimeDeclaration,
-            Validation.validate(alloc, target, .{}, null),
-        );
-    }
+    try testing.expectError(
+        error.InvalidComptimeDeclaration,
+        Validation.validate(alloc, .{ .function = &bad_local_fn }, .{}, null),
+    );
 }
 
 test "labeled blocks, loops, block expressions, and jump forms" {
@@ -864,14 +864,14 @@ test "labeled blocks, loops, block expressions, and jump forms" {
             dsl.constDecl("labeled_val", null, comptime dsl.field(blk_expr, "value")),
             dsl.constDecl("plain_val", null, comptime dsl.field(plain_expr, "len")),
             dsl.constDecl("plain_sum", null, comptime bin(.add, plain_expr, one)),
-            .{ .@"for" = .{
+            .{ .@"for" = &.{
                 .label = "outer_for",
                 .is_inline = true,
                 .inputs = &.{rangeInput(zero, dsl.four)},
                 .captures = &.{cap("lane", false)},
                 .body = blockBody(&.{ifStmt(flag_id, stmtBody(contStmt("outer_for", null)), null)}),
             } },
-            .{ .@"while" = .{
+            .{ .@"while" = &.{
                 .label = "outer_while",
                 .condition = ref(flag_id),
                 .body = blockBody(&.{
@@ -1144,14 +1144,14 @@ test "compiled control-flow smoke module executes accurately at runtime" {
 fn emitControlFlowSweep(alloc: Allocator) !void {
     const sweep_statements = [_]Stmt{
         dsl.constDecl("chosen", null, bin(.add, simple_if, one)),
-        .{ .@"for" = .{
+        .{ .@"for" = &.{
             .is_inline = true,
             .inputs = &.{ .{ .expression = items_id }, rangeInput(zero, eight) },
             .captures = &.{ cap("item", true), cap("index", false) },
             .body = step_body,
             .else_body = alt_body,
         } },
-        .{ .@"while" = .{
+        .{ .@"while" = &.{
             .condition = ref(bin(.less_than, idx_id, limit_id)),
             .payload_capture = cap("item", false),
             .continue_expression = &index_step,
@@ -1200,12 +1200,10 @@ fn extendedControlFlowOomScenario(alloc: Allocator) !void {
         try bld.stmt(.@"comptime", .{ .block = .{} }),
         try bld.stmt(.declaration, .{
             .name = "slot",
-            .declaration = .{
-                .kind = .variable,
-                .is_comptime = true,
-                .type_expression = Expr.ident("usize"),
-                .value = zero_val.*,
-            },
+            .kind = .variable,
+            .is_comptime = true,
+            .type_expression = Expr.identPtr("usize"),
+            .value = zero_val,
         }),
         try bld.stmtOpAssign(.add, Expr.ident("slot"), one_val),
         try bld.stmt(.@"defer", .{ .block = .{} }),

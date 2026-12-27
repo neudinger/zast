@@ -36,7 +36,7 @@ pub fn main(init: std.process.Init) !void {
         .parameters = &parameters,
         .body = .{ .statements = &.{
             .{ .expression = .{ .block = &.{ .statements = &.{
-                .{ .declaration = .{ .name = "next", .declaration = .{ .value = value } } },
+                .{ .declaration = .{ .name = "next", .value = &value } },
                 .{ .expression = .{ .call = .{
                     .callee = &.{ .postfix = .{
                         .base = &self,

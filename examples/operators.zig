@@ -40,16 +40,17 @@ pub fn main(init: std.process.Init) !void {
         },
         .return_type = Expr.ident("bool"),
         .body = .{ .statements = &.{
-            Stmt.let(
-                "scaled",
-                ast.bin(.mul_wrap, ast.bin(.add_wrap, left, Expr.ident("right")), Expr.int(2)),
-            ),
-            Stmt.let("masked", ast.bin(.bit_and, ast.unary(.bit_not, left), Expr.int(15))),
-            Stmt.let("wrapped", ast.bin(
+            Stmt.let("scaled", ast.ref(ast.bin(
+                .mul_wrap,
+                ast.bin(.add_wrap, left, Expr.ident("right")),
+                Expr.int(2),
+            ))),
+            Stmt.let("masked", ast.ref(ast.bin(.bit_and, ast.unary(.bit_not, left), Expr.int(15)))),
+            Stmt.let("wrapped", ast.ref(ast.bin(
                 .add_wrap,
                 .{ .grouped = ast.ref(ast.unary(.negation_wrap, Expr.ident("delta"))) },
                 Expr.int(1),
-            )),
+            ))),
             ast.ret(ast.bin(
                 .bool_and,
                 ast.unary(.bool_not, Expr.ident("flag")),

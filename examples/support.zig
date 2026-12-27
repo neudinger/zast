@@ -100,21 +100,31 @@ pub const ast = struct {
     pub inline fn ret(comptime value: ?Expr) Stmt {
         return comptime .{ .expression = .{ .@"return" = optRef(value) } };
     }
-    pub fn block(statements: []const Stmt) Body {
-        return .{ .block = .{ .statements = statements } };
+    pub inline fn block(comptime statements: []const Stmt) Body {
+        return comptime .{ .block = .{ .statements = statements } };
     }
-    pub fn ifStmt(cond: Ptr, then_body: Body, else_body: ?Body) Stmt {
-        return .{ .@"if" = .{
+    pub inline fn ifStmt(
+        comptime cond: Ptr,
+        comptime then_body: Body,
+        comptime else_body: ?Body,
+    ) Stmt {
+        return comptime .{ .@"if" = ref(zast.ControlFlow.If{
             .condition = cond,
             .then_body = then_body,
             .else_branch = if (else_body) |body| .{ .body = body } else null,
+        }) };
+    }
+    pub inline fn localVar(
+        comptime name: []const u8,
+        comptime type_expr: ?Expr,
+        comptime value: Expr,
+    ) Stmt {
+        return comptime .{ .declaration = .{
+            .name = name,
+            .kind = .variable,
+            .type_expression = optRef(type_expr),
+            .value = ref(value),
         } };
-    }
-    pub fn local(name: []const u8, decl: zast.Declaration) Stmt {
-        return .{ .declaration = .{ .name = name, .declaration = decl } };
-    }
-    pub fn localVar(name: []const u8, type_expr: ?Expr, value: Expr) Stmt {
-        return local(name, .{ .kind = .variable, .type_expression = type_expr, .value = value });
     }
     pub fn assign(operator: ?AssignOp, target: Expr, value: Expr) Stmt {
         return .{ .assignment = .{ .operator = operator, .target = target, .value = value } };

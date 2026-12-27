@@ -155,14 +155,15 @@ fn reflectTypeImpl(comptime owner: []const u8, comptime TargetType: type) Expres
                 };
             }
             const frozen_params = params_buf;
-            const callconv_expr: ?Expression = callconv_blk: {
+            const callconv_expr: ?*const Expression = callconv_blk: {
                 const conv = info.attrs.@"callconv";
                 if (conv == .auto) break :callconv_blk null;
                 if (std.meta.eql(conv, std.builtin.CallingConvention.c))
-                    break :callconv_blk .{ .enum_literal = "c" };
+                    break :callconv_blk Expression.tagPtr("c");
                 const tag_name = escapeComptimeId(@tagName(conv));
                 const payload = @field(conv, @tagName(conv));
-                if (@TypeOf(payload) == void) break :callconv_blk .{ .enum_literal = tag_name };
+                if (@TypeOf(payload) == void)
+                    break :callconv_blk comptimeRef(Expression{ .enum_literal = tag_name });
                 if (isDefaultPayload(payload)) {
                     const empty_init: Expression.Initializer = .{};
                     const fields = [_]Expression.InitializerField{.{
@@ -172,7 +173,7 @@ fn reflectTypeImpl(comptime owner: []const u8, comptime TargetType: type) Expres
                     const callconv_init: Expression.Initializer = .{
                         .entries = .{ .fields = &fields },
                     };
-                    break :callconv_blk Expression{ .initializer = &callconv_init };
+                    break :callconv_blk comptimeRef(Expression{ .initializer = &callconv_init });
                 }
                 @compileError(
                     owner ++ " unsupported calling convention (" ++
@@ -1391,11 +1392,23 @@ pub const Expression = union(enum) {
         return comptime .{ .enum_literal = checkedId("enum literal spelling", spelling) };
     }
 
+    /// Address-stable pointer to a comptime-validated enum literal `.spelling` expression
+    /// (zero allocation).
+    pub inline fn tagPtr(comptime spelling: []const u8) *const Expression {
+        return comptime comptimeRef(tag(spelling));
+    }
+
     /// Comptime-escaped string literal expression from `raw_bytes` (zero allocation).
     pub inline fn str(comptime raw_bytes: []const u8) Expression {
         return comptime .{
             .string_literal = std.fmt.comptimePrint("\"{f}\"", .{std.zig.fmtString(raw_bytes)}),
         };
+    }
+
+    /// Address-stable pointer to a comptime-escaped string literal expression from `raw_bytes`
+    /// (zero allocation).
+    pub inline fn strPtr(comptime raw_bytes: []const u8) *const Expression {
+        return comptime comptimeRef(str(raw_bytes));
     }
 
     /// Comptime-validated error value `error.spelling` expression (zero allocation).

@@ -56,11 +56,9 @@ pub fn main(init: std.process.Init) !void {
     var step_body = builder.blockBuilder(null);
     try step_body.append(.{ .declaration = .{
         .name = "scratch",
-        .declaration = .{
-            .kind = .variable,
-            .alignment = Expr.int(8),
-            .value = (try builder.deref(Expr.ident("ptr"))).*,
-        },
+        .kind = .variable,
+        .alignment = Expr.intPtr(8),
+        .value = try builder.deref(Expr.ident("ptr")),
     } });
     try step_body.opAssign(.add_wrap, Expr.ident("scratch"), 1);
     try step_body.ret(Expr.ident("scratch"));
@@ -79,14 +77,14 @@ pub fn main(init: std.process.Init) !void {
             .kind = .variable,
             .modifier = .@"export",
             .type_expression = word_ty,
-            .alignment = Expr.int(16),
+            .alignment = Expr.intPtr(16),
             .value = Expr.int(0),
         }, "exported_count", .public },
         .{ Decl{
             .kind = .variable,
             .is_threadlocal = true,
             .type_expression = word_ty,
-            .alignment = Expr.int(8),
+            .alignment = Expr.intPtr(8),
             .value = Expr.int(0),
         }, "lane_state", .public },
         .{ Decl{
@@ -96,8 +94,8 @@ pub fn main(init: std.process.Init) !void {
         }, "foreign_flag", .public },
         .{ Decl{
             .type_expression = word_ty,
-            .@"addrspace" = generic_space.*,
-            .@"linksection" = Expr.str(".rodata"),
+            .@"addrspace" = generic_space,
+            .@"linksection" = Expr.strPtr(".rodata"),
             .value = Expr.int(7),
         }, "placed_word", .public },
         .{ try builder.func(&.{

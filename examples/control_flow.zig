@@ -101,13 +101,13 @@ pub fn main(init: std.process.Init) !void {
                 .else_capture = "err",
                 .else_expression = &return_err,
             } }),
-            .{ .@"if" = .{
+            .{ .@"if" = &.{
                 .condition = Expr.identPtr("seed"),
                 .payload_capture = .{ .name = "bonus" },
                 .then_body = ast.block(&.{addToTotal(Expr.ident("bonus"))}),
                 .else_branch = .{ .body = .{ .statement = &else_if_limit } },
             } },
-            .{ .@"while" = .{
+            .{ .@"while" = &.{
                 .condition = Expr.identPtr("step"),
                 .payload_capture = .{ .name = "extra" },
                 .body = ast.block(&.{
@@ -119,7 +119,7 @@ pub fn main(init: std.process.Init) !void {
                     .body = ast.block(&.{.{ .expression = return_err }}),
                 },
             } },
-            .{ .@"for" = .{
+            .{ .@"for" = &.{
                 .inputs = &.{
                     .{ .expression = Expr.ident("items") },
                     .{ .range = .{ .start = zero, .end = null } },
@@ -139,19 +139,20 @@ pub fn main(init: std.process.Init) !void {
                 }),
                 .else_body = add_one_body,
             } },
-            .{ .@"for" = .{
+            .{ .@"for" = &.{
                 .is_inline = true,
                 .inputs = &.{.{ .range = .{ .start = zero, .end = two } }},
                 .captures = &.{.{ .name = "offset" }},
                 .body = ast.block(&.{addToTotal(Expr.ident("offset"))}),
             } },
-            ast.local("stage", .{
+            .{ .declaration = .{
+                .name = "stage",
                 .kind = .variable,
                 .is_comptime = true,
-                .type_expression = uint_type,
-                .value = zero,
-            }),
-            .{ .@"while" = .{
+                .type_expression = uint_ptr,
+                .value = Expr.intPtr(0),
+            } },
+            .{ .@"while" = &.{
                 .is_inline = true,
                 .condition = ast.ref(ast.bin(.less_than, Expr.ident("stage"), two)),
                 .continue_expression = &.{ .assignment = .{
@@ -162,7 +163,7 @@ pub fn main(init: std.process.Init) !void {
                 .body = ast.block(&.{addToTotal(Expr.ident("stage"))}),
             } },
             ast.localVar("count", uint_type, zero),
-            .{ .@"while" = .{
+            .{ .@"while" = &.{
                 .condition = ast.ref(ast.bin(.less_than, Expr.ident("count"), Expr.ident("limit"))),
                 .continue_expression = &.{ .expression = .{ .call = .{
                     .callee = Expr.identPtr("advance"),

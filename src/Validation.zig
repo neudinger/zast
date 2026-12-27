@@ -1043,7 +1043,7 @@ const Validator = struct {
                 const is_node, const prefix = comptime structPrefix(ValueType);
                 if (is_node) try self.enterDepth(depth);
                 switch (ValueType) {
-                    Declaration => try self.run(check.declaration, .{ value, false, .private }),
+                    Declaration => try self.run(check.declaration, .{value}),
                     Declaration.Test => try self.run(check.testDeclaration, .{value}),
                     Container => try self.run(check.container, .{ value, true }),
                     ControlFlow.Switch => try self.run(check.switchProngs, .{value.prongs}),
@@ -1092,11 +1092,12 @@ const Validator = struct {
     fn visitStatement(self: *Self, stmt: Block.Statement, depth: usize) CheckError!Metrics {
         try self.enterDepth(depth);
         return switch (stmt) {
-            .declaration => |binding| {
-                try self.checkSlot("declaration.name", .binding, binding.name);
-                try self.run(check.declaration, .{ binding.declaration, true, .private });
+            .declaration => |local| {
+                try self.checkSlot("declaration.name", .binding, local.name);
+                try self.run(check.localDeclaration, .{local});
                 var metrics = try self.beginNode(1);
-                try self.visitStructFields(&metrics, "", binding.declaration, depth);
+                inline for (.{ "type_expression", "alignment", "value" }) |slot|
+                    try self.mergeChild(&metrics, slot, @field(local, slot), depth);
                 return metrics;
             },
             inline .@"comptime", .@"defer", .@"errdefer" => |payload, tag| {

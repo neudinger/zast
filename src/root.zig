@@ -123,7 +123,7 @@ pub const Expression = @import("Expression.zig").Expression;
 /// Borrowed field name, optional type, qualifiers (`comptime`, `align`), and value.
 pub const Field = @import("Field.zig");
 /// Named `const`/`var` declarations (`export`/`extern`/`threadlocal`/clauses),
-/// `Visibility`, `Scope`, `Target`, and `Declaration.Test`.
+/// `Kind`, `Visibility`, `Target`, `Declaration.Local`, and `Declaration.Test`.
 pub const Declaration = @import("Declaration.zig");
 /// Statement lists for function bodies and nested scopes; exposes 9-variant
 /// `Block.Statement`, `Block.Jump`, `Block.Assignment`, and `Block.CompoundAssignOperator`.

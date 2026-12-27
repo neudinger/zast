@@ -187,7 +187,7 @@ pub const RootKind = enum { decl, @"test", doc };
 
 /// Non-root child construct kind accepted by `emitChild`:
 /// - `.node`: `Expression`, `Block`, `Block.Statement`, `Block.Assignment`, `Field`,
-///   `Container.Member`, `Declaration.Test`, or `ControlFlow.*`.
+///   `Container.Member`, `Declaration.Local`, `Declaration.Test`, or `ControlFlow.*`.
 /// - `.type_expr`: anonymous type expression at Zig `TypeExpr` precedence (`Expression`,
 ///   `Container`, or `FunctionDeclaration`).
 /// - `.member`: named `Declaration` or `FunctionDeclaration` member without root registration.
@@ -514,8 +514,9 @@ pub fn emitChecked(
 /// - `.type_expr`: `Expression`, `Container`, or `FunctionDeclaration` (value or pointer),
 ///   emitted at Zig `TypeExpr` (`.type_prefix`) precedence without declaration prefixes.
 /// - `.node`: `Expression`, `Block`, `Block.Statement`, `Block.Assignment`, `Field`,
-///   `Container.Member`, `Declaration.Test`, or `ControlFlow.{If, IfExpression, For, While,
-///   Switch}` (value or pointer). `Block.Statement` emits in `.block_statement` mode.
+///   `Container.Member`, `Declaration.Local`, `Declaration.Test`, or `ControlFlow.{If,
+///   IfExpression, For, While, Switch}` (value or pointer). `Block.Statement` emits in
+///   `.block_statement` mode.
 ///
 /// ### Ownership, preconditions, and errors
 ///
@@ -565,7 +566,8 @@ pub fn emitChild(
         },
         .node => switch (Unwrap(ItemType)) {
             Expression => expr_mod.emit(ptr.*, out),
-            Block, Block.Assignment, Field, Container.Member, Declaration.Test => ptr.emit(out),
+            Block, Block.Assignment, Field, Container.Member => ptr.emit(out),
+            Declaration.Local, Declaration.Test => ptr.emit(out),
             Block.Statement => ptr.emit(out, .block_statement),
             ControlFlow.If, ControlFlow.For, ControlFlow.While => ControlFlow.emit(ptr.*, out),
             ControlFlow.IfExpression, ControlFlow.Switch => ControlFlow.emit(ptr.*, out),

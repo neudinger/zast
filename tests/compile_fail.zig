@@ -198,6 +198,16 @@ const specs = [_]struct { struct { Sig, []const u8 }, []const u8, []const u8 }{
             "fn () callconv(.{ .riscv64_interrupt = .{ .mode = .machine } }) void);",
         "Expression.typeOf unsupported calling convention (riscv64_interrupt): non-default options",
     },
+    .{
+        .{ .none, "declaration_global_rejects_comptime" },
+        "_ = zast.Declaration{ .kind = .variable, .is_comptime = true };",
+        "no field named 'is_comptime' in struct 'Declaration'",
+    },
+    .{
+        .{ .none, "declaration_local_rejects_modifier" },
+        "_ = zast.Declaration.Local{ .name = \"x\", .modifier = .@\"export\" };",
+        "no field named 'modifier' in struct 'Declaration.Local'",
+    },
 };
 
 pub const cases: []const Case = &cases_blk: {

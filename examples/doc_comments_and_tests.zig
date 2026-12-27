@@ -121,7 +121,7 @@ pub fn main(init: std.process.Init) !void {
             .{ .declaration = .{
                 .name = "default",
                 .visibility = .public,
-                .declaration = .{
+                .declaration = &.{
                     .doc_comment = "Default status returned on reset.",
                     .type_expression = status_type,
                     .value = ready_lit,
@@ -129,7 +129,7 @@ pub fn main(init: std.process.Init) !void {
             } },
             .{ .function = .{ .name = "check", .declaration = &check_fn, .visibility = .public } },
             .{ .@"test" = .{ .body = .{ .statements = &.{
-                Stmt.let("code", ast.unary(.@"try", check_call)),
+                Stmt.let("code", ast.ref(ast.unary(.@"try", check_call))),
                 trapIf(ast.bin(.bang_equal, Expr.ident("code"), zero)),
             } } } },
         },

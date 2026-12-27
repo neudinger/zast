@@ -78,7 +78,7 @@ pub fn main(init: std.process.Init) !void {
     var body = builder.blockBuilder(null);
     const scratch = try body.varDecl("scratch", Expr.ident("u64"), zast.Builder.undefExpr());
     const inv_cap = try builder.unary(.bit_not, try builder.identRaw(escaped_capture));
-    try body.append(try builder.stmt(.@"if", .{
+    try body.append(try builder.stmt(.@"if", &.{
         .condition = Expr.identPtr("seed"),
         .payload_capture = .{ .name = escaped_capture },
         .then_body = try builder.body(&.{try builder.stmtAssign(scratch, inv_cap)}),

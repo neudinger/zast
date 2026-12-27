@@ -57,8 +57,8 @@ pub fn buildAst(allocator: std.mem.Allocator) !zast.AstContext.OwnedAst {
             Param.typed("constraints", Expr.ptrTo(ast.ref(row_array))),
         },
         .body = .{ .statements = &.{
-            Stmt.let("state", ast.index(Expr.ident("current"), zero)),
-            Stmt.let("next_value", ast.index(Expr.ident("next"), zero)),
+            Stmt.let("state", ast.ref(ast.index(Expr.ident("current"), zero))),
+            Stmt.let("next_value", ast.ref(ast.index(Expr.ident("next"), zero))),
             Stmt.assign(
                 ast.index(Expr.ident("constraints"), zero),
                 ast.methodCall(field, "sub", &.{
@@ -66,12 +66,12 @@ pub fn buildAst(allocator: std.mem.Allocator) !zast.AstContext.OwnedAst {
                     ast.methodCall(field, "mul", &.{ state, state }),
                 }),
             ),
-            .{ .@"for" = .{
+            .{ .@"for" = &.{
                 .is_inline = true,
                 .inputs = &.{.{ .range = .{ .start = zero, .end = Expr.int(8) } }},
                 .captures = &.{.{ .name = "index" }},
                 .body = ast.block(&.{
-                    Stmt.let("bit", ast.index(Expr.ident("current"), next_idx)),
+                    Stmt.let("bit", ast.ref(ast.index(Expr.ident("current"), next_idx))),
                     Stmt.assign(
                         ast.index(Expr.ident("constraints"), next_idx),
                         ast.methodCall(field, "mul", &.{
@@ -96,14 +96,14 @@ pub fn buildAst(allocator: std.mem.Allocator) !zast.AstContext.OwnedAst {
             Param.anytypeParam("reader"),
             Param.typed("output", Expr.sliceOf(field_ptr)),
         },
-        .body = .{ .statements = &.{.{ .@"for" = .{
+        .body = .{ .statements = &.{.{ .@"for" = &.{
             .inputs = &.{
                 .{ .expression = Expr.ident("output") },
                 .{ .range = .{ .start = zero, .end = null } },
             },
             .captures = &.{ .{ .name = "slot", .by_pointer = true }, .{ .name = "index" } },
             .body = ast.block(&.{
-                Stmt.let("sample", ast.methodCall(reader, "get", &.{Expr.ident("index")})),
+                Stmt.let("sample", ast.ref(ast.methodCall(reader, "get", &.{Expr.ident("index")}))),
                 Stmt.assign(ast.deref(Expr.ident("slot")), .{ .@"if" = &.{
                     .condition = ast.ref(ast.bin(.equal_equal, Expr.ident("index"), zero)),
                     .then_expression = ast.ref(sample),

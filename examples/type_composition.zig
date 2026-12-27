@@ -58,15 +58,15 @@ pub fn main(init: std.process.Init) !void {
         .body = .{ .statements = &.{Stmt.ret(&.{ .container = &storage_type })} },
     };
     const generated: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
-        .{ .declaration = .{ .name = "std", .declaration = .{ .value = .{ .builtin_call = .{
+        .{ .declaration = .{ .name = "std", .declaration = &.{ .value = .{ .builtin_call = .{
             .name = "@import",
             .arguments = &.{Expr.str("std")},
         } } } } },
-        Member.pubConst("Counts", null, .{ .call = .{
+        Member.pubConst("Counts", &.{ .value = .{ .call = .{
             .callee = ast.ref(ast.field(Expr.ident("std"), "EnumArray")),
             .arguments = &.{ .{ .container = &tags }, Expr.ident("u32") },
-        } }),
-        Member.pubConst("Options", null, .{ .container = &options }),
+        } } }),
+        Member.pubConst("Options", &.{ .value = .{ .container = &options } }),
         .{ .function = .{ .name = "Storage", .visibility = .public, .declaration = &storage } },
     } };
     try support.printDeclaration(init, &generated, "Generated", .public);

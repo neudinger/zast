@@ -116,7 +116,7 @@ pub fn stringFieldRole(comptime ParentType: type, comptime field_name: []const u
         FunctionDeclaration.Parameter => .parameter,
         Field, Expression.InitializerField => .identifier,
         @FieldType(Expression, "builtin_call") => .builtin,
-        @FieldType(Block.Statement, "declaration"),
+        Declaration.Local,
         @FieldType(Container.Member, "function"),
         @FieldType(Container.Member, "declaration"),
         => .binding,
@@ -177,47 +177,27 @@ fn withPrefix(out: ?*FailPath, seg: Segment, res: anytype) @TypeOf(res) {
     };
 }
 
-fn rejectSetFields(
-    record: anytype,
-    comptime field_names: []const []const u8,
-    out: ?*FailPath,
-    err: anytype,
-) @TypeOf(err)!void {
-    inline for (field_names) |field_name| {
-        const val = @field(record, field_name);
-        const is_set = switch (@typeInfo(@TypeOf(val))) {
-            .bool => val,
-            .optional => val != null,
-            .@"union" => val != .none,
-            else => @compileError("unsupported rejectSetFields type: " ++ @typeName(@TypeOf(val))),
-        };
-        if (is_set) return failSlot(out, field_name, err);
-    }
-}
-
 /// Validate an optional doc-comment text payload against Zig line-text byte rules.
 pub fn docComment(text: ?[]const u8) errors.LiteralError!void {
     if (text) |content| if (!token_check.validateLineText(content, .doc_comment))
         return error.InvalidLiteral;
 }
 
-/// Validate a `Declaration`'s qualifiers, clauses, and initializer rules for local or global scope.
-pub fn declaration(
-    decl: Declaration,
-    is_local: bool,
-    visibility: Declaration.Visibility,
-    out: ?*FailPath,
-) DescError!void {
-    if (decl.is_comptime and (!is_local or decl.kind != .variable or visibility != .private))
-        return failSlot(out, "is_comptime", error.InvalidComptimeDeclaration);
-    const fields = &.{ "modifier", "is_threadlocal", "addrspace", "linksection", "doc_comment" };
-    if (is_local) try rejectSetFields(decl, fields, out, error.InvalidDeclaration);
+/// Validate a global `Declaration`'s qualifiers and initializer rules.
+pub fn declaration(decl: Declaration, out: ?*FailPath) DescError!void {
     if (decl.is_threadlocal and decl.kind != .variable)
         return failSlot(out, "is_threadlocal", error.InvalidDeclaration);
     if ((decl.modifier == .@"extern") == (decl.value != null))
         return failSlot(out, "value", error.InvalidDeclaration);
     if (decl.modifier == .@"extern" and decl.type_expression == null)
         return failSlot(out, "type_expression", error.InvalidDeclaration);
+}
+
+/// Validate a `Declaration.Local`'s `comptime` and required-initializer rules.
+pub fn localDeclaration(local: Declaration.Local, out: ?*FailPath) DescError!void {
+    if (local.is_comptime and local.kind != .variable)
+        return failSlot(out, "is_comptime", error.InvalidComptimeDeclaration);
+    if (local.value == null) return failSlot(out, "value", error.InvalidDeclaration);
 }
 
 /// Validate a `Declaration.Test` descriptor (test blocks cannot be labeled).
@@ -274,7 +254,7 @@ pub fn container(
             inline .declaration, .function => |entry, member_tag| {
                 const seg = namedOrIndexed("member", "members", entry.name, index);
                 if (member_tag == .declaration) {
-                    const res = declaration(entry.declaration, false, entry.visibility, out);
+                    const res = declaration(entry.declaration.*, out);
                     try withPrefix(out, seg, res);
                 } else {
                     try withPrefix(out, seg, functionHeader(entry.declaration, true, out));
@@ -293,8 +273,13 @@ pub fn functionHeader(
     out: ?*FailPath,
 ) DescError!void {
     const mod_err = error.InvalidFunctionModifier;
-    const named_only = &.{ "doc_comment", "modifier", "alignment", "addrspace", "linksection" };
-    if (!is_named) try rejectSetFields(func.*, named_only, out, mod_err);
+    if (!is_named) inline for (.{
+        "doc_comment", "modifier", "alignment", "addrspace", "linksection",
+    }) |field_name| {
+        const val = @field(func.*, field_name);
+        if (if (comptime std.mem.eql(u8, field_name, "modifier")) val != .none else val != null)
+            return failSlot(out, field_name, mod_err);
+    };
     if ((!is_named or func.modifier == .@"extern") and func.inferred_error_set)
         return failSlot(out, "inferred_error_set", mod_err);
     if (func.modifier == .@"inline" and func.calling_convention != null)

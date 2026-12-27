@@ -71,7 +71,7 @@ pub fn main(init: std.process.Init) !void {
     const src_lane = try builder.index(try builder.deref(Expr.ident("src")), Expr.ident("lane"));
     var add_body = builder.blockBuilder(null);
     const total = try add_body.varDecl("total", elem_ty, 0);
-    try add_body.append(try builder.stmt(.@"for", .{
+    try add_body.append(try builder.stmt(.@"for", &.{
         .is_inline = true,
         .inputs = &.{.{ .range = .{ .start = Expr.int(0), .end = Expr.int(4) } }},
         .captures = &.{.{ .name = "lane" }},

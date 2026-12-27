@@ -79,20 +79,32 @@ pub fn main(init: std.process.Init) !void {
     const byte_type = Expr.ident("u8");
     const text_type = Expr.constSliceOf(Expr.identPtr("u8"));
     const hex_tag = try Lit.bigUint(desc, .hex, "feed_face_cafe_beef");
-    const token_demo: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
-        ast.fieldMem(escaped_const, Expr.ident("bool"), Lit.boolean(true)),
-        ast.fieldMem(escaped_lane, .{ .optional_type = Expr.identPtr("u8") }, Lit.null_value),
-        Member.pubConst("decimal_max", Expr.ident("u128"), try Lit.bigUint(
+    const decls = [_]zast.Declaration{
+        .{ .type_expression = Expr.ident("u128"), .value = try Lit.bigUint(
             desc,
             .decimal,
             "340282366920938463463374607431768211455",
-        )),
-        Member.pubConst("min_wide", Expr.ident("i128"), try Lit.int(desc, std.math.minInt(i128))),
-        Member.pubConst("hex_tag", Expr.ident("u64"), hex_tag),
-        Member.pubConst("small_hex", Expr.ident("u16"), try Lit.uint(desc, .hex, @as(u16, 42))),
-        Member.pubConst("count", byte_type, try Lit.uint(desc, .decimal, @as(u8, 4))),
-        Member.pubConst("message", text_type, try Lit.string(desc, "tab\tline")),
-        Member.pubConst("newline_byte", byte_type, try Lit.char(desc, '\n')),
+        ) },
+        .{
+            .type_expression = Expr.ident("i128"),
+            .value = try Lit.int(desc, std.math.minInt(i128)),
+        },
+        .{ .type_expression = Expr.ident("u64"), .value = hex_tag },
+        .{ .type_expression = Expr.ident("u16"), .value = try Lit.uint(desc, .hex, @as(u16, 42)) },
+        .{ .type_expression = byte_type, .value = try Lit.uint(desc, .decimal, @as(u8, 4)) },
+        .{ .type_expression = text_type, .value = try Lit.string(desc, "tab\tline") },
+        .{ .type_expression = byte_type, .value = try Lit.char(desc, '\n') },
+    };
+    const token_demo: zast.Container = .{ .kind = .{ .@"struct" = .{} }, .members = &.{
+        ast.fieldMem(escaped_const, Expr.ident("bool"), Lit.boolean(true)),
+        ast.fieldMem(escaped_lane, .{ .optional_type = Expr.identPtr("u8") }, Lit.null_value),
+        Member.pubConst("decimal_max", &decls[0]),
+        Member.pubConst("min_wide", &decls[1]),
+        Member.pubConst("hex_tag", &decls[2]),
+        Member.pubConst("small_hex", &decls[3]),
+        Member.pubConst("count", &decls[4]),
+        Member.pubConst("message", &decls[5]),
+        Member.pubConst("newline_byte", &decls[6]),
     } };
 
     const return_slot: Expr = .{ .identifier = fresh_slot };
@@ -105,7 +117,7 @@ pub fn main(init: std.process.Init) !void {
         .body = .{ .statements = &.{
             ast.localVar("scratch", byte_type, Lit.undefined_value),
             Stmt.assign(Expr.ident("scratch"), .{ .identifier = escaped_error }),
-            Stmt.let(fresh_slot, Expr.ident("scratch")),
+            Stmt.let(fresh_slot, Expr.identPtr("scratch")),
             Stmt.ret(&return_slot),
         } },
     };

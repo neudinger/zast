@@ -1849,9 +1849,9 @@ test "comptime static leaf and descriptor value helpers emit cleanly with zero a
         },
         .return_type = Expr.ident("i32"),
         .body = .{ .statements = &.{
-            Stmt.let("label", Expr.str("hi\n")),
-            Stmt.let("kind", Expr.tag("ready")),
-            Stmt.let("fail", Expr.err("BadInput")),
+            Stmt.let("label", Expr.strPtr("hi\n")),
+            Stmt.let("kind", Expr.tagPtr("ready")),
+            Stmt.let("fail", &Expr.err("BadInput")),
             Stmt.assign(Expr.ident("_"), Expr.ident("label")),
             Stmt.ret(ret_val),
         } },
@@ -1862,13 +1862,13 @@ test "comptime static leaf and descriptor value helpers emit cleanly with zero a
     const record: zast.Container = .{
         .kind = .{ .@"struct" = .{} },
         .members = &.{
-            Member.pubConst("limit", uint32_ty, Expr.int(16)),
-            Member.pubConst("Mut", null, Expr.ptrTo(u8_ptr)),
-            Member.pubConst("Ro", null, Expr.constPtrTo(u8_ptr)),
-            Member.pubConst("Buf", null, Expr.sliceOf(u8_ptr)),
-            Member.pubConst("Box", null, .{ .pointer_type = &box_ptr }),
-            Member.pubConst("MutBox", null, .{ .pointer_type = &mut_ptr }),
-            Member.pubConst("BufBox", null, .{ .pointer_type = &mut_slice }),
+            Member.pubConst("limit", &.{ .type_expression = uint32_ty, .value = Expr.int(16) }),
+            Member.pubConst("Mut", &.{ .value = Expr.ptrTo(u8_ptr) }),
+            Member.pubConst("Ro", &.{ .value = Expr.constPtrTo(u8_ptr) }),
+            Member.pubConst("Buf", &.{ .value = Expr.sliceOf(u8_ptr) }),
+            Member.pubConst("Box", &.{ .value = .{ .pointer_type = &box_ptr } }),
+            Member.pubConst("MutBox", &.{ .value = .{ .pointer_type = &mut_ptr } }),
+            Member.pubConst("BufBox", &.{ .value = .{ .pointer_type = &mut_slice } }),
             .{ .function = .{ .name = "run", .declaration = &func_desc, .visibility = .public } },
         },
     };

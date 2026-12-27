@@ -188,7 +188,7 @@ test "doc comments emit file, container, declaration, field, and function docs w
                 .type_expression = dsl.u32_ty,
                 .value = dsl.one,
             } },
-            dsl.declMem("limit", .private, .{
+            dsl.declMem("limit", .private, &.{
                 .doc_comment = "Nested constant doc.",
                 .value = dsl.intLit("10"),
             }),
@@ -308,7 +308,7 @@ test "test declarations emit checked root, unchecked root, and emitChild forms w
 
 test "declaration qualifiers emit exact var_decl node tags and AST parity" {
     const allocator = testing.allocator;
-    const align16 = dsl.intLit("16");
+    const align16 = Expr.intPtr(16);
     const cases = [_]struct { Decl, []const u8, Decl.Visibility, Ast.Node.Tag, [:0]const u8 }{
         .{
             .{ .modifier = .@"export", .value = dsl.one },
@@ -389,8 +389,8 @@ test "declaration qualifiers emit exact var_decl node tags and AST parity" {
                 .is_threadlocal = true,
                 .type_expression = dsl.u32_ty,
                 .alignment = align16,
-                .@"addrspace" = dsl.enumLit("generic"),
-                .@"linksection" = dsl.strLit("\".data\""),
+                .@"addrspace" = Expr.tagPtr("generic"),
+                .@"linksection" = Expr.strPtr(".data"),
                 .value = dsl.intLit("7"),
             },
             "full",
@@ -410,15 +410,17 @@ test "declaration qualifiers emit exact var_decl node tags and AST parity" {
 
     const local_fn: FnDecl = .{
         .body = .{ .statements = &.{
-            .{ .declaration = .{ .name = "local_aligned", .declaration = .{
+            .{ .declaration = .{
+                .name = "local_aligned",
                 .kind = .variable,
-                .type_expression = dsl.u32_ty,
-                .alignment = dsl.eight,
-                .value = dsl.one,
-            } } },
+                .type_expression = Expr.identPtr("u32"),
+                .alignment = Expr.intPtr(8),
+                .value = Expr.intPtr(1),
+            } },
             .{ .declaration = .{
                 .name = "local_inferred",
-                .declaration = .{ .alignment = dsl.eight, .value = dsl.two },
+                .alignment = Expr.intPtr(8),
+                .value = Expr.intPtr(2),
             } },
             dsl.setStmt(dsl.ident("_"), dsl.ident("local_aligned")),
             dsl.setStmt(dsl.ident("_"), dsl.ident("local_inferred")),

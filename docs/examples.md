@@ -497,9 +497,7 @@ wrapping it in a const pointer creates a callable callback type.
 const inner: zast.Block = .{ .statements = &.{
     .{ .declaration = .{
         .name = "value",
-        .declaration = .{
-            .value = .{ .integer_literal = "42" },
-        },
+        .value = &.{ .integer_literal = "42" },
     } },
     .{ .assignment = .{
         .target = .{ .identifier = "_" },
@@ -565,11 +563,9 @@ const function: zast.FunctionDeclaration = .{
     .body = .{ .statements = &.{
         .{ .declaration = .{
             .name = "result",
-            .declaration = .{
-                .kind = .variable,
-                .type_expression = value_type,
-                .value = .{ .identifier = "undefined" },
-            },
+            .kind = .variable,
+            .type_expression = &value_type,
+            .value = &.{ .identifier = "undefined" },
         } },
         .{ .assignment = .{
             .target = .{ .identifier = "result" },

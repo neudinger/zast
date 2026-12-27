@@ -72,10 +72,11 @@ pub fn main(init: std.process.Init) !void {
     const lane_as_word = try builder.builtinCall("@as", .{ Expr.ident("u32"), Expr.ident("lane") });
 
     var body = builder.blockBuilder(null);
-    try body.append(try builder.stmt(.@"comptime", try builder.body(&.{try builder.stmt(.@"if", .{
+    const check_size = try builder.stmt(.@"if", &.{
         .condition = try builder.binary(.bang_equal, size_of_word, 4),
         .then_body = try builder.body(zast.Block.Statement{ .expression = compile_err.* }),
-    })})));
+    });
+    try body.append(try builder.stmt(.@"comptime", try builder.body(&.{check_size})));
     try body.append(try builder.stmtDecl(
         .constant,
         "word_bytes",
@@ -100,14 +101,12 @@ pub fn main(init: std.process.Init) !void {
     const delta = try body.let("delta", step_block);
     try body.append(.{ .declaration = .{
         .name = "slot",
-        .declaration = .{
-            .kind = .variable,
-            .is_comptime = true,
-            .type_expression = Expr.ident("usize"),
-            .value = Expr.int(0),
-        },
+        .kind = .variable,
+        .is_comptime = true,
+        .type_expression = Expr.identPtr("usize"),
+        .value = Expr.intPtr(0),
     } });
-    try body.append(try builder.stmt(.@"for", .{
+    try body.append(try builder.stmt(.@"for", &.{
         .is_inline = true,
         .inputs = &.{.{ .range = .{ .start = Expr.int(0), .end = Expr.int(4) } }},
         .captures = &.{.{ .name = "lane" }},
@@ -121,7 +120,7 @@ pub fn main(init: std.process.Init) !void {
         }),
     }));
     const lane_index = try body.varDecl("lane_index", Expr.ident("usize"), 0);
-    try body.append(try builder.stmt(.@"while", .{
+    try body.append(try builder.stmt(.@"while", &.{
         .condition = try builder.binary(.less_than, lane_index, 4),
         .continue_expression = &.{ .assignment = .{
             .operator = .add,

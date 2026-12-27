@@ -55,11 +55,12 @@
 //! };
 //! try context.emitChecked(allocator, payload, "Payload", .public);
 //!
+//! const four: Expression = .{ .integer_literal = "4" };
 //! const count: Field = .{
 //!     .doc_comment = "Total observed count.",
 //!     .name = "count",
 //!     .type_expression = .{ .identifier = "u32" },
-//!     .alignment = .{ .integer_literal = "4" },
+//!     .alignment = &four,
 //!     .value = .{ .integer_literal = "0" },
 //! };
 //! const counter: Container = .{
@@ -105,11 +106,15 @@ is_comptime: bool = false,
 name: []const u8,
 /// Optional `: T`; enum fields should leave this `null`.
 type_expression: ?Expression = null,
-/// Optional `align(expr)` qualifier emitted after `: T` (valid on typed non-packed
+/// Optional borrowed `align(expr)` qualifier emitted after `: T` (valid on typed non-packed
 /// struct and union fields).
-alignment: ?Expression = null,
+alignment: ?*const Expression = null,
 /// Optional `= expression`; enum tag value or a struct field's default value.
 value: ?Expression = null,
+
+comptime {
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(@This()) <= 144);
+}
 
 /// Append a field's tokens and node, including its trailing comma.
 ///

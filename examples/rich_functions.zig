@@ -31,11 +31,12 @@ pub fn main(init: std.process.Init) !void {
         },
         .return_type = result_type,
         .body = .{ .statements = &.{
-            .{ .declaration = .{ .name = "result", .declaration = .{
+            .{ .declaration = .{
+                .name = "result",
                 .kind = .variable,
-                .type_expression = value_type,
-                .value = .{ .identifier = "undefined" },
-            } } },
+                .type_expression = &value_type,
+                .value = &.{ .identifier = "undefined" },
+            } },
             .{ .assignment = .{
                 .target = .{ .identifier = "result" },
                 .value = .{ .unary = .{

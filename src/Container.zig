@@ -37,9 +37,9 @@
 //!   a default `value`, or `alignment` on an `enum`, `packed struct`, or untyped field.
 //! - `NonContiguousFields`: field appearing after a non-field member in any
 //!   `struct`, `union`, or `enum` container.
-//! - `InvalidDeclaration`, `InvalidComptimeDeclaration`, `InvalidFunctionModifier`,
-//!   `UnexpectedFunctionBody`, `MissingParameterName`: invalid member declarations,
-//!   nested `test` blocks, or method headers/parameters.
+//! - `InvalidDeclaration`, `InvalidFunctionModifier`, `UnexpectedFunctionBody`,
+//!   `MissingParameterName`: invalid member declarations, nested `test` blocks,
+//!   or method headers/parameters.
 //!
 //! ## Example
 //!
@@ -159,16 +159,21 @@ pub const Member = union(enum) {
     field: Field,
     /// A function in this namespace; an explicit self parameter makes a method.
     function: Named(*const FunctionDeclaration),
-    /// A namespace `const`/`var` declaration, including nested type aliases.
-    declaration: Named(Declaration),
+    /// A borrowed namespace `const`/`var` declaration, including nested type aliases.
+    declaration: Named(*const Declaration),
     /// A nested `test` block inside this container.
     @"test": Declaration.Test,
 
-    /// Public namespace constant member `pub const name[: type_expr] = value;`.
-    pub fn pubConst(name: []const u8, type_expr: ?Expression, value: Expression) Member {
+    comptime {
+        if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(Member) <= 160);
+    }
+
+    /// Public namespace declaration member borrowing `decl` (`pub const` by default, or any
+    /// public `Declaration` such as `pub var` / `pub export`).
+    pub fn pubConst(name: []const u8, decl: *const Declaration) Member {
         return .{ .declaration = .{
             .name = name,
-            .declaration = .{ .type_expression = type_expr, .value = value },
+            .declaration = decl,
             .visibility = .public,
         } };
     }

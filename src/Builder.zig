@@ -110,7 +110,7 @@ const InitField = Expression.InitializerField;
 const InitEntries = @FieldType(Expression.Initializer, "entries");
 const Param = FunctionDeclaration.Parameter;
 const Member = Container.Member;
-const BindingKind = @FieldType(Declaration, "kind");
+const BindingKind = Declaration.Kind;
 const IdentError = AllocError || errors.IdentifierError;
 const LitError = AllocError || errors.LiteralError;
 const FreshError = IdentError || errors.IndexError;
@@ -359,7 +359,7 @@ pub const ContainerBuilder = struct {
             .is_comptime = options.is_comptime,
             .name = try self.builder.escape(raw_name),
             .type_expression = try self.builder.toOpt(Expression, type_expr),
-            .alignment = try self.builder.toOpt(Expression, options.alignment),
+            .alignment = try self.builder.toOpt(ExprPtr, options.alignment),
             .value = try self.builder.toOpt(Expression, default_val),
         } });
     }
@@ -378,10 +378,10 @@ pub const ContainerBuilder = struct {
     ) BuildError!void {
         return self.push(.{ .declaration = .{
             .name = try self.builder.escape(raw_name),
-            .declaration = .{
+            .declaration = try self.builder.box(Declaration{
                 .type_expression = try self.builder.toOpt(Expression, type_expr),
                 .value = try self.builder.toExpr(value),
-            },
+            }),
             .visibility = visibility,
         } });
     }
@@ -415,11 +415,9 @@ pub const ContainerBuilder = struct {
         statements: anytype,
         options: FuncOptions,
     ) FuncError!void {
-        const name = try self.builder.escape(raw_name);
-        const decl = try self.builder.func(params, return_type, statements, options);
         return self.push(.{ .function = .{
-            .name = name,
-            .declaration = decl,
+            .name = try self.builder.escape(raw_name),
+            .declaration = try self.builder.func(params, return_type, statements, options),
             .visibility = visibility,
         } });
     }
@@ -879,11 +877,9 @@ pub fn stmtDeclRaw(
     const name = try self.dupeOwned(spelling);
     return .{ .declaration = .{
         .name = name,
-        .declaration = .{
-            .kind = kind,
-            .type_expression = try self.toOpt(Expression, type_expr),
-            .value = try self.toExpr(value),
-        },
+        .kind = kind,
+        .type_expression = try self.toOpt(ExprPtr, type_expr),
+        .value = try self.toExprPtr(value),
     } };
 }
 
@@ -983,10 +979,10 @@ pub fn func(
         .modifier = options.modifier,
         .parameters = params,
         .is_var_args = options.is_var_args,
-        .alignment = if (options.alignment) |expr_ptr| expr_ptr.* else null,
-        .@"addrspace" = if (options.@"addrspace") |expr_ptr| expr_ptr.* else null,
-        .@"linksection" = if (options.@"linksection") |expr_ptr| expr_ptr.* else null,
-        .calling_convention = if (options.calling_convention) |expr_ptr| expr_ptr.* else null,
+        .alignment = options.alignment,
+        .@"addrspace" = options.@"addrspace",
+        .@"linksection" = options.@"linksection",
+        .calling_convention = options.calling_convention,
         .inferred_error_set = options.inferred_error_set,
         .body = .{ .label = blk_label, .statements = if (has_stmts) &sentinel_stmt else &.{} },
     };
