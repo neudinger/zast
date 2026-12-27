@@ -164,6 +164,15 @@ pub const Member = union(enum) {
     /// A nested `test` block inside this container.
     @"test": Declaration.Test,
 
+    /// Public namespace constant member `pub const name[: type_expr] = value;`.
+    pub fn pubConst(name: []const u8, type_expr: ?Expression, value: Expression) Member {
+        return .{ .declaration = .{
+            .name = name,
+            .declaration = .{ .type_expression = type_expr, .value = value },
+            .visibility = .public,
+        } };
+    }
+
     /// Emit a member and return its node without root registration.
     pub fn emit(member: Member, out: Emitter) errors.EmitError!Ast.Node.Index {
         return switch (member) {

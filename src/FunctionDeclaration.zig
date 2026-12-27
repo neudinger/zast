@@ -384,6 +384,25 @@ pub const Parameter = struct {
     /// Parameter type: `.{ .explicit = expr }` or `.@"anytype"`.
     type_spec: TypeSpec,
 
+    /// Named parameter with an explicit type expression (`name: type_expr`).
+    pub fn typed(name: []const u8, type_expr: Expression) Parameter {
+        return .{ .name = name, .type_spec = .{ .explicit = type_expr } };
+    }
+
+    /// Named `comptime` parameter with an explicit type expression (`comptime name: type_expr`).
+    pub fn comptimeTyped(name: []const u8, type_expr: Expression) Parameter {
+        return .{
+            .name = name,
+            .qualifier = .@"comptime",
+            .type_spec = .{ .explicit = type_expr },
+        };
+    }
+
+    /// Named generic `anytype` parameter (`name: anytype`).
+    pub fn anytypeParam(name: []const u8) Parameter {
+        return .{ .name = name, .type_spec = .@"anytype" };
+    }
+
     /// Emit optional `comptime`/`noalias`, `name:`, and `anytype` or the type expression.
     ///
     /// Returns the emitted type expression node, or `.none` for an `anytype`

@@ -1830,3 +1830,68 @@ test "float_literal and Literal.float emit, validate, and preserve 40-byte Expre
     }
     try testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
 }
+
+test "comptime static leaf and descriptor value helpers emit cleanly with zero allocations" {
+    const alloc = testing.allocator;
+    const Param = zast.FunctionDeclaration.Parameter;
+    const Stmt = zast.Block.Statement;
+    const Member = zast.Container.Member;
+
+    const u8_ptr = Expr.identPtr("u8");
+    const uint32_ty = Expr.ident("u32");
+    const ret_val = Expr.intPtr(-7);
+    const func_desc: zast.FunctionDeclaration = .{
+        .parameters = &.{
+            Param.comptimeTyped("T", Expr.ident("type")),
+            Param.typed("items", Expr.constSliceOf(u8_ptr)),
+            Param.anytypeParam("ctx"),
+        },
+        .return_type = Expr.ident("i32"),
+        .body = .{ .statements = &.{
+            Stmt.let("label", Expr.str("hi\n")),
+            Stmt.let("kind", Expr.tag("ready")),
+            Stmt.let("fail", Expr.err("BadInput")),
+            Stmt.assign(Expr.ident("_"), Expr.ident("label")),
+            Stmt.ret(ret_val),
+        } },
+    };
+    const box_ptr = Expr.PointerType.constSingle(u8_ptr);
+    const mut_ptr = Expr.PointerType.single(u8_ptr);
+    const mut_slice = Expr.PointerType.slice(u8_ptr);
+    const record: zast.Container = .{
+        .kind = .{ .@"struct" = .{} },
+        .members = &.{
+            Member.pubConst("limit", uint32_ty, Expr.int(16)),
+            Member.pubConst("Mut", null, Expr.ptrTo(u8_ptr)),
+            Member.pubConst("Ro", null, Expr.constPtrTo(u8_ptr)),
+            Member.pubConst("Buf", null, Expr.sliceOf(u8_ptr)),
+            Member.pubConst("Box", null, .{ .pointer_type = &box_ptr }),
+            Member.pubConst("MutBox", null, .{ .pointer_type = &mut_ptr }),
+            Member.pubConst("BufBox", null, .{ .pointer_type = &mut_slice }),
+            .{ .function = .{ .name = "run", .declaration = &func_desc, .visibility = .public } },
+        },
+    };
+    var owned = try helpers.emitOwnedDeclaration(alloc, record, "StaticDemo", .public);
+    defer owned.deinit(alloc);
+    try helpers.expectConstructedAst(
+        alloc,
+        &owned.tree,
+        \\pub const StaticDemo = struct {
+        \\    pub const limit: u32 = 16;
+        \\    pub const Mut = *u8;
+        \\    pub const Ro = *const u8;
+        \\    pub const Buf = []u8;
+        \\    pub const Box = *const u8;
+        \\    pub const MutBox = *u8;
+        \\    pub const BufBox = []u8;
+        \\    pub fn run(comptime T: type, items: []const u8, ctx: anytype) i32 {
+        \\        const label = "hi\n";
+        \\        const kind = .ready;
+        \\        const fail = error.BadInput;
+        \\        _ = label;
+        \\        return -7;
+        \\    }
+        \\};
+        ,
+    );
+}

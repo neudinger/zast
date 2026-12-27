@@ -12,6 +12,7 @@ const ChildNodes = @import("ChildNodes.zig");
 const Container = @import("Container.zig");
 const ControlFlow = @import("ControlFlow.zig");
 const FunctionDeclaration = @import("FunctionDeclaration.zig");
+const Identifier = @import("Identifier.zig");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const EmitError = errors.EmitError;
@@ -994,6 +995,26 @@ pub const Expression = union(enum) {
             /// C-interoperability pointer (`[*c]T`); no sentinel.
             c,
         };
+
+        /// Single-item mutable pointer descriptor `*child`.
+        pub fn single(child: *const Expression) PointerType {
+            return .{ .child_type = child };
+        }
+
+        /// Single-item const pointer descriptor `*const child`.
+        pub fn constSingle(child: *const Expression) PointerType {
+            return .{ .child_type = child, .is_const = true };
+        }
+
+        /// Mutable slice descriptor `[]child`.
+        pub fn slice(child: *const Expression) PointerType {
+            return .{ .kind = .{ .slice = null }, .child_type = child };
+        }
+
+        /// Const slice descriptor `[]const child`.
+        pub fn constSlice(child: *const Expression) PointerType {
+            return .{ .kind = .{ .slice = null }, .child_type = child, .is_const = true };
+        }
     };
 
     /// Postfix access or dereference applied to `base` at `.suffix` precedence.
@@ -1167,6 +1188,82 @@ pub const Expression = union(enum) {
         /// Expression assigned to this field; all nested descriptions are borrowed.
         value: Expression,
     };
+
+    fn comptimeRef(comptime value: anytype) *const @TypeOf(value) {
+        return &struct {
+            const stored: @TypeOf(value) = value;
+        }.stored;
+    }
+
+    /// Comptime-validated identifier expression (zero allocation; `@compileError` on invalid
+    /// Zig identifier spelling).
+    pub inline fn ident(comptime spelling: []const u8) Expression {
+        comptime Identifier.validate(.identifier, spelling) catch
+            @compileError("invalid Zig identifier spelling: " ++ spelling);
+        return comptime .{ .identifier = spelling };
+    }
+
+    /// Address-stable pointer to a comptime-validated identifier expression (zero allocation).
+    pub inline fn identPtr(comptime spelling: []const u8) *const Expression {
+        return comptime comptimeRef(ident(spelling));
+    }
+
+    /// Comptime integer literal expression (`42` or structural `-42`; zero allocation).
+    pub inline fn int(comptime value: comptime_int) Expression {
+        if (value >= 0)
+            return comptime .{ .integer_literal = std.fmt.comptimePrint("{d}", .{value}) };
+        const mag: Expression = comptime .{
+            .integer_literal = std.fmt.comptimePrint("{d}", .{-value}),
+        };
+        return comptime .{ .unary = .{ .operator = .negation, .operand = comptimeRef(mag) } };
+    }
+
+    /// Address-stable pointer to a comptime integer literal expression (zero allocation).
+    pub inline fn intPtr(comptime value: comptime_int) *const Expression {
+        return comptime comptimeRef(int(value));
+    }
+
+    /// Comptime-validated enum literal `.spelling` expression (zero allocation).
+    pub inline fn tag(comptime spelling: []const u8) Expression {
+        comptime Identifier.validate(.identifier, spelling) catch
+            @compileError("invalid Zig enum literal spelling: " ++ spelling);
+        return comptime .{ .enum_literal = spelling };
+    }
+
+    /// Comptime-escaped string literal expression from `raw_bytes` (zero allocation).
+    pub inline fn str(comptime raw_bytes: []const u8) Expression {
+        return comptime .{ .string_literal = std.fmt.comptimePrint(
+            "\"{f}\"",
+            .{std.zig.fmtString(raw_bytes)},
+        ) };
+    }
+
+    /// Comptime-validated error value `error.spelling` expression (zero allocation).
+    pub inline fn err(comptime spelling: []const u8) Expression {
+        comptime Identifier.validate(.identifier, spelling) catch
+            @compileError("invalid Zig error name: " ++ spelling);
+        return comptime .{ .error_value = spelling };
+    }
+
+    /// Zero-allocation `*child` pointer type expression for a comptime-known `child` pointer.
+    pub inline fn ptrTo(comptime child: *const Expression) Expression {
+        return comptime .{ .pointer_type = comptimeRef(PointerType.single(child)) };
+    }
+
+    /// Zero-allocation `*const child` pointer type expression for a comptime-known `child`.
+    pub inline fn constPtrTo(comptime child: *const Expression) Expression {
+        return comptime .{ .pointer_type = comptimeRef(PointerType.constSingle(child)) };
+    }
+
+    /// Zero-allocation `[]child` slice type expression for a comptime-known `child` pointer.
+    pub inline fn sliceOf(comptime child: *const Expression) Expression {
+        return comptime .{ .pointer_type = comptimeRef(PointerType.slice(child)) };
+    }
+
+    /// Zero-allocation `[]const child` slice type expression for a comptime-known `child`.
+    pub inline fn constSliceOf(comptime child: *const Expression) Expression {
+        return comptime .{ .pointer_type = comptimeRef(PointerType.constSlice(child)) };
+    }
 
     /// Borrow a type descriptor as an `Expression`.
     ///

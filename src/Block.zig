@@ -220,6 +220,21 @@ pub const Statement = union(enum) {
     /// Error-path cleanup `errdefer { ... }` or `errdefer expr;` (block-level only).
     @"errdefer": ControlFlow.Body,
 
+    /// Local constant binding `const name = value;`.
+    pub fn let(name: []const u8, value: Expression) Statement {
+        return .{ .declaration = .{ .name = name, .declaration = .{ .value = value } } };
+    }
+
+    /// Plain assignment statement `target = value;`.
+    pub fn assign(target: Expression, value: Expression) Statement {
+        return .{ .assignment = .{ .target = target, .value = value } };
+    }
+
+    /// Return statement `return;` or `return value.*;`.
+    pub fn ret(value: ?*const Expression) Statement {
+        return .{ .expression = .{ .@"return" = value } };
+    }
+
     /// Emit this statement for `mode` and return its node index.
     ///
     /// Pass `.block_statement` for block bodies and `else` branches, `.single_branch`

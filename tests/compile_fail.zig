@@ -76,6 +76,21 @@ const specs = [_]struct { struct { Sig, []const u8 }, []const u8, []const u8 }{
         "fromType expects a single-item pointer to a type descriptor",
     },
     .{
+        .{ .none, "expression_ident_invalid" },
+        "_ = zast.Expression.ident(\"bad name\");",
+        "invalid Zig identifier spelling: bad name",
+    },
+    .{
+        .{ .none, "expression_tag_invalid" },
+        "_ = zast.Expression.tag(\"123\");",
+        "invalid Zig enum literal spelling: 123",
+    },
+    .{
+        .{ .none, "expression_err_invalid" },
+        "_ = zast.Expression.err(\"a-b\");",
+        "invalid Zig error name: a-b",
+    },
+    .{
         .{ .ctx, "control_flow_emit_invalid" },
         "_ = try zast.ControlFlow.emit(@as(u32, 0), ctx.emitter(alloc));",
         "unsupported ControlFlow.emit type: u32",
