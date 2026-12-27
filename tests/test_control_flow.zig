@@ -1167,3 +1167,35 @@ test "Builder, Validation diagnostics, and OOM sweeps cover control-flow constru
     try helpers.checkAllocationFailures(emitControlFlowSweep, .{});
     try helpers.checkAllocationFailures(extendedControlFlowScenario, .{});
 }
+
+test "inline switch prong parenthesizes leading function_type item" {
+    const fn_ty: zast.FunctionDeclaration = .{};
+    const fn_expr: Expr = .{ .function_type = &fn_ty };
+    const sw_expr: Expr = .{ .@"switch" = &.{
+        .condition = Expr.identPtr("a"),
+        .prongs = &.{
+            .{
+                .is_inline = true,
+                .items = &.{.{ .expression = fn_expr }},
+                .body = .{ .statement = &.{ .expression = zero } },
+            },
+            .{
+                .is_inline = true,
+                .items = &.{.{ .range = .{ .start = fn_expr, .end = Expr.ident("b") } }},
+                .body = .{ .statement = &.{ .expression = one } },
+            },
+            .{
+                .items = &.{.{ .expression = fn_expr }},
+                .body = .{ .statement = &.{ .expression = zero } },
+            },
+            .{ .items = null, .body = .{ .statement = &.{ .expression = zero } } },
+        },
+    } };
+    try helpers.expectRenderedNamed(
+        zast.Declaration{ .value = sw_expr },
+        "v",
+        .public,
+        "pub const v = switch (a) { inline (fn () void) => 0, " ++
+            "inline (fn () void)...b => 1, fn () void => 0, else => 0, };",
+    );
+}

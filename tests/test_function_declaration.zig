@@ -1325,3 +1325,59 @@ test "generic anytype emission cleans up on every allocation failure" {
 test "Builder and modified function emission clean up allocation failures" {
     try helpers.checkAllocationFailures(modifierBuilderScenario, .{});
 }
+
+test "unnamed parameter with labeled block or switch type is parenthesized" {
+    const lbl_blk: Block = .{ .label = "lbl" };
+    const lbl_blk_expr: Expr = .{ .block = &lbl_blk };
+    const field_from_blk: Expr = .{ .postfix = .{
+        .base = &lbl_blk_expr,
+        .operation = .{ .field = "T" },
+    } };
+    const sw_prongs = [_]zast.ControlFlow.SwitchProng{
+        .{ .items = null, .body = .{ .statement = &.{ .expression = Expr.ident("u8") } } },
+    };
+    const lbl_sw: zast.ControlFlow.Switch = .{
+        .label = "sw",
+        .condition = Expr.identPtr("a"),
+        .prongs = &sw_prongs,
+    };
+    const lbl_sw_expr: Expr = .{ .@"switch" = &lbl_sw };
+
+    const unnamed_blk: FnDecl = .{
+        .parameters = &.{.{ .type_spec = .{ .explicit = lbl_blk_expr } }},
+    };
+    const unnamed_field: FnDecl = .{
+        .parameters = &.{.{ .type_spec = .{ .explicit = field_from_blk } }},
+    };
+    const unnamed_sw: FnDecl = .{
+        .parameters = &.{.{ .type_spec = .{ .explicit = lbl_sw_expr } }},
+    };
+    const named_blk: FnDecl = .{
+        .parameters = &.{.{ .name = "arg", .type_spec = .{ .explicit = lbl_blk_expr } }},
+    };
+
+    try helpers.expectRenderedNamed(
+        Decl{ .value = .{ .function_type = &unnamed_blk } },
+        "T",
+        .public,
+        "pub const T = fn ((lbl: {})) void;",
+    );
+    try helpers.expectRenderedNamed(
+        Decl{ .value = .{ .function_type = &unnamed_field } },
+        "T",
+        .public,
+        "pub const T = fn ((lbl: {}.T)) void;",
+    );
+    try helpers.expectRenderedNamed(
+        Decl{ .value = .{ .function_type = &unnamed_sw } },
+        "T",
+        .public,
+        "pub const T = fn ((sw: switch (a) { else => u8, })) void;",
+    );
+    try helpers.expectRenderedNamed(
+        Decl{ .value = .{ .function_type = &named_blk } },
+        "T",
+        .public,
+        "pub const T = fn (arg: lbl: {}) void;",
+    );
+}

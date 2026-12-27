@@ -1279,8 +1279,10 @@ fn scopedBuildersScenario(alloc: Allocator) !void {
     const raw_members_ptr = reading.members.items.ptr;
     const reading_final = try reading.finish();
     const scaled_stmts = reading_final.members[4].function.declaration.body.statements;
-    try testing.expectEqual(raw_stmts_ptr, scaled_stmts.ptr);
-    try testing.expectEqual(raw_members_ptr, reading_final.members.ptr);
+    try testing.expect(raw_stmts_ptr != scaled_stmts.ptr);
+    try testing.expect(raw_members_ptr != reading_final.members.ptr);
+    const cloned_reading = try bld.create(Container, reading_final.*);
+    try testing.expectEqual(reading_final.members.ptr, cloned_reading.members.ptr);
     var ctx = try AstContext.init(alloc);
     defer ctx.deinit(alloc);
     try ctx.emitChecked(alloc, reading_final, "Reading", .public);
@@ -1827,4 +1829,95 @@ test "ContainerBuilder.constDecl validates name before allocating, decl and unio
         try testing.expectError(error.InvalidIdentifier, bad_union.finish());
         try testing.expectEqual(before_owned, bld.owned_ptrs.count());
     }
+}
+
+test "BlockBuilder and ContainerBuilder finish isolates frozen slices from later mutation" {
+    const alloc = testing.allocator;
+    var bld = Builder.init(alloc);
+    defer bld.deinit();
+
+    // Post-finish appends force ArrayList reallocation (0xAA poison in Debug/ReleaseSafe).
+    var blk_bld = bld.blockBuilder(null);
+    try blk_bld.ret(1);
+    const frozen_blk = try blk_bld.finish();
+    const frozen_fn = try bld.func(&.{}, u32_ty, &blk_bld, .{});
+    for (2..8) |num| try blk_bld.ret(num);
+    blk_bld.list.items[0] = .{ .expression = .{ .identifier = "bad id; inject" } };
+
+    try helpers.expectRenderedNamed(frozen_fn, "firstOnly", .public,
+        \\pub fn firstOnly() u32 {
+        \\    return 1;
+        \\}
+    );
+    const recloned_blk = try bld.create(Block, frozen_blk);
+    try testing.expectEqual(frozen_blk.statements.ptr, recloned_blk.statements.ptr);
+    try testing.expectError(
+        error.InvalidIdentifier,
+        bld.create(Block, .{ .statements = blk_bld.list.items }),
+    );
+
+    var cont_bld = bld.containerBuilder(.{ .@"struct" = .{} }, null);
+    try cont_bld.field("first", u32_ty, null, .{});
+    const frozen_cont = try cont_bld.finish();
+    for ([_][]const u8{ "second", "third", "fourth", "fifth" }) |name|
+        try cont_bld.field(name, u32_ty, null, .{});
+    cont_bld.members.items[0] = .{ .field = .{
+        .name = "bad field",
+        .type_expression = u32_ty,
+    } };
+
+    try helpers.expectRenderedNamed(frozen_cont, "Frozen", .public,
+        \\pub const Frozen = struct {
+        \\    first: u32,
+        \\};
+    );
+    const recloned_cont = try bld.create(Container, frozen_cont.*);
+    try testing.expectEqual(frozen_cont.members.ptr, recloned_cont.members.ptr);
+    const tampered_cont: Container = .{
+        .kind = .{ .@"struct" = .{} },
+        .members = cont_bld.members.items,
+    };
+    try testing.expectError(error.InvalidIdentifier, bld.create(Container, tampered_cont));
+}
+
+test "Builder.cloneVal rejects cyclic and over-deep external descriptors" {
+    const alloc = testing.allocator;
+    var bld = Builder.init(alloc);
+    defer bld.deinit();
+
+    // Direct self-cycle via .one pointer.
+    var self_expr: Expr = Expr.int(0);
+    self_expr = .{ .grouped = &self_expr };
+    try testing.expectError(error.CycleDetected, bld.create(Expr, self_expr));
+
+    // Mutual 2-cycle via .optional_type.
+    var node_a: Expr = Expr.int(0);
+    var node_b: Expr = .{ .optional_type = &node_a };
+    node_a = .{ .optional_type = &node_b };
+    try testing.expectError(error.CycleDetected, bld.create(Expr, node_a));
+
+    // Slice-mediated Block cycle.
+    var blk_stmts = [_]Stmt{.{ .expression = Expr.int(0) }};
+    const cyc_blk: Block = .{ .statements = &blk_stmts };
+    blk_stmts[0] = .{ .expression = .{ .block = &cyc_blk } };
+    try testing.expectError(error.CycleDetected, bld.create(Block, cyc_blk));
+
+    // Slice-mediated Container cycle.
+    var members = [_]Container.Member{undefined};
+    const cyc_cont: Container = .{ .kind = .{ .@"struct" = .{} }, .members = &members };
+    const cyc_decl: Decl = .{ .value = .{ .container = &cyc_cont } };
+    members[0] = Container.Member.pubConst("Self", &cyc_decl);
+    try testing.expectError(error.CycleDetected, bld.create(Container, cyc_cont));
+
+    // Acyclic depth 512 succeeds; depth 513 returns DepthLimitExceeded.
+    var chain: [514]Expr = undefined;
+    chain[0] = Expr.ident("leaf");
+    for (1..chain.len) |idx| chain[idx] = .{ .optional_type = &chain[idx - 1] };
+    _ = try bld.create(Expr, chain[512]);
+    try testing.expectError(error.DepthLimitExceeded, bld.create(Expr, chain[513]));
+
+    // Builder remains usable after rejected cycles/depths (no stale visiting sentinels).
+    const recovered = try bld.ident("ok");
+    const rec_decl: Decl = .{ .value = recovered.* };
+    try helpers.expectRenderedNamed(rec_decl, "v", .public, "pub const v = ok;");
 }

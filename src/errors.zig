@@ -2,8 +2,8 @@
 //!
 //! Define all library error sets here and reference them at each failure site.
 //! The `zast` root module re-exports `IndexError`, `ContextError`,
-//! `DescriptorError`, `IdentifierError`, `LiteralError`, `ValidationError`,
-//! `EmitError`, and `Error`, while `AstContext.Error` aliases `ContextError`,
+//! `DescriptorError`, `IdentifierError`, `LiteralError`, `GraphError`,
+//! `ValidationError`, `EmitError`, and `Error`, while `AstContext.Error` aliases `ContextError`,
 //! `Declaration.Error`, `FunctionDeclaration.Error`, `Container.Error`, and
 //! `ControlFlow.Error` alias `DescriptorError`, `Identifier.Error` aliases
 //! `IdentifierError`, `Literal.Error` aliases `LiteralError`, and
@@ -112,12 +112,17 @@ pub const LiteralError = error{
     InvalidLiteral,
 };
 
-/// Preflight descriptor graph validation failures reported before AST mutation.
-pub const ValidationError = error{
+/// Descriptor pointer-graph traversal failures shared by `Validation` and `Builder`.
+pub const GraphError = error{
     /// A descriptor pointer or slice graph contains a cycle.
     CycleDetected,
-    /// Descriptor nesting exceeds `Validation.Options.max_depth`.
+    /// Descriptor nesting exceeds the allowed depth limit (`Validation.Options.max_depth`
+    /// or `Builder`'s clone depth limit).
     DepthLimitExceeded,
+};
+
+/// Preflight descriptor graph validation failures reported before AST mutation.
+pub const ValidationError = GraphError || error{
     /// Estimated emitted AST node count exceeds `Validation.Options.max_emitted_nodes`.
     NodeBudgetExceeded,
     /// An opaque custom descriptor (`Expression.fromType` or custom root emitter) was

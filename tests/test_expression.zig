@@ -1818,3 +1818,127 @@ test "Expression.typeOf and typeOfPtr reflect Zig types at comptime with zero al
         "pub const OptBytes = ?[]const u8;",
     );
 }
+
+test "array_type and slice sentinel boundaries parenthesize ambiguous tokens" {
+    const empty_blk: zast.Block = .{};
+    const blk_expr: Expr = .{ .block = &empty_blk };
+    const sw_prongs = [_]zast.ControlFlow.SwitchProng{
+        .{ .items = null, .body = .{ .statement = &.{ .expression = Expr.int(0) } } },
+    };
+    const sw_desc: zast.ControlFlow.Switch = .{
+        .condition = Expr.identPtr("a"),
+        .prongs = &sw_prongs,
+    };
+    const sw_expr: Expr = .{ .@"switch" = &sw_desc };
+    const bare_brk: zast.Block.Jump = .{};
+    const brk_expr: Expr = .{ .@"break" = &bare_brk };
+    const cont_expr: Expr = .{ .@"continue" = &bare_brk };
+    const orelse_brk: Expr = .{ .binary = .{
+        .operator = .@"orelse",
+        .left = Expr.identPtr("a"),
+        .right = &brk_expr,
+    } };
+    const ptr_c = Expr.ptrTo(Expr.identPtr("c"));
+    const ptr_u8 = Expr.ptrTo(Expr.identPtr("u8"));
+    const ptr_eq: Expr = .{ .binary = .{
+        .operator = .equal_equal,
+        .left = &ptr_u8,
+        .right = &ptr_u8,
+    } };
+    const u8_ptr = Expr.identPtr("u8");
+
+    const cases = [_]struct { Expr, [:0]const u8 }{
+        // SEC-P1-2: array_type length starting with single-pointer `*`
+        .{
+            .{ .array_type = .{ .length = &ptr_c, .child_type = u8_ptr } },
+            "pub const T = [(*c)]u8;",
+        },
+        .{
+            .{ .array_type = .{ .length = &ptr_u8, .child_type = u8_ptr } },
+            "pub const T = [(*u8)]u8;",
+        },
+        .{
+            .{ .array_type = .{ .length = &ptr_eq, .child_type = u8_ptr } },
+            "pub const T = [(*u8 == *u8)]u8;",
+        },
+        // SEC-P1-3(a): unlabeled block sentinel after identifier-ending length/end
+        .{
+            .{ .array_type = .{
+                .length = Expr.identPtr("N"),
+                .sentinel = &blk_expr,
+                .child_type = u8_ptr,
+            } },
+            "pub const T = [N:({})]u8;",
+        },
+        .{
+            .{ .postfix = .{
+                .base = Expr.identPtr("a"),
+                .operation = .{ .slice = &.{
+                    .start = Expr.intPtr(0),
+                    .end = Expr.identPtr("N"),
+                    .sentinel = &blk_expr,
+                } },
+            } },
+            "pub const T = a[0..N :({})];",
+        },
+        // SEC-P1-3(b): unlabeled switch sentinel after identifier-ending length/end
+        .{
+            .{ .array_type = .{
+                .length = Expr.identPtr("a"),
+                .sentinel = &sw_expr,
+                .child_type = u8_ptr,
+            } },
+            "pub const T = [a:(switch (a) { else => 0, })]u8;",
+        },
+        .{
+            .{ .postfix = .{
+                .base = Expr.identPtr("a"),
+                .operation = .{ .slice = &.{
+                    .start = Expr.intPtr(0),
+                    .end = Expr.identPtr("a"),
+                    .sentinel = &sw_expr,
+                } },
+            } },
+            "pub const T = a[0..a :(switch (a) { else => 0, })];",
+        },
+        // SEC-P1-3(c): unlabeled payload-less break/continue before `: sentinel`
+        .{
+            .{ .array_type = .{
+                .length = &brk_expr,
+                .sentinel = Expr.identPtr("b"),
+                .child_type = u8_ptr,
+            } },
+            "pub const T = [(break):b]u8;",
+        },
+        .{
+            .{ .array_type = .{
+                .length = &cont_expr,
+                .sentinel = Expr.identPtr("b"),
+                .child_type = u8_ptr,
+            } },
+            "pub const T = [(continue):b]u8;",
+        },
+        .{
+            .{ .array_type = .{
+                .length = &orelse_brk,
+                .sentinel = Expr.identPtr("b"),
+                .child_type = u8_ptr,
+            } },
+            "pub const T = [(a orelse break):b]u8;",
+        },
+        .{
+            .{ .postfix = .{
+                .base = Expr.identPtr("a"),
+                .operation = .{ .slice = &.{
+                    .start = Expr.intPtr(0),
+                    .end = &brk_expr,
+                    .sentinel = Expr.identPtr("b"),
+                } },
+            } },
+            "pub const T = a[0..(break) :b];",
+        },
+    };
+    for (cases) |case| {
+        try helpers.expectRenderedNamed(Decl{ .value = case[0] }, "T", .public, case[1]);
+    }
+}

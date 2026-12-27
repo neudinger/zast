@@ -91,13 +91,17 @@ const expr_mod = @import("Expression.zig");
 const FunctionDeclaration = @import("FunctionDeclaration.zig");
 const Identifier = @import("Identifier.zig");
 const Literal = @import("Literal.zig");
+const Validation = @import("Validation.zig");
 const Allocator = std.mem.Allocator;
 const Expression = expr_mod.Expression;
 
 const Builder = @This();
 
-/// Combined error set for descriptor construction and validation.
-pub const BuildError = Allocator.Error || errors.IdentifierError || errors.LiteralError;
+/// Combined error set for descriptor construction, deep cloning, and validation.
+pub const BuildError =
+    Allocator.Error || errors.IdentifierError || errors.LiteralError || errors.GraphError;
+
+const max_clone_depth = (Validation.Options{}).max_depth;
 
 const AllocError = Allocator.Error;
 const ExprPtr = *const Expression;
@@ -302,15 +306,17 @@ pub const BlockBuilder = struct {
         return self.list.items;
     }
 
-    /// Validate and clone any `label`, track accumulated statements in `builder`, and build
-    /// an arena-owned `Block`.
+    /// Validate and clone any `label`, freeze accumulated statements into an immutable
+    /// arena-owned slice tracked in `builder`, and build an arena-owned `Block`.
+    ///
+    /// Subsequent mutations to this `BlockBuilder` cannot affect previously finished blocks.
     pub fn finish(self: *const Self) BuildError!Block {
         const label = if (self.label) |lbl| label_blk: {
             try descriptor_check.validateNameRole(.binding, lbl);
             break :label_blk try self.builder.dupeOwned(lbl);
         } else null;
-        const tracked = try self.builder.track(@as([]const Stmt, self.list.items));
-        return .{ .label = label, .statements = tracked };
+        const frozen = try self.builder.freezeSlice(Stmt, self.list.items);
+        return .{ .label = label, .statements = frozen };
     }
 
     /// Wrap `finish()` as a `ControlFlow.Body` (`.block`).
@@ -415,16 +421,19 @@ pub const ContainerBuilder = struct {
         return self.push(try self.builder.cloneAs(Member, member));
     }
 
-    /// Finalize, validate, and arena-box the accumulated `Container`.
+    /// Finalize, validate, freeze accumulated members into an immutable arena-owned slice,
+    /// and arena-box the accumulated `Container`.
+    ///
+    /// Subsequent mutations to this `ContainerBuilder` cannot affect previously finished
+    /// containers.
     pub fn finish(self: *const Self) BuildError!*const Container {
         try descriptor_check.docComment(self.doc_comment);
         const kind = try self.builder.cloneAs(Container.Kind, self.kind);
         const doc = if (self.doc_comment) |text| try self.builder.dupeOwned(text) else null;
-        const tracked = try self.builder.track(@as([]const Member, self.members.items));
         return self.builder.box(Container{
             .doc_comment = doc,
             .kind = kind,
-            .members = tracked,
+            .members = try self.builder.freezeSlice(Member, self.members.items),
         });
     }
 };
@@ -1089,6 +1098,11 @@ fn track(self: *Builder, ptr_or_slice: anytype) AllocError!@TypeOf(ptr_or_slice)
     return ptr_or_slice;
 }
 
+fn freezeSlice(self: *Builder, comptime Elem: type, items: []const Elem) AllocError![]const Elem {
+    if (items.len == 0) return &.{};
+    return self.track(@as([]const Elem, try self.allocator().dupe(Elem, items)));
+}
+
 fn dupeOwned(self: *Builder, bytes: []const u8) AllocError![]const u8 {
     if (bytes.len == 0) return "";
     if (self.owned_ptrs.contains(NodeKey.fromPtr(bytes))) return bytes;
@@ -1122,7 +1136,7 @@ fn boxLiteral(self: *Builder, literal: Expression) AllocError!ExprPtr {
 
 fn cloneAs(self: *Builder, comptime Target: type, value: Target) BuildError!Target {
     defer if (self.clone_memo.count() != 0) self.clone_memo.clearRetainingCapacity();
-    return self.cloneVal(Target, value);
+    return self.cloneVal(Target, value, 0);
 }
 
 fn validateUnionLeaf(comptime Target: type, value: Target) BuildError!void {
@@ -1151,11 +1165,22 @@ fn validateStructLeaves(comptime Target: type, value: Target) BuildError!void {
     }
 }
 
-fn cloneVal(self: *Builder, comptime Target: type, value: Target) BuildError!Target {
+fn beginClone(self: *Builder, key: NodeKey, depth: usize) BuildError!?usize {
+    if (self.clone_memo.get(key)) |cached|
+        return if (cached == 0) error.CycleDetected else cached;
+    if (depth >= max_clone_depth) return error.DepthLimitExceeded;
+    try self.clone_memo.put(self.allocator(), key, 0);
+    return null;
+}
+
+fn cloneVal(self: *Builder, comptime Target: type, value: Target, depth: usize) BuildError!Target {
     if (Target == Expression.TypeDescription) return value;
     return switch (@typeInfo(Target)) {
         .void, .bool, .int, .float, .@"enum" => value,
-        .optional => |info| if (value) |inner| try self.cloneVal(info.child, inner) else null,
+        .optional => |info| if (value) |inner|
+            try self.cloneVal(info.child, inner, depth)
+        else
+            null,
         .pointer => |info| if (comptime !info.attrs.@"const")
             @compileError("Builder expects const pointer, found " ++ @typeName(Target))
         else switch (info.size) {
@@ -1165,9 +1190,9 @@ fn cloneVal(self: *Builder, comptime Target: type, value: Target) BuildError!Tar
                     break :ptr_blk value;
                 const key = NodeKey.fromPtr(value);
                 if (self.owned_ptrs.contains(key)) break :ptr_blk value;
-                if (self.clone_memo.get(key)) |cached| break :ptr_blk @ptrFromInt(cached);
-                const boxed = try self.box(try self.cloneVal(info.child, value.*));
-                try self.clone_memo.put(self.allocator(), key, @intFromPtr(boxed));
+                if (try self.beginClone(key, depth)) |cached| break :ptr_blk @ptrFromInt(cached);
+                const boxed = try self.box(try self.cloneVal(info.child, value.*, depth + 1));
+                self.clone_memo.putAssumeCapacity(key, @intFromPtr(boxed));
                 break :ptr_blk boxed;
             },
             .slice => slice_blk: {
@@ -1177,12 +1202,13 @@ fn cloneVal(self: *Builder, comptime Target: type, value: Target) BuildError!Tar
                 if (value.len == 0) break :slice_blk &.{};
                 const key = NodeKey.fromPtr(value);
                 if (self.owned_ptrs.contains(key)) break :slice_blk value;
-                if (self.clone_memo.get(key)) |cached|
+                if (try self.beginClone(key, depth)) |cached|
                     break :slice_blk @as([*]const info.child, @ptrFromInt(cached))[0..value.len];
                 const items = try self.allocator().alloc(info.child, value.len);
-                for (value, items) |item, *slot| slot.* = try self.cloneVal(info.child, item);
+                for (value, items) |item, *slot|
+                    slot.* = try self.cloneVal(info.child, item, depth + 1);
                 _ = try self.track(items);
-                try self.clone_memo.put(self.allocator(), key, @intFromPtr(items.ptr));
+                self.clone_memo.putAssumeCapacity(key, @intFromPtr(items.ptr));
                 break :slice_blk items;
             },
             else => @compileError("Builder unsupported pointer: " ++ @typeName(Target)),
@@ -1191,7 +1217,7 @@ fn cloneVal(self: *Builder, comptime Target: type, value: Target) BuildError!Tar
             try validateStructLeaves(Target, value);
             var copied: Target = undefined;
             inline for (info.field_names, info.field_types) |name, FieldType|
-                @field(copied, name) = try self.cloneVal(FieldType, @field(value, name));
+                @field(copied, name) = try self.cloneVal(FieldType, @field(value, name), depth);
             break :struct_blk copied;
         },
         .@"union" => |info| if (comptime info.tag_type == null)
@@ -1203,7 +1229,7 @@ fn cloneVal(self: *Builder, comptime Target: type, value: Target) BuildError!Tar
                 inline else => |payload, tag| @unionInit(
                     Target,
                     @tagName(tag),
-                    try self.cloneVal(@TypeOf(payload), payload),
+                    try self.cloneVal(@TypeOf(payload), payload, depth),
                 ),
             };
         },

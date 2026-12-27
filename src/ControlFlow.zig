@@ -309,7 +309,7 @@ pub fn emit(item: anytype, out: Emitter) errors.EmitError!NodeIndex {
             .expression => |expr| expr_mod.emit(expr, out),
             .assignment => |assign| assign.emit(out),
         },
-        ForInput, SwitchCaseItem => emitRangeItem(item, out),
+        ForInput, SwitchCaseItem => emitRangeItem(item, out, false),
         SwitchProng => emitSwitchProng(item, out),
         else => @compileError("unsupported ControlFlow.emit type: " ++ @typeName(@TypeOf(item))),
     };
@@ -355,10 +355,13 @@ fn emitSwitchProng(prong: SwitchProng, out: Emitter) errors.EmitError!NodeIndex 
     const count = if (prong.items) |items| items.len else 0;
     var nodes = try ChildNodes.init(out, count, 1);
     if (prong.is_inline) try out.syntax(.keyword_inline);
-    if (prong.items) |items|
-        try nodes.appendCommaSeparated(out, items, emit)
-    else
-        try out.syntax(.keyword_else);
+    if (prong.items) |items| {
+        for (items, 0..) |item, idx| {
+            if (idx != 0) try out.syntax(.comma);
+            const first_inline = prong.is_inline and idx == 0;
+            nodes.appendAssumeCapacity(out, try emitRangeItem(item, out, first_inline));
+        }
+    } else try out.syntax(.keyword_else);
     const arrow = try out.token(.equal_angle_bracket_right, null);
     try out.optCapture(prong.capture);
     const target = try emitBody(prong.body, out, .unterminated);
@@ -427,18 +430,17 @@ fn emitConditional(stmt: anytype, out: Emitter) errors.EmitError!NodeIndex {
     return out.addNode(tag, keyword, .{ .node_and_extra = .{ cond, try out.addExtra(slice) } });
 }
 
-fn emitRangeItem(item: anytype, out: Emitter) errors.EmitError!NodeIndex {
+fn emitRangeItem(item: anytype, out: Emitter, group_fn: bool) errors.EmitError!NodeIndex {
     const is_for = @TypeOf(item) == ForInput;
-    const range = switch (item) {
-        .expression => |expr| return expr_mod.emit(expr, out),
-        .range => |rng| rng,
-    };
-    const start = try expr_mod.emit(range.start, out);
+    const start_expr = if (item == .expression) item.expression else item.range.start;
+    const group = group_fn and expr_mod.startsWithFunctionType(start_expr);
+    const start = try expr_mod.emitGroupedIf(start_expr, out, group);
+    if (item == .expression) return start;
     const dots = try out.token(if (is_for) .ellipsis2 else .ellipsis3, null);
     if (!is_for) return out.addNode(.switch_range, dots, .{
-        .node_and_node = .{ start, try expr_mod.emit(range.end, out) },
+        .node_and_node = .{ start, try expr_mod.emit(item.range.end, out) },
     });
-    const end = try expr_mod.emitRangeBound(range.end, out);
+    const end = try expr_mod.emitRangeBound(item.range.end, out, false);
     return out.addNode(.for_range, dots, .{ .node_and_opt_node = .{ start, end } });
 }
 

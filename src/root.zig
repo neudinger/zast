@@ -99,8 +99,8 @@
 //! `Builder` validates leaf spellings and `extern` library strings with zero
 //! allocations before cloning into its arena. All public non-allocation error sets
 //! live in `errors.zig` and are re-exported here (`IndexError`, `ContextError`,
-//! `DescriptorError`, `IdentifierError`, `LiteralError`, `ValidationError`,
-//! `EmitError`, and `Error`). Unchecked `AstContext.emitRoot(..., .{ .validation =
+//! `DescriptorError`, `IdentifierError`, `LiteralError`, `GraphError`,
+//! `ValidationError`, `EmitError`, and `Error`). Unchecked `AstContext.emitRoot(..., .{ .validation =
 //! null })` and `emitChild` recheck current borrowed inputs without walking the
 //! full child graph first, so allocation, child validation, and mid-emission
 //! `ParameterCountMismatch` errors can leave partial output.
@@ -159,6 +159,8 @@ pub const ContextError = errors.ContextError;
 pub const IdentifierError = errors.IdentifierError;
 /// Literal formatting and validation error set (`InvalidLiteral`).
 pub const LiteralError = errors.LiteralError;
+/// Descriptor pointer-graph traversal error set (`CycleDetected`, `DepthLimitExceeded`).
+pub const GraphError = errors.GraphError;
 /// Preflight descriptor graph validation error set (`CycleDetected`,
 /// `DepthLimitExceeded`, `NodeBudgetExceeded`, `OpaqueDescriptorUnchecked`,
 /// `UnsupportedPointerQualifier`, `UnexpectedEnumFieldType`).

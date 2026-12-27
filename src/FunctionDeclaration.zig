@@ -422,7 +422,10 @@ pub const Parameter = struct {
             try out.syntax(.keyword_anytype);
             return .none;
         }
-        return (try expr_mod.emitTypeExpression(parameter.type_spec.explicit, out)).toOptional();
+        const type_expr = parameter.type_spec.explicit;
+        const needs_group = type_expr.precedence().below(.type_prefix) or
+            (parameter.name == null and expr_mod.startsWithLabeledBlockOrSwitch(type_expr));
+        return (try expr_mod.emitGroupedIf(type_expr, out, needs_group)).toOptional();
     }
 };
 

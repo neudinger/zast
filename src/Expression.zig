@@ -321,8 +321,10 @@ pub fn emitGroupedIf(expression: Expression, out: Emitter, needs_parens: bool) E
         },
         .array_type => |array| {
             const open = try out.token(.l_bracket, null);
-            const len = try emit(array.length.*, out);
-            const sent = try emitOpt(out, array.sentinel, .{ .prefix = &.{.colon} });
+            const group_len = startsWithSinglePtr(array.length.*) or
+                (array.sentinel != null and endsWithBareJump(array.length.*));
+            const len = try emitGroupedIf(array.length.*, out, group_len);
+            const sent = try emitSentinel(array.sentinel, out);
             try out.syntax(.r_bracket);
             const child = try emitTypeExpression(array.child_type.*, out);
             if (sent.unwrap()) |val| {
@@ -363,7 +365,6 @@ pub fn emitGroupedIf(expression: Expression, out: Emitter, needs_parens: bool) E
             });
         },
         inline .binary, .@"catch" => |ops, kind| {
-            const is_unwrap = kind == .@"catch" or (kind == .binary and ops.operator == .@"orelse");
             const tok_tag: Token.Tag, const node_tag: NodeTag = if (kind == .@"catch")
                 .{ .keyword_catch, .@"catch" }
             else
@@ -372,9 +373,7 @@ pub fn emitGroupedIf(expression: Expression, out: Emitter, needs_parens: bool) E
             const lhs = try emitGroupedIf(ops.left.*, out, group_lhs);
             const op_tok = try out.token(tok_tag, null);
             if (kind == .@"catch") try out.optCapture(ops.capture);
-            const rhs_tier = ops.right.precedence();
-            const group_rhs = !(is_unwrap and rhs_tier == .control_flow) and
-                !expression.precedence().below(rhs_tier);
+            const group_rhs = binaryRightNeedsParens(expression, ops.right.*);
             const rhs = try emitGroupedIf(ops.right.*, out, group_rhs);
             return out.addNode(node_tag, op_tok, .{ .node_and_node = .{ lhs, rhs } });
         },
@@ -460,8 +459,8 @@ fn emitPostfix(postfix: Expression.Postfix, out: Emitter) EmitError!NodeIndex {
             const open = try out.token(.l_bracket, null);
             const start = try emit(slice_desc.start.*, out);
             try out.syntax(.ellipsis2);
-            const end_opt = try emitRangeBound(slice_desc.end, out);
-            const sent = try emitOpt(out, slice_desc.sentinel, .{ .prefix = &.{.colon} });
+            const end_opt = try emitRangeBound(slice_desc.end, out, slice_desc.sentinel != null);
+            const sent = try emitSentinel(slice_desc.sentinel, out);
             try out.syntax(.r_bracket);
             if (sent == .none and end_opt == .none)
                 return out.addNode(.slice_open, open, .{ .node_and_node = .{ base, start } });
@@ -539,20 +538,54 @@ pub fn emitAtPrecedence(expr: Expression, out: Emitter, min_prec: ExprPrec) Emit
 }
 
 /// Emit an optional upper bound immediately after `..` (in slices or `for` ranges),
-/// returning `.none` when `null` and grouping dot-leading expressions so Zig's
-/// renderer never merges `..` and `.` into `...`.
+/// returning `.none` when `null`, grouping dot-leading expressions so Zig's renderer
+/// never merges `..` and `.` into `...`, and grouping trailing bare `break`/`continue`
+/// when `before_sentinel` is `true`.
 /// Package-internal helper shared with `ControlFlow`.
-pub fn emitRangeBound(expression: anytype, out: Emitter) EmitError!OptNode {
+pub fn emitRangeBound(expression: anytype, out: Emitter, before_sentinel: bool) EmitError!OptNode {
     const value = expression orelse return .none;
     const expr = if (@typeInfo(@TypeOf(value)) == .pointer) value.* else value;
-    const tag = leftmostTag(expr);
-    const group = tag == .enum_literal or tag == .initializer;
+    const lead = leftmostExpr(expr);
+    const dot_leading = lead != null and (lead.? == .enum_literal or lead.? == .initializer);
+    const group = dot_leading or (before_sentinel and endsWithBareJump(expr));
     return (try emitGroupedIf(expr, out, group)).toOptional();
 }
 
-// Walk the unparenthesized leftmost operand chain to its leading leaf tag,
+fn emitSentinel(sentinel: ?*const Expression, out: Emitter) EmitError!OptNode {
+    const expr = sentinel orelse return .none;
+    try out.syntax(.colon);
+    return (try emitGroupedIf(expr.*, out, blockOrSwitchLabel(expr.*) == false)).toOptional();
+}
+
+fn binaryRightNeedsParens(self: Expression, right: Expression) bool {
+    const is_unwrap = self == .@"catch" or (self == .binary and self.binary.operator == .@"orelse");
+    const rhs_tier = right.precedence();
+    return !(is_unwrap and rhs_tier == .control_flow) and !self.precedence().below(rhs_tier);
+}
+
+fn startsWithSinglePtr(expr: Expression) bool {
+    const lead = leftmostExpr(expr) orelse return false;
+    return lead == .pointer_type and lead.pointer_type.kind == .single;
+}
+
+fn endsWithBareJump(expression: Expression) bool {
+    var current = expression;
+    while (true) current = switch (current) {
+        inline .@"break", .@"continue" => |jump| jump.value orelse return jump.label == null,
+        .@"return" => |opt_val| (opt_val orelse return false).*,
+        .@"comptime" => |inner| inner.*,
+        .@"if" => |cond| cond.else_expression.*,
+        inline .binary, .@"catch" => |ops| if (binaryRightNeedsParens(current, ops.right.*))
+            return false
+        else
+            ops.right.*,
+        else => return false,
+    };
+}
+
+// Walk the unparenthesized leftmost operand chain to its leading expression,
 // returning `null` when `.grouped` or parent precedence already emits `(`.
-fn leftmostTag(expression: Expression) ?std.meta.Tag(Expression) {
+fn leftmostExpr(expression: Expression) ?Expression {
     var current = expression;
     while (true) {
         const child: *const Expression, const min_prec: ExprPrec = switch (current) {
@@ -573,12 +606,38 @@ fn leftmostTag(expression: Expression) ?std.meta.Tag(Expression) {
     }
 }
 
+fn blockOrSwitchLabel(expression: Expression) ?bool {
+    const lead = leftmostExpr(expression) orelse return null;
+    return switch (lead) {
+        .block => |blk| blk.label != null,
+        .@"switch" => |sw_expr| sw_expr.label != null,
+        else => null,
+    };
+}
+
+/// Report whether `expression`'s leading token is a labeled block (`lbl: {`) or
+/// labeled switch (`lbl: switch`) that unnamed parameter syntax would misparse as `name: type`.
+/// Package-internal helper shared with `FunctionDeclaration`.
+pub fn startsWithLabeledBlockOrSwitch(expression: Expression) bool {
+    return blockOrSwitchLabel(expression) == true;
+}
+
+/// Report whether `expression`'s leading token is `fn`, which `Ast.firstToken`
+/// would merge with a preceding `inline` switch prong keyword.
+/// Package-internal helper shared with `ControlFlow`.
+pub fn startsWithFunctionType(expression: Expression) bool {
+    return (leftmostExpr(expression) orelse return false) == .function_type;
+}
+
 /// Report whether `expression`'s leading token is a `{`, `label: {`, `switch`,
 /// or `label: switch` that statement parsers would split from following syntax.
 /// Package-internal helper shared with `Block`.
 pub fn startsWithBlockOrSwitch(expression: Expression) bool {
-    const tag = leftmostTag(expression);
-    return tag == .block or tag == .@"switch";
+    return blockOrSwitchLabel(expression) != null;
+}
+
+fn startsWithBlock(expr: Expression) bool {
+    return (leftmostExpr(expr) orelse return false) == .block;
 }
 
 /// Report whether emitting `expression` bare in statement position requires
@@ -587,9 +646,9 @@ pub fn startsWithBlockOrSwitch(expression: Expression) bool {
 pub fn needsStatementGrouping(expression: Expression) bool {
     return switch (expression) {
         .block, .@"switch" => false,
-        .@"comptime" => |inner| inner.* != .block and leftmostTag(inner.*) == .block,
+        .@"comptime" => |inner| inner.* != .block and startsWithBlock(inner.*),
         .@"if" => |cond| (cond.then_expression.* != .block and
-            leftmostTag(cond.then_expression.*) == .block) or
+            startsWithBlock(cond.then_expression.*)) or
             needsStatementGrouping(cond.else_expression.*),
         else => startsWithBlockOrSwitch(expression),
     };
