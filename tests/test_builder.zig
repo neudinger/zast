@@ -1377,6 +1377,18 @@ test "Builder.typeOf reflects concrete Zig types with parser and AstGen parity" 
         Err21,
         Err22,
         Err23,
+        Err24,
+        Err25,
+        Err26,
+        Err27,
+        Err28,
+        Err29,
+        Err30,
+        Err31,
+        Err32,
+        Err33,
+        Err34,
+        Err35,
     };
     const cases = .{
         .{ void, "pub const T = void;" },
@@ -1404,7 +1416,8 @@ test "Builder.typeOf reflects concrete Zig types with parser and AstGen parity" 
             LargeErrSet,
             "pub const T = error{ Err00, Err01, Err02, Err03, Err04, Err05, Err06, Err07, " ++
                 "Err08, Err09, Err10, Err11, Err12, Err13, Err14, Err15, Err16, Err17, Err18, " ++
-                "Err19, Err20, Err21, Err22, Err23 };",
+                "Err19, Err20, Err21, Err22, Err23, Err24, Err25, Err26, Err27, Err28, Err29, " ++
+                "Err30, Err31, Err32, Err33, Err34, Err35 };",
         },
         .{ error{type}, "pub const T = error{ @\"type\" };" },
         .{ error{@"while"}, "pub const T = error{ @\"while\" };" },
@@ -1420,13 +1433,24 @@ test "Builder.typeOf reflects concrete Zig types with parser and AstGen parity" 
         },
     };
     inline for (cases) |case| {
+        const before_owned = bld.owned_ptrs.count();
         const reflected_type = try bld.typeOf(case[0]);
+        try testing.expectEqual(@as(usize, 1), bld.owned_ptrs.count() - before_owned);
+        const reused = try bld.create(Expression, reflected_type.*);
+        _ = reused;
         const decl: Declaration = .{ .value = reflected_type.* };
         var owned = try helpers.emitOwnedDeclaration(alloc, decl, "T", .public);
         defer owned.deinit(alloc);
         try helpers.expectConstructedAst(alloc, &owned.tree, case[1]);
         try helpers.expectAstGenCleanTree(alloc, owned.tree);
     }
+
+    // Reusing the boxed ExprPtr returned by typeOf is O(1) with zero extra arena entries.
+    const complex_ty = try bld.typeOf(*const fn (noalias *u32, ...) callconv(.c) void);
+    const before_reuse = bld.owned_ptrs.count();
+    const opt_complex = try bld.opt(complex_ty);
+    try testing.expectEqual(complex_ty, opt_complex.optional_type);
+    try testing.expectEqual(@as(usize, 1), bld.owned_ptrs.count() - before_reuse);
 }
 
 test "BlockBuilder and ContainerBuilder accumulate SSA statements and members across OOM" {

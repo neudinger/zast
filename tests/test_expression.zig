@@ -1896,3 +1896,115 @@ test "comptime static leaf and descriptor value helpers emit cleanly with zero a
         ,
     );
 }
+
+test "Expression.typeOf and typeOfPtr reflect Zig types at comptime with zero allocation" {
+    const alloc = testing.allocator;
+    const ErrSet = error{ Invalid, Missing };
+    const LargeErrSet = error{
+        Err00,
+        Err01,
+        Err02,
+        Err03,
+        Err04,
+        Err05,
+        Err06,
+        Err07,
+        Err08,
+        Err09,
+        Err10,
+        Err11,
+        Err12,
+        Err13,
+        Err14,
+        Err15,
+        Err16,
+        Err17,
+        Err18,
+        Err19,
+        Err20,
+        Err21,
+        Err22,
+        Err23,
+        Err24,
+        Err25,
+        Err26,
+        Err27,
+        Err28,
+        Err29,
+        Err30,
+        Err31,
+        Err32,
+        Err33,
+        Err34,
+        Err35,
+    };
+    const cases = .{
+        .{ void, "pub const T = void;" },
+        .{ bool, "pub const T = bool;" },
+        .{ u8, "pub const T = u8;" },
+        .{ usize, "pub const T = usize;" },
+        .{ f64, "pub const T = f64;" },
+        .{ noreturn, "pub const T = noreturn;" },
+        .{ type, "pub const T = type;" },
+        .{ anyopaque, "pub const T = anyopaque;" },
+        .{ *anyopaque, "pub const T = *anyopaque;" },
+        .{ *const anyopaque, "pub const T = *const anyopaque;" },
+        .{ ?u64, "pub const T = ?u64;" },
+        .{ []const u8, "pub const T = []const u8;" },
+        .{ [:0]const u8, "pub const T = [:0]const u8;" },
+        .{ [*:0]const u8, "pub const T = [*:0]const u8;" },
+        .{ [*c]const u8, "pub const T = [*c]const u8;" },
+        .{ *const [3]u64, "pub const T = *const [3]u64;" },
+        .{ [4:0]u8, "pub const T = [4:0]u8;" },
+        .{ [2:-1]i8, "pub const T = [2:-1]i8;" },
+        .{ [2:true]bool, "pub const T = [2:true]bool;" },
+        .{ [2:null]?*u8, "pub const T = [2:null]?*u8;" },
+        .{ []const []const ?u32, "pub const T = []const []const ?u32;" },
+        .{ *allowzero align(8) volatile u32, "pub const T = *allowzero align(8) volatile u32;" },
+        .{ anyerror!u32, "pub const T = anyerror!u32;" },
+        .{ ErrSet![:0]const u8, "pub const T = error{ Invalid, Missing }![:0]const u8;" },
+        .{
+            LargeErrSet,
+            "pub const T = error{ Err00, Err01, Err02, Err03, Err04, Err05, Err06, Err07, " ++
+                "Err08, Err09, Err10, Err11, Err12, Err13, Err14, Err15, Err16, Err17, Err18, " ++
+                "Err19, Err20, Err21, Err22, Err23, Err24, Err25, Err26, Err27, Err28, Err29, " ++
+                "Err30, Err31, Err32, Err33, Err34, Err35 };",
+        },
+        .{ error{type}, "pub const T = error{ @\"type\" };" },
+        .{ error{@"while"}, "pub const T = error{ @\"while\" };" },
+        .{ error{_}, "pub const T = error{ @\"_\" };" },
+        .{ error{@"a-b"}, "pub const T = error{ @\"a-b\" };" },
+        .{
+            *const fn (noalias *u32, ...) callconv(.c) void,
+            "pub const T = *const fn (noalias *u32, ...) callconv(.c) void;",
+        },
+        .{
+            *const fn (u32) callconv(.@"inline") u32,
+            "pub const T = *const fn (u32) callconv(.@\"inline\") u32;",
+        },
+    };
+    inline for (cases) |case| {
+        const val_expr = comptime Expr.typeOf(case[0]);
+        const ptr_expr = comptime Expr.typeOfPtr(case[0]);
+        try testing.expectEqual(ptr_expr, comptime Expr.typeOfPtr(case[0]));
+        const decl: Decl = .{ .value = val_expr };
+        var owned = try helpers.emitOwnedDeclaration(alloc, decl, "T", .public);
+        defer owned.deinit(alloc);
+        try helpers.expectConstructedAst(alloc, &owned.tree, case[1]);
+        try helpers.expectAstGenCleanTree(alloc, owned.tree);
+
+        const ptr_decl: Decl = .{ .value = ptr_expr.* };
+        var ptr_owned = try helpers.emitOwnedDeclaration(alloc, ptr_decl, "T", .public);
+        defer ptr_owned.deinit(alloc);
+        try helpers.expectConstructedAst(alloc, &ptr_owned.tree, case[1]);
+    }
+
+    // Composing typeOfPtr into a static descriptor requires zero runtime allocation.
+    const opt_bytes = comptime Expr{ .optional_type = Expr.typeOfPtr([]const u8) };
+    try helpers.expectRenderedNamed(
+        Decl{ .value = opt_bytes },
+        "OptBytes",
+        .public,
+        "pub const OptBytes = ?[]const u8;",
+    );
+}

@@ -182,6 +182,22 @@ const specs = [_]struct { struct { Sig, []const u8 }, []const u8, []const u8 }{
             "void);",
         "Builder.typeOf unsupported calling convention (riscv64_interrupt): non-default options",
     },
+    .{
+        .{ .none, "expression_type_of_named_struct" },
+        "const Local = struct { value: u32 };\n    _ = zast.Expression.typeOf(Local);",
+        "Expression.typeOf does not support type: expression_type_of_named_struct.check.Local",
+    },
+    .{
+        .{ .none, "expression_type_of_bit_range_ptr" },
+        "_ = zast.Expression.typeOfPtr(*align(4:0:1) const u1);",
+        "Expression.typeOf does not support packed bit-range pointers: *align(4:0:1) const u1",
+    },
+    .{
+        .{ .none, "expression_type_of_required_field_callconv" },
+        "_ = zast.Expression.typeOf(" ++
+            "fn () callconv(.{ .riscv64_interrupt = .{ .mode = .machine } }) void);",
+        "Expression.typeOf unsupported calling convention (riscv64_interrupt): non-default options",
+    },
 };
 
 pub const cases: []const Case = &cases_blk: {
@@ -192,10 +208,10 @@ pub const cases: []const Case = &cases_blk: {
             bad_member_decl
         else
             "";
-        const target_query: ?std.Target.Query = if (std.mem.eql(
+        const target_query: ?std.Target.Query = if (std.mem.endsWith(
             u8,
             name,
-            "builder_type_of_required_field_callconv",
+            "_required_field_callconv",
         ))
             .{ .cpu_arch = .riscv64, .os_tag = .freestanding }
         else

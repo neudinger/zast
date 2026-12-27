@@ -23,6 +23,174 @@ const OptNode = Ast.Node.OptionalIndex;
 const ExprPrec = Expression.Precedence;
 const Token = std.zig.Token;
 
+fn comptimeRef(comptime value: anytype) *const @TypeOf(value) {
+    return &struct {
+        const stored: @TypeOf(value) = value;
+    }.stored;
+}
+
+fn escapeComptimeId(comptime raw: []const u8) []const u8 {
+    if (std.zig.isValidId(raw) and !std.zig.isPrimitive(raw) and !std.zig.isUnderscore(raw))
+        return raw;
+    return comptime std.fmt.comptimePrint("{f}", .{std.zig.fmtId(raw)});
+}
+
+fn hasBitRangeAlign(comptime TargetType: type) bool {
+    const name = @typeName(TargetType);
+    const start = std.mem.find(u8, name, "align(") orelse return false;
+    const after = name[start + "align(".len ..];
+    const close = std.mem.findScalar(u8, after, ')') orelse return false;
+    return std.mem.findScalar(u8, after[0..close], ':') != null;
+}
+
+fn isDefaultPayload(comptime payload: anytype) bool {
+    const Payload = @TypeOf(payload);
+    if (@typeInfo(Payload) != .@"struct") return false;
+    const info = @typeInfo(Payload).@"struct";
+    for (info.field_names, info.field_types, info.field_attrs) |name, FieldType, attr| {
+        const def = attr.defaultValue(FieldType) orelse return false;
+        if (!std.meta.eql(@field(payload, name), def)) return false;
+    }
+    return true;
+}
+
+fn sentinelExpr(comptime owner: []const u8, comptime Elem: type, comptime val: Elem) Expression {
+    return switch (@typeInfo(Elem)) {
+        .int => Expression.int(val),
+        .bool => .{ .identifier = if (val) "true" else "false" },
+        .optional => if (val == null)
+            .{ .identifier = "null" }
+        else
+            @compileError(owner ++ " supports only null optional sentinels"),
+        else => @compileError(owner ++ " unsupported sentinel type: " ++ @typeName(Elem)),
+    };
+}
+
+fn ReflectedType(comptime owner: []const u8, comptime TargetType: type) type {
+    return struct {
+        const value: Expression = reflectTypeImpl(owner, TargetType);
+    };
+}
+
+/// Package-internal pure-comptime type reflector shared by `Expression.typeOf`,
+/// `Expression.typeOfPtr`, and `Builder.typeOf`. Memoized per `(owner, TargetType)`.
+pub fn reflectType(comptime owner: []const u8, comptime TargetType: type) Expression {
+    return ReflectedType(owner, TargetType).value;
+}
+
+fn reflectTypePtr(comptime owner: []const u8, comptime TargetType: type) *const Expression {
+    return &ReflectedType(owner, TargetType).value;
+}
+
+fn reflectTypeImpl(comptime owner: []const u8, comptime TargetType: type) Expression {
+    if (TargetType == anyopaque) return .{ .identifier = "anyopaque" };
+    return switch (@typeInfo(TargetType)) {
+        .void, .bool, .noreturn, .type, .int, .float => .{ .identifier = @typeName(TargetType) },
+        .optional => |info| .{ .optional_type = reflectTypePtr(owner, info.child) },
+        .array => |info| .{ .array_type = .{
+            .length = Expression.intPtr(info.len),
+            .sentinel = if (info.sentinel()) |sent|
+                comptimeRef(sentinelExpr(owner, info.child, sent))
+            else
+                null,
+            .child_type = reflectTypePtr(owner, info.child),
+        } },
+        .pointer => |info| pointer_blk: {
+            if (info.attrs.@"align" != null and hasBitRangeAlign(TargetType))
+                @compileError(
+                    owner ++ " does not support packed bit-range pointers: " ++
+                        @typeName(TargetType),
+                );
+            const sent: ?*const Expression = if (info.sentinel_ptr != null)
+                comptimeRef(sentinelExpr(owner, info.child, info.sentinel().?))
+            else
+                null;
+            const natural = if (info.child == anyopaque) 1 else @alignOf(info.child);
+            const spec: Expression.PointerType = .{
+                .child_type = reflectTypePtr(owner, info.child),
+                .kind = switch (info.size) {
+                    .one => .single,
+                    .c => .c,
+                    .many => .{ .many = sent },
+                    .slice => .{ .slice = sent },
+                },
+                .is_const = info.attrs.@"const",
+                .is_volatile = info.attrs.@"volatile",
+                .is_allowzero = info.size != .c and info.attrs.@"allowzero",
+                .alignment = if (info.attrs.@"align") |val|
+                    if (val != natural) Expression.intPtr(val) else null
+                else
+                    null,
+                .@"addrspace" = if (info.attrs.@"addrspace") |space|
+                    if (space != .generic)
+                        comptimeRef(Expression{ .enum_literal = escapeComptimeId(@tagName(space)) })
+                    else
+                        null
+                else
+                    null,
+            };
+            break :pointer_blk .{ .pointer_type = comptimeRef(spec) };
+        },
+        .error_set => |info| if (info.error_names) |names| err_blk: {
+            @setEvalBranchQuota(@max(1_000, names.len * 256));
+            var items: [names.len][]const u8 = undefined;
+            for (names, 0..) |name, idx| items[idx] = escapeComptimeId(name);
+            const frozen = items;
+            break :err_blk .{ .error_set_type = &frozen };
+        } else .{ .identifier = "anyerror" },
+        .error_union => |info| .{ .error_union_type = .{
+            .error_set = reflectTypePtr(owner, info.error_set),
+            .payload_type = reflectTypePtr(owner, info.payload),
+        } },
+        .@"fn" => |info| func_blk: {
+            if (info.is_generic)
+                @compileError(owner ++ " does not support generic function types");
+            const ret_type = info.return_type orelse
+                @compileError(owner ++ " does not support generic function return types");
+            var params_buf: [info.param_types.len]FunctionDeclaration.Parameter = undefined;
+            for (info.param_types, info.param_attrs, 0..) |param_type, attrs, idx| {
+                params_buf[idx] = .{
+                    .qualifier = if (attrs.@"noalias") .@"noalias" else .none,
+                    .type_spec = .{ .explicit = reflectType(owner, param_type.?) },
+                };
+            }
+            const frozen_params = params_buf;
+            const callconv_expr: ?Expression = callconv_blk: {
+                const conv = info.attrs.@"callconv";
+                if (conv == .auto) break :callconv_blk null;
+                if (std.meta.eql(conv, std.builtin.CallingConvention.c))
+                    break :callconv_blk .{ .enum_literal = "c" };
+                const tag_name = escapeComptimeId(@tagName(conv));
+                const payload = @field(conv, @tagName(conv));
+                if (@TypeOf(payload) == void) break :callconv_blk .{ .enum_literal = tag_name };
+                if (isDefaultPayload(payload)) {
+                    const empty_init: Expression.Initializer = .{};
+                    const fields = [_]Expression.InitializerField{.{
+                        .name = tag_name,
+                        .value = .{ .initializer = &empty_init },
+                    }};
+                    const callconv_init: Expression.Initializer = .{
+                        .entries = .{ .fields = &fields },
+                    };
+                    break :callconv_blk Expression{ .initializer = &callconv_init };
+                }
+                @compileError(
+                    owner ++ " unsupported calling convention (" ++
+                        @tagName(conv) ++ "): non-default options",
+                );
+            };
+            const fn_desc: FunctionDeclaration = .{
+                .parameters = &frozen_params,
+                .is_var_args = info.attrs.varargs,
+                .calling_convention = callconv_expr,
+                .return_type = reflectType(owner, ret_type),
+            };
+            break :func_blk .{ .function_type = comptimeRef(fn_desc) };
+        },
+        else => @compileError(owner ++ " does not support type: " ++ @typeName(TargetType)),
+    };
+}
+
 /// Package-internal operator token and precedence table shared with `Block.CompoundAssignOperator`.
 pub const binary_meta = std.enums.directEnumArray(
     Expression.BinaryOperator,
@@ -1186,12 +1354,6 @@ pub const Expression = union(enum) {
         if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(Expression) <= 40);
     }
 
-    fn comptimeRef(comptime value: anytype) *const @TypeOf(value) {
-        return &struct {
-            const stored: @TypeOf(value) = value;
-        }.stored;
-    }
-
     fn checkedId(comptime kind: []const u8, comptime text: []const u8) []const u8 {
         comptime Identifier.validate(.identifier, text) catch
             @compileError("invalid Zig " ++ kind ++ ": " ++ text);
@@ -1259,6 +1421,78 @@ pub const Expression = union(enum) {
     /// Zero-allocation `[]const child` slice type expression for a comptime-known `child`.
     pub inline fn constSliceOf(comptime child: *const Expression) Expression {
         return comptime .{ .pointer_type = comptimeRef(PointerType.constSlice(child)) };
+    }
+
+    /// Reflect a concrete, portable Zig type `TargetType` into a comptime `Expression` with
+    /// zero runtime allocation.
+    ///
+    /// Supports primitives (`void`, `bool`, `noreturn`, `type`, `anyopaque`, integers, floats),
+    /// optionals, arrays (with integer, `bool`, or `null`-optional sentinels), pointers and
+    /// slices (`const`, `volatile`, `allowzero`, non-natural `align`, non-generic `addrspace`,
+    /// sentinels, and `[*c]`), `anyerror` and explicit `error{ ... }` sets, error unions, and
+    /// non-generic function types (`callconv`, `noalias`, `...` varargs).
+    ///
+    /// ### Ownership and errors
+    ///
+    /// Pure compile-time and infallible: performs no runtime allocation and returns an
+    /// `Expression` whose nested pointers and slices live in static read-only storage for the
+    /// lifetime of the program. Rejects named structs, enums, unions, custom opaques,
+    /// `comptime_int`, `comptime_float`, generic function types, packed bit-range pointers
+    /// (`*align(N:bit:size) T`), and non-default calling-convention option payloads at compile
+    /// time via `@compileError`.
+    ///
+    /// ### Example
+    ///
+    /// ```zig
+    /// test "Expression.typeOf reflects portable Zig types without allocation" {
+    ///     const std = @import("std");
+    ///     const zast = @import("zast");
+    ///     const allocator = std.testing.allocator;
+    ///
+    ///     const slice_type = comptime zast.Expression.typeOf([]const u8);
+    ///     const decl: zast.Declaration = .{ .value = slice_type };
+    ///     var context = try zast.AstContext.init(allocator);
+    ///     defer context.deinit(allocator);
+    ///     try context.emitChecked(allocator, decl, "Bytes", .public);
+    ///     const rendered = try context.finishRenderAlloc(allocator);
+    ///     defer allocator.free(rendered);
+    ///     try std.testing.expectEqualStrings("pub const Bytes = []const u8;\n", rendered);
+    /// }
+    /// ```
+    ///
+    /// ### Expected output
+    ///
+    /// ```zig
+    /// pub const Bytes = []const u8;
+    /// ```
+    pub inline fn typeOf(comptime TargetType: type) Expression {
+        return comptime reflectType("Expression.typeOf", TargetType);
+    }
+
+    /// Address-stable pointer to a comptime-reflected `Expression` for `TargetType` (zero
+    /// runtime allocation, infallible).
+    ///
+    /// Returns an address-stable `*const Expression` for `Expression.typeOf(TargetType)`,
+    /// suitable for pointer fields such as `Expression.PointerType.child_type`,
+    /// `Expression.optional_type`, or `Builder` combinator operands without allocating.
+    ///
+    /// ### Ownership and errors
+    ///
+    /// Pure compile-time and infallible; the returned pointer resides in static read-only
+    /// storage and requires no cleanup. Applies the same compile-time type support and
+    /// `@compileError` rules as `Expression.typeOf`.
+    ///
+    /// ### Example
+    ///
+    /// With `const Expression = @import("zast").Expression;`:
+    ///
+    /// ```zig
+    /// const bytes_ptr = comptime Expression.typeOfPtr([]const u8);
+    /// const opt_bytes: Expression = .{ .optional_type = bytes_ptr };
+    /// // Emits `?[]const u8` with zero runtime allocation.
+    /// ```
+    pub inline fn typeOfPtr(comptime TargetType: type) *const Expression {
+        return comptime reflectTypePtr("Expression.typeOf", TargetType);
     }
 
     /// Borrow a type descriptor as an `Expression`.

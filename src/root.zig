@@ -49,7 +49,7 @@
 //!
 //! | Component | Use it to describe |
 //! | --- | --- |
-//! | `Expression` | Values, operators, `.postfix`, `.initializer`, `float_literal`, comptime helpers |
+//! | `Expression` | Values, operators, `.postfix`, `.initializer`, `typeOf`, comptime helpers |
 //! | `Field` | A container field (`comptime`, `align`, `///` doc comments) and value |
 //! | `Declaration` | `const`/`var` (`export`/`extern`/`threadlocal`/clauses) & `Test` |
 //! | `Container` | Structs, unions, and enums with `//!` doc comments, fields, decls, `test` |

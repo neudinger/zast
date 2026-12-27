@@ -87,11 +87,12 @@ const Block = @import("Block.zig");
 const Container = @import("Container.zig");
 const ControlFlow = @import("ControlFlow.zig");
 const Declaration = @import("Declaration.zig");
-const Expression = @import("Expression.zig").Expression;
+const expr_mod = @import("Expression.zig");
 const FunctionDeclaration = @import("FunctionDeclaration.zig");
 const Identifier = @import("Identifier.zig");
 const Literal = @import("Literal.zig");
 const Allocator = std.mem.Allocator;
+const Expression = expr_mod.Expression;
 
 const Builder = @This();
 
@@ -690,32 +691,13 @@ pub fn make(self: *Builder, comptime Target: type, desc: Target) BuildError!Targ
     return self.cloneAs(Target, desc);
 }
 
-fn escapeComptimeId(comptime raw: []const u8) []const u8 {
-    if (std.zig.isValidId(raw) and !std.zig.isPrimitive(raw) and !std.zig.isUnderscore(raw))
-        return raw;
-    return comptime std.fmt.comptimePrint("{f}", .{std.zig.fmtId(raw)});
-}
-
-fn hasBitRangeAlign(comptime TargetType: type) bool {
-    const name = @typeName(TargetType);
-    const start = std.mem.find(u8, name, "align(") orelse return false;
-    const after = name[start + "align(".len ..];
-    const close = std.mem.findScalar(u8, after, ')') orelse return false;
-    return std.mem.findScalar(u8, after[0..close], ':') != null;
-}
-
-fn isDefaultPayload(comptime payload: anytype) bool {
-    const Payload = @TypeOf(payload);
-    if (@typeInfo(Payload) != .@"struct") return false;
-    const info = @typeInfo(Payload).@"struct";
-    for (info.field_names, info.field_types, info.field_attrs) |name, FieldType, attr| {
-        const def = attr.defaultValue(FieldType) orelse return false;
-        if (!std.meta.eql(@field(payload, name), def)) return false;
-    }
-    return true;
-}
-
-/// Reflect a concrete, portable Zig type `T` into a `zast` type `Expression`.
+/// Reflect a concrete, portable Zig type `TargetType` into an arena-boxed `zast` type
+/// `Expression` tracked in this builder's ownership set.
+///
+/// Delegates pure-comptime type construction to `Expression.typeOf` and boxes only the outer
+/// `Expression` (one arena allocation and one `owned_ptrs` entry), keeping subsequent reuse of
+/// the returned `*const Expression` inside this `Builder` `O(1)`. Use `Expression.typeOf` or
+/// `Expression.typeOfPtr` directly when zero-allocation static descriptors suffice.
 ///
 /// Supports primitives (`void`, `bool`, `noreturn`, `type`, `anyopaque`, integers, floats),
 /// optionals, arrays (with sentinels), pointers and slices (`const`, `volatile`, `allowzero`,
@@ -724,136 +706,10 @@ fn isDefaultPayload(comptime payload: anytype) bool {
 /// `noalias`, `varargs`).
 ///
 /// Rejects named structs, enums, unions, custom opaques, `comptime_int`, `comptime_float`,
-/// generic function types, and packed bit-range pointers (`*align(N:bit:size) T`) at compile
-/// time via `@compileError`.
+/// generic function types, packed bit-range pointers (`*align(N:bit:size) T`), and
+/// non-default calling-convention option payloads at compile time via `@compileError`.
 pub fn typeOf(self: *Builder, comptime TargetType: type) AllocError!ExprPtr {
-    if (comptime TargetType == anyopaque) return self.box(Expression.ident("anyopaque"));
-    return switch (comptime @typeInfo(TargetType)) {
-        .void, .bool, .noreturn, .type, .int, .float => self.box(
-            Expression.ident(@typeName(TargetType)),
-        ),
-        .optional => |info| self.box(Expression{ .optional_type = try self.typeOf(info.child) }),
-        .array => |info| self.box(Expression{ .array_type = .{
-            .length = try self.uint(@as(usize, info.len)),
-            .sentinel = if (comptime info.sentinel()) |sent|
-                try self.sentinelExpr(info.child, sent)
-            else
-                null,
-            .child_type = try self.typeOf(info.child),
-        } }),
-        .pointer => |info| pointer_blk: {
-            if (comptime info.attrs.@"align" != null and hasBitRangeAlign(TargetType))
-                @compileError(
-                    "Builder.typeOf does not support packed bit-range pointers: " ++
-                        @typeName(TargetType),
-                );
-            const sent = if (comptime info.sentinel_ptr != null)
-                try self.sentinelExpr(info.child, info.sentinel().?)
-            else
-                null;
-            const natural = if (comptime info.child == anyopaque) 1 else @alignOf(info.child);
-            const spec: Expression.PointerType = .{
-                .child_type = try self.typeOf(info.child),
-                .kind = switch (info.size) {
-                    .one => .single,
-                    .c => .c,
-                    .many => .{ .many = sent },
-                    .slice => .{ .slice = sent },
-                },
-                .is_const = info.attrs.@"const",
-                .is_volatile = info.attrs.@"volatile",
-                .is_allowzero = info.size != .c and info.attrs.@"allowzero",
-                .alignment = if (comptime info.attrs.@"align") |val|
-                    if (val != natural) try self.uint(val) else null
-                else
-                    null,
-                .@"addrspace" = if (comptime info.attrs.@"addrspace") |space|
-                    if (space != .generic)
-                        try self.box(Expression{
-                            .enum_literal = escapeComptimeId(@tagName(space)),
-                        })
-                    else
-                        null
-                else
-                    null,
-            };
-            break :pointer_blk self.box(Expression{ .pointer_type = try self.box(spec) });
-        },
-        .error_set => |info| if (info.error_names) |names| err_blk: {
-            const escaped: []const []const u8 = comptime esc_blk: {
-                var items: [names.len][]const u8 = undefined;
-                for (names, 0..) |name, idx| items[idx] = escapeComptimeId(name);
-                const frozen = items;
-                break :esc_blk &frozen;
-            };
-            break :err_blk self.box(Expression{ .error_set_type = escaped });
-        } else self.box(Expression.ident("anyerror")),
-        .error_union => |info| self.box(Expression{ .error_union_type = .{
-            .error_set = try self.typeOf(info.error_set),
-            .payload_type = try self.typeOf(info.payload),
-        } }),
-        .@"fn" => |info| func_blk: {
-            if (comptime info.is_generic)
-                @compileError("Builder.typeOf does not support generic function types");
-            const ret_type = info.return_type orelse
-                @compileError("Builder.typeOf does not support generic function return types");
-            const params = try self.allocator().alloc(Param, info.param_types.len);
-            inline for (info.param_types, info.param_attrs, 0..) |param_type, attrs, idx| {
-                params[idx] = .{
-                    .qualifier = if (attrs.@"noalias") .@"noalias" else .none,
-                    .type_spec = if (param_type) |concrete|
-                        .{ .explicit = (try self.typeOf(concrete)).* }
-                    else
-                        .@"anytype",
-                };
-            }
-            _ = try self.track(@as([]const Param, params));
-            const callconv_expr: ?Expression = comptime callconv_blk: {
-                const conv = info.attrs.@"callconv";
-                if (conv == .auto) break :callconv_blk null;
-                if (std.meta.eql(conv, std.builtin.CallingConvention.c))
-                    break :callconv_blk Expression.tag("c");
-                const tag_name = escapeComptimeId(@tagName(conv));
-                const payload = @field(conv, @tagName(conv));
-                if (@TypeOf(payload) == void) break :callconv_blk .{ .enum_literal = tag_name };
-                if (isDefaultPayload(payload)) {
-                    const empty_init: Expression.Initializer = .{};
-                    const fields = [_]InitField{.{
-                        .name = tag_name,
-                        .value = .{ .initializer = &empty_init },
-                    }};
-                    const callconv_init: Expression.Initializer = .{
-                        .entries = .{ .fields = &fields },
-                    };
-                    break :callconv_blk Expression{ .initializer = &callconv_init };
-                }
-                @compileError(
-                    "Builder.typeOf unsupported calling convention (" ++
-                        @tagName(conv) ++ "): non-default options",
-                );
-            };
-            const fn_ptr = try self.box(FunctionDeclaration{
-                .parameters = params,
-                .is_var_args = info.attrs.varargs,
-                .calling_convention = callconv_expr,
-                .return_type = (try self.typeOf(ret_type)).*,
-            });
-            break :func_blk self.box(Expression{ .function_type = fn_ptr });
-        },
-        else => @compileError("Builder.typeOf does not support type: " ++ @typeName(TargetType)),
-    };
-}
-
-fn sentinelExpr(self: *Builder, comptime Child: type, comptime value: Child) AllocError!ExprPtr {
-    return switch (@typeInfo(Child)) {
-        .int => self.int(value),
-        .bool => boolean(value),
-        .optional => if (value == null)
-            nullExpr()
-        else
-            @compileError("Builder.typeOf supports only null optional sentinels"),
-        else => @compileError("Builder.typeOf unsupported sentinel type: " ++ @typeName(Child)),
-    };
+    return self.box(comptime expr_mod.reflectType("Builder.typeOf", TargetType));
 }
 
 /// Allocate a single-item pointer type (`*child` with optional qualifiers in `options`).
