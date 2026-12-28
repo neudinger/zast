@@ -349,7 +349,7 @@ pub fn functionParams(
 pub fn branchStatement(body: ControlFlow.Body, allow_control_flow: bool) DescError!void {
     if (body != .statement) return;
     const invalid = switch (body.statement.*) {
-        .declaration, .@"defer", .@"errdefer" => true,
+        .declaration, .@"defer", .@"errdefer", .comment => true,
         .@"if", .@"for", .@"while", .@"comptime" => !allow_control_flow,
         .expression, .assignment => false,
     };

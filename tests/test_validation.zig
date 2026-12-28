@@ -1549,3 +1549,626 @@ test "Validation enforces byte budgets on diamond DAGs and rejects pointer-disca
         );
     }
 }
+
+test "AstInvariants rejects var_decl/asm in expr, bad fn params, for pipe, bad error set" {
+    const alloc = testing.allocator;
+
+    // 1. `*_var_decl` nested in an expression slot (init_node of outer var_decl).
+    {
+        var ctx = try AstContext.init(alloc);
+        defer ctx.deinit(alloc);
+        const out = ctx.emitter(alloc);
+        const outer_const = try out.token(.keyword_const, null);
+        _ = try out.token(.identifier, "outer");
+        _ = try out.syntax(.equal);
+        const inner_const = try out.token(.keyword_const, null);
+        _ = try out.token(.identifier, "inner");
+        _ = try out.syntax(.equal);
+        const num = try out.token(.number_literal, "1");
+        try out.syntax(.semicolon);
+        const lit = try out.addNode(.number_literal, num, undefined);
+        const inner = try out.addNode(.simple_var_decl, inner_const, .{
+            .opt_node_and_opt_node = .{ .none, lit.toOptional() },
+        });
+        const outer = try out.addNode(.simple_var_decl, outer_const, .{
+            .opt_node_and_opt_node = .{ .none, inner.toOptional() },
+        });
+        try out.addDeclaration(outer);
+        try testing.expectError(error.InvalidAstInvariant, Val.validateAstInvariants(&ctx));
+    }
+
+    // 2. `.asm_input` nested in an expression slot.
+    {
+        var ctx = try AstContext.init(alloc);
+        defer ctx.deinit(alloc);
+        const out = ctx.emitter(alloc);
+        const k_const = try out.token(.keyword_const, null);
+        _ = try out.token(.identifier, "bad");
+        _ = try out.syntax(.equal);
+        _ = try out.syntax(.l_bracket);
+        const name = try out.token(.identifier, "a");
+        _ = try out.token(.string_literal, "\"r\"");
+        const val_tok = try out.token(.identifier, "x");
+        const rparen = try out.token(.r_paren, null);
+        try out.syntax(.semicolon);
+        const val_node = try out.addNode(.identifier, val_tok, undefined);
+        const asm_in = try out.addNode(.asm_input, name, .{
+            .node_and_token = .{ val_node, rparen },
+        });
+        const decl_node = try out.addNode(.simple_var_decl, k_const, .{
+            .opt_node_and_opt_node = .{ .none, asm_in.toOptional() },
+        });
+        try out.addDeclaration(decl_node);
+        try testing.expectError(error.InvalidAstInvariant, Val.validateAstInvariants(&ctx));
+    }
+
+    // 3. `.fn_proto_simple` whose parameter node has firstToken <= lparen.
+    {
+        var ctx = try AstContext.init(alloc);
+        defer ctx.deinit(alloc);
+        const out = ctx.emitter(alloc);
+        const early_id = try out.token(.identifier, "u32");
+        const k_const = try out.token(.keyword_const, null);
+        _ = try out.token(.identifier, "Fn");
+        _ = try out.syntax(.equal);
+        const k_fn = try out.token(.keyword_fn, null);
+        _ = try out.syntax(.l_paren);
+        _ = try out.syntax(.r_paren);
+        const ret_tok = try out.token(.identifier, "void");
+        try out.syntax(.semicolon);
+        const early_node = try out.addNode(.identifier, early_id, undefined);
+        const ret_node = try out.addNode(.identifier, ret_tok, undefined);
+        const proto = try out.addNode(.fn_proto_simple, k_fn, .{
+            .opt_node_and_opt_node = .{ early_node.toOptional(), ret_node.toOptional() },
+        });
+        const decl_node = try out.addNode(.simple_var_decl, k_const, .{
+            .opt_node_and_opt_node = .{ .none, proto.toOptional() },
+        });
+        try out.addDeclaration(decl_node);
+        try testing.expectError(error.InvalidAstInvariant, Val.validateAstInvariants(&ctx));
+    }
+
+    // 4. `.for_simple` missing capture `.pipe` token.
+    {
+        var ctx = try AstContext.init(alloc);
+        defer ctx.deinit(alloc);
+        const out = ctx.emitter(alloc);
+        const k_const = try out.token(.keyword_const, null);
+        _ = try out.token(.identifier, "bad_for");
+        _ = try out.syntax(.equal);
+        const k_for = try out.token(.keyword_for, null);
+        _ = try out.syntax(.l_paren);
+        const in_tok = try out.token(.identifier, "items");
+        _ = try out.syntax(.r_paren);
+        _ = try out.token(.identifier, "x");
+        const lbrace = try out.token(.l_brace, null);
+        _ = try out.syntax(.r_brace);
+        try out.syntax(.semicolon);
+        const in_node = try out.addNode(.identifier, in_tok, undefined);
+        const blk_node = try out.addNode(.block_two, lbrace, .{
+            .opt_node_and_opt_node = .{ .none, .none },
+        });
+        const for_node = try out.addNode(.for_simple, k_for, .{
+            .node_and_node = .{ in_node, blk_node },
+        });
+        const decl_node = try out.addNode(.simple_var_decl, k_const, .{
+            .opt_node_and_opt_node = .{ .none, for_node.toOptional() },
+        });
+        try out.addDeclaration(decl_node);
+        try testing.expectError(error.InvalidAstInvariant, Val.validateAstInvariants(&ctx));
+    }
+
+    // 5. `.error_set_decl` with non-identifier token inside `{ ... }`.
+    {
+        var ctx = try AstContext.init(alloc);
+        defer ctx.deinit(alloc);
+        const out = ctx.emitter(alloc);
+        const k_const = try out.token(.keyword_const, null);
+        _ = try out.token(.identifier, "BadErr");
+        _ = try out.syntax(.equal);
+        const k_err = try out.token(.keyword_error, null);
+        const lbrace = try out.token(.l_brace, null);
+        _ = try out.token(.number_literal, "1");
+        const rbrace = try out.token(.r_brace, null);
+        try out.syntax(.semicolon);
+        const err_set = try out.addNode(.error_set_decl, k_err, .{
+            .token_and_token = .{ lbrace, rbrace },
+        });
+        const decl_node = try out.addNode(.simple_var_decl, k_const, .{
+            .opt_node_and_opt_node = .{ .none, err_set.toOptional() },
+        });
+        try out.addDeclaration(decl_node);
+        try testing.expectError(error.InvalidAstInvariant, Val.validateAstInvariants(&ctx));
+    }
+}
+
+test "Validation strict_unicode rejects bad UTF-8 and Bidi and checks block comments" {
+    const alloc = testing.allocator;
+    const strict: Val.Options = .{ .strict_unicode = true };
+
+    // Valid UTF-8 passes under strict_unicode.
+    const good_str: Expr = .{ .string_literal = "\"caf\xc3\xa9\"" };
+    _ = try Val.validate(alloc, .{ .expression = &good_str }, strict, null);
+
+    // Invalid UTF-8 and Trojan-Source Bidi controls rejected under strict_unicode (default allows).
+    const bad_utf8_str: Expr = .{ .string_literal = "\"\xff\"" };
+    const bidi_str: Expr = .{ .string_literal = "\"safe\xe2\x80\xae\"" };
+    const bidi_ident: Expr = .{ .identifier = "@\"bad\xe2\x81\xa6\"" };
+    const bidi_multi: Expr = .{ .multiline_string_literal = &.{"ok\xd8\x9c"} };
+    const bidi_err_set: Expr = .{ .error_set_type = &.{"@\"Err\xe2\x80\xae\""} };
+    const bidi_doc: Decl = .{ .doc_comment = "doc\xe2\x80\xae", .value = Expr.int(0) };
+    const bidi_ext: Decl = .{
+        .modifier = .{ .@"extern" = "\"lib\xe2\x80\xae\"" },
+        .type_expression = dsl.u32_ty,
+    };
+    const bidi_test_str: Decl.Test = .{ .name = .{ .string = "\"t\xe2\x80\xae\"" } };
+    const bidi_test_id: Decl.Test = .{ .name = .{ .identifier = "@\"t\xe2\x80\xae\"" } };
+    const bidi_cmt_blk: Block = .{ .statements = &.{.{ .comment = "note\xe2\x80\xae" }} };
+
+    _ = try Val.validate(alloc, .{ .expression = &bad_utf8_str }, .{}, null);
+    _ = try Val.validate(alloc, .{ .expression = &bidi_str }, .{}, null);
+
+    for ([_]struct { Val.Target, anyerror, Val.Code, []const u8 }{
+        .{ .{ .expression = &bad_utf8_str }, error.InvalidLiteral, .invalid_literal, "<root>" },
+        .{ .{ .expression = &bidi_str }, error.InvalidLiteral, .invalid_literal, "<root>" },
+        .{
+            .{ .expression = &bidi_ident },
+            error.InvalidIdentifier,
+            .invalid_identifier,
+            "<root>",
+        },
+        .{
+            .{ .expression = &bidi_multi },
+            error.InvalidLiteral,
+            .invalid_literal,
+            "multiline_string_literal[0]",
+        },
+        .{
+            .{ .expression = &bidi_err_set },
+            error.InvalidIdentifier,
+            .invalid_identifier,
+            "error_set[0]",
+        },
+        .{ .{ .declaration = &bidi_doc }, error.InvalidLiteral, .invalid_literal, "doc_comment" },
+        .{
+            .{ .declaration = &bidi_ext },
+            error.InvalidLiteral,
+            .invalid_literal,
+            "modifier.extern",
+        },
+        .{ .{ .@"test" = &bidi_test_str }, error.InvalidLiteral, .invalid_literal, "name" },
+        .{ .{ .@"test" = &bidi_test_id }, error.InvalidIdentifier, .invalid_identifier, "name" },
+        .{
+            .{ .block = &bidi_cmt_blk },
+            error.InvalidLiteral,
+            .invalid_literal,
+            "statements[0] -> comment",
+        },
+    }) |case| try rejValOpts(case[0], strict, case[1], case[2], case[3]);
+
+    // Checked `emitRoot(.doc, ...)` honors `strict_unicode` only when spellings are enabled.
+    var ctx = try AstContext.init(alloc);
+    defer ctx.deinit(alloc);
+    var diag: ?Val.Diagnostic = null;
+    defer if (diag) |*item| item.deinit(alloc);
+    try testing.expectError(
+        error.InvalidLiteral,
+        ctx.emitRoot(alloc, .doc, "header\xe2\x80\xae", .{
+            .validation = strict,
+            .diagnostic = &diag,
+        }),
+    );
+    try testing.expectEqualStrings("doc_comment", diag.?.path);
+    try ctx.emitRoot(alloc, .doc, "header\xe2\x80\xae", .{
+        .validation = .{ .validate_token_spellings = false, .strict_unicode = true },
+    });
+
+    // Block comments enforce byte budget and line-text rules.
+    const bad_cmt_blk: Block = .{ .statements = &.{.{ .comment = "bad\x01" }} };
+    try rejValOpts(
+        .{ .block = &bad_cmt_blk },
+        .{},
+        error.InvalidLiteral,
+        .invalid_literal,
+        "statements[0] -> comment",
+    );
+    const big_cmt_blk: Block = .{
+        .statements = &.{.{ .comment = "012345678901234567890123456789" }},
+    };
+    try rejValOpts(
+        .{ .block = &big_cmt_blk },
+        .{ .max_emitted_bytes = 20 },
+        error.ByteBudgetExceeded,
+        .byte_budget_exceeded,
+        "statements[0]",
+    );
+}
+
+test "AstInvariants rejects lastToken OOB, fn/asm mismatches, and truncated tails" {
+    const alloc = testing.allocator;
+    const CaseFn = *const fn (Allocator, *AstContext) anyerror!void;
+
+    const cases = [_]CaseFn{
+        // B1: `for_simple` referencing invalid empty `container_decl_two` at higher node index.
+        struct {
+            fn build(mem: Allocator, ctx: *AstContext) !void {
+                const out = ctx.emitter(mem);
+                const k_const = try out.token(.keyword_const, null);
+                _ = try out.token(.identifier, "val");
+                try out.syntax(.equal);
+                const k_for = try out.token(.keyword_for, null);
+                try out.syntax(.l_paren);
+                const k_struct = try out.token(.keyword_struct, null);
+                const for_node = try out.addNode(.for_simple, k_for, .{
+                    .node_and_node = .{ @fromBackingInt(2), @fromBackingInt(3) },
+                });
+                _ = try out.addNode(.container_decl_two, k_struct, .{
+                    .opt_node_and_opt_node = .{ .none, .none },
+                });
+                _ = try out.addNode(.identifier, k_struct, undefined);
+                const decl_node = try out.addNode(.simple_var_decl, k_const, .{
+                    .opt_node_and_opt_node = .{ .none, for_node.toOptional() },
+                });
+                try out.addDeclaration(decl_node);
+            }
+        }.build,
+        // B2: `fn_proto_simple` with unbacked ident token inside `()` when `params.len == 0`.
+        struct {
+            fn build(mem: Allocator, ctx: *AstContext) !void {
+                const out = ctx.emitter(mem);
+                const k_const = try out.token(.keyword_const, null);
+                _ = try out.token(.identifier, "Fn");
+                try out.syntax(.equal);
+                const k_fn = try out.token(.keyword_fn, null);
+                try out.syntax(.l_paren);
+                _ = try out.token(.identifier, "u32");
+                try out.syntax(.r_paren);
+                const ret_tok = try out.token(.identifier, "void");
+                try out.syntax(.semicolon);
+                const ret_node = try out.addNode(.identifier, ret_tok, undefined);
+                const proto = try out.addNode(.fn_proto_simple, k_fn, .{
+                    .opt_node_and_opt_node = .{ .none, ret_node.toOptional() },
+                });
+                const decl_node = try out.addNode(.simple_var_decl, k_const, .{
+                    .opt_node_and_opt_node = .{ .none, proto.toOptional() },
+                });
+                try out.addDeclaration(decl_node);
+            }
+        }.build,
+        // B2: `fn_proto` with `comptime` directly before `)` skipping `rparen`.
+        struct {
+            fn build(mem: Allocator, ctx: *AstContext) !void {
+                const out = ctx.emitter(mem);
+                const k_const = try out.token(.keyword_const, null);
+                _ = try out.token(.identifier, "Fn");
+                try out.syntax(.equal);
+                const k_fn = try out.token(.keyword_fn, null);
+                try out.syntax(.l_paren);
+                try out.syntax(.keyword_comptime);
+                try out.syntax(.r_paren);
+                const ret_tok = try out.token(.identifier, "void");
+                try out.syntax(.semicolon);
+                const ret_node = try out.addNode(.identifier, ret_tok, undefined);
+                const extra = try out.addExtraStruct(Ast.Node.FnProto{
+                    .params_start = @fromBackingInt(0),
+                    .params_end = @fromBackingInt(0),
+                    .align_expr = .none,
+                    .addrspace_expr = .none,
+                    .section_expr = .none,
+                    .callconv_expr = .none,
+                });
+                const proto = try out.addNode(.fn_proto, k_fn, .{
+                    .extra_and_opt_node = .{ extra, ret_node.toOptional() },
+                });
+                const decl_node = try out.addNode(.simple_var_decl, k_const, .{
+                    .opt_node_and_opt_node = .{ .none, proto.toOptional() },
+                });
+                try out.addDeclaration(decl_node);
+            }
+        }.build,
+        // B2: `asm` with `asm_input` ordered before `asm_output`.
+        struct {
+            fn build(mem: Allocator, ctx: *AstContext) !void {
+                const out = ctx.emitter(mem);
+                const k_const = try out.token(.keyword_const, null);
+                _ = try out.token(.identifier, "val");
+                try out.syntax(.equal);
+                const k_asm = try out.token(.keyword_asm, null);
+                try out.syntax(.l_paren);
+                const tmpl = try out.token(.string_literal, "\"nop\"");
+                try out.syntax(.colon);
+                try out.syntax(.colon);
+                try out.syntax(.l_bracket);
+                const in_name = try out.token(.identifier, "inp");
+                try out.syntax(.r_bracket);
+                _ = try out.token(.string_literal, "\"r\"");
+                try out.syntax(.l_paren);
+                const in_val = try out.token(.identifier, "arg");
+                const in_rp = try out.token(.r_paren, null);
+                try out.syntax(.comma);
+                try out.syntax(.l_bracket);
+                const out_name = try out.token(.identifier, "out");
+                try out.syntax(.r_bracket);
+                _ = try out.token(.string_literal, "\"=r\"");
+                try out.syntax(.l_paren);
+                _ = try out.token(.identifier, "res");
+                const out_rp = try out.token(.r_paren, null);
+                const rparen = try out.token(.r_paren, null);
+                try out.syntax(.semicolon);
+                const tmpl_node = try out.addNode(.string_literal, tmpl, undefined);
+                const in_node = try out.addNode(.identifier, in_val, undefined);
+                const asm_in = try out.addNode(.asm_input, in_name, .{
+                    .node_and_token = .{ in_node, in_rp },
+                });
+                const asm_out = try out.addNode(.asm_output, out_name, .{
+                    .opt_node_and_token = .{ .none, out_rp },
+                });
+                const start = try out.addExtra(&.{ @backingInt(asm_in), @backingInt(asm_out) });
+                const extra = try out.addExtraStruct(Ast.Node.Asm{
+                    .items_start = start,
+                    .items_end = @fromBackingInt(@backingInt(start) + 2),
+                    .clobbers = .none,
+                    .rparen = rparen,
+                });
+                const asm_node = try out.addNode(.@"asm", k_asm, .{
+                    .node_and_extra = .{ tmpl_node, extra },
+                });
+                const decl_node = try out.addNode(.simple_var_decl, k_const, .{
+                    .opt_node_and_opt_node = .{ .none, asm_node.toOptional() },
+                });
+                try out.addDeclaration(decl_node);
+            }
+        }.build,
+        // B2: `asm_output` with `.arrow` token and `.none` type expression.
+        struct {
+            fn build(mem: Allocator, ctx: *AstContext) !void {
+                const out = ctx.emitter(mem);
+                const k_const = try out.token(.keyword_const, null);
+                _ = try out.token(.identifier, "val");
+                try out.syntax(.equal);
+                const k_asm = try out.token(.keyword_asm, null);
+                try out.syntax(.l_paren);
+                const tmpl = try out.token(.string_literal, "\"nop\"");
+                try out.syntax(.colon);
+                try out.syntax(.l_bracket);
+                const out_name = try out.token(.identifier, "out");
+                try out.syntax(.r_bracket);
+                _ = try out.token(.string_literal, "\"=r\"");
+                try out.syntax(.l_paren);
+                try out.syntax(.arrow);
+                const out_rp = try out.token(.r_paren, null);
+                const rparen = try out.token(.r_paren, null);
+                try out.syntax(.semicolon);
+                const tmpl_node = try out.addNode(.string_literal, tmpl, undefined);
+                const asm_out = try out.addNode(.asm_output, out_name, .{
+                    .opt_node_and_token = .{ .none, out_rp },
+                });
+                const start = try out.addExtra(&.{@backingInt(asm_out)});
+                const extra = try out.addExtraStruct(Ast.Node.Asm{
+                    .items_start = start,
+                    .items_end = @fromBackingInt(@backingInt(start) + 1),
+                    .clobbers = .none,
+                    .rparen = rparen,
+                });
+                const asm_node = try out.addNode(.@"asm", k_asm, .{
+                    .node_and_extra = .{ tmpl_node, extra },
+                });
+                const decl_node = try out.addNode(.simple_var_decl, k_const, .{
+                    .opt_node_and_opt_node = .{ .none, asm_node.toOptional() },
+                });
+                try out.addDeclaration(decl_node);
+            }
+        }.build,
+        // B2: `asm` with empty items and clobbers at token 0 (`firstToken < 3`).
+        struct {
+            fn build(mem: Allocator, ctx: *AstContext) !void {
+                const out = ctx.emitter(mem);
+                const clob_tok = try out.token(.identifier, "clob");
+                const k_const = try out.token(.keyword_const, null);
+                _ = try out.token(.identifier, "val");
+                try out.syntax(.equal);
+                const k_asm = try out.token(.keyword_asm, null);
+                try out.syntax(.l_paren);
+                const tmpl = try out.token(.string_literal, "\"nop\"");
+                const rparen = try out.token(.r_paren, null);
+                try out.syntax(.semicolon);
+                const clob_node = try out.addNode(.identifier, clob_tok, undefined);
+                const tmpl_node = try out.addNode(.string_literal, tmpl, undefined);
+                const extra = try out.addExtraStruct(Ast.Node.Asm{
+                    .items_start = @fromBackingInt(0),
+                    .items_end = @fromBackingInt(0),
+                    .clobbers = clob_node.toOptional(),
+                    .rparen = rparen,
+                });
+                const asm_node = try out.addNode(.@"asm", k_asm, .{
+                    .node_and_extra = .{ tmpl_node, extra },
+                });
+                const decl_node = try out.addNode(.simple_var_decl, k_const, .{
+                    .opt_node_and_opt_node = .{ .none, asm_node.toOptional() },
+                });
+                try out.addDeclaration(decl_node);
+            }
+        }.build,
+        // B2: empty `container_decl_arg` truncated at EOF.
+        struct {
+            fn build(mem: Allocator, ctx: *AstContext) !void {
+                const out = ctx.emitter(mem);
+                const k_const = try out.token(.keyword_const, null);
+                _ = try out.token(.identifier, "Tag");
+                try out.syntax(.equal);
+                const k_enum = try out.token(.keyword_enum, null);
+                try out.syntax(.l_paren);
+                const arg_tok = try out.token(.identifier, "u8");
+                const arg_node = try out.addNode(.identifier, arg_tok, undefined);
+                const extra = try out.addExtraStruct(Ast.Node.SubRange{
+                    .start = @fromBackingInt(0),
+                    .end = @fromBackingInt(0),
+                });
+                const cont = try out.addNode(.container_decl_arg, k_enum, .{
+                    .node_and_extra = .{ arg_node, extra },
+                });
+                const decl_node = try out.addNode(.simple_var_decl, k_const, .{
+                    .opt_node_and_opt_node = .{ .none, cont.toOptional() },
+                });
+                try out.addDeclaration(decl_node);
+            }
+        }.build,
+        // B2: non-empty `tagged_union_two` with main token at EOF.
+        struct {
+            fn build(mem: Allocator, ctx: *AstContext) !void {
+                const out = ctx.emitter(mem);
+                const k_const = try out.token(.keyword_const, null);
+                _ = try out.token(.identifier, "Tag");
+                try out.syntax(.equal);
+                const fld_tok = try out.token(.identifier, "arm");
+                const uni_tok = try out.token(.keyword_union, null);
+                const fld_node = try out.addNode(.container_field_init, fld_tok, .{
+                    .node_and_opt_node = .{ @fromBackingInt(2), .none },
+                });
+                _ = try out.addNode(.identifier, fld_tok, undefined);
+                const uni_node = try out.addNode(.tagged_union_two, uni_tok, .{
+                    .opt_node_and_opt_node = .{ fld_node.toOptional(), .none },
+                });
+                const decl_node = try out.addNode(.simple_var_decl, k_const, .{
+                    .opt_node_and_opt_node = .{ .none, uni_node.toOptional() },
+                });
+                try out.addDeclaration(decl_node);
+            }
+        }.build,
+        // B2: `while_simple` with condition ending at EOF.
+        struct {
+            fn build(mem: Allocator, ctx: *AstContext) !void {
+                const out = ctx.emitter(mem);
+                const k_const = try out.token(.keyword_const, null);
+                _ = try out.token(.identifier, "val");
+                try out.syntax(.equal);
+                const k_while = try out.token(.keyword_while, null);
+                try out.syntax(.l_paren);
+                const body_tok = try out.token(.identifier, "body");
+                const cond_tok = try out.token(.identifier, "cond");
+                const body_node = try out.addNode(.identifier, body_tok, undefined);
+                const cond_node = try out.addNode(.identifier, cond_tok, undefined);
+                const while_node = try out.addNode(.while_simple, k_while, .{
+                    .node_and_node = .{ cond_node, body_node },
+                });
+                const decl_node = try out.addNode(.simple_var_decl, k_const, .{
+                    .opt_node_and_opt_node = .{ .none, while_node.toOptional() },
+                });
+                try out.addDeclaration(decl_node);
+            }
+        }.build,
+        // B2: `for` with `has_else` and `then_expr` ending at EOF.
+        struct {
+            fn build(mem: Allocator, ctx: *AstContext) !void {
+                const out = ctx.emitter(mem);
+                const k_const = try out.token(.keyword_const, null);
+                _ = try out.token(.identifier, "val");
+                try out.syntax(.equal);
+                const k_for = try out.token(.keyword_for, null);
+                try out.syntax(.l_paren);
+                const inp_tok = try out.token(.identifier, "items");
+                try out.syntax(.r_paren);
+                try out.syntax(.pipe);
+                _ = try out.token(.identifier, "elem");
+                try out.syntax(.pipe);
+                const else_tok = try out.token(.identifier, "alt");
+                const then_tok = try out.token(.identifier, "body");
+                const inp_node = try out.addNode(.identifier, inp_tok, undefined);
+                const then_node = try out.addNode(.identifier, then_tok, undefined);
+                const else_node = try out.addNode(.identifier, else_tok, undefined);
+                const extra = try out.addExtra(&.{
+                    @backingInt(inp_node), @backingInt(then_node), @backingInt(else_node),
+                });
+                const for_node = try out.addNode(.@"for", k_for, .{
+                    .@"for" = .{ extra, .{ .inputs = 1, .has_else = true } },
+                });
+                const decl_node = try out.addNode(.simple_var_decl, k_const, .{
+                    .opt_node_and_opt_node = .{ .none, for_node.toOptional() },
+                });
+                try out.addDeclaration(decl_node);
+            }
+        }.build,
+        // B2: `switch_case_one` with `=>` arrow token at EOF.
+        struct {
+            fn build(mem: Allocator, ctx: *AstContext) !void {
+                const out = ctx.emitter(mem);
+                const k_const = try out.token(.keyword_const, null);
+                _ = try out.token(.identifier, "val");
+                try out.syntax(.equal);
+                const k_sw = try out.token(.keyword_switch, null);
+                try out.syntax(.l_paren);
+                const cond_tok = try out.token(.identifier, "tag");
+                try out.syntax(.r_paren);
+                try out.syntax(.l_brace);
+                const target_tok = try out.token(.number_literal, "1");
+                try out.syntax(.r_brace);
+                try out.syntax(.keyword_else);
+                const arrow_tok = try out.token(.equal_angle_bracket_right, null);
+                const cond_node = try out.addNode(.identifier, cond_tok, undefined);
+                const target_node = try out.addNode(.number_literal, target_tok, undefined);
+                const case_node = try out.addNode(.switch_case_one, arrow_tok, .{
+                    .opt_node_and_node = .{ .none, target_node },
+                });
+                const start = try out.addExtra(&.{@backingInt(case_node)});
+                const extra = try out.addExtraStruct(Ast.Node.SubRange{
+                    .start = start,
+                    .end = @fromBackingInt(@intCast(ctx.extra_data.items.len)),
+                });
+                const sw_node = try out.addNode(.@"switch", k_sw, .{
+                    .node_and_extra = .{ cond_node, extra },
+                });
+                const decl_node = try out.addNode(.simple_var_decl, k_const, .{
+                    .opt_node_and_opt_node = .{ .none, sw_node.toOptional() },
+                });
+                try out.addDeclaration(decl_node);
+            }
+        }.build,
+        // B2: `builtin_call_two` (`@ptrCast`) and `assign_destructure` (`=`) at EOF.
+        struct {
+            fn build(mem: Allocator, ctx: *AstContext) !void {
+                const out = ctx.emitter(mem);
+                const k_const = try out.token(.keyword_const, null);
+                _ = try out.token(.identifier, "val");
+                try out.syntax(.equal);
+                const arg_tok = try out.token(.identifier, "ptr");
+                const bi_tok = try out.token(.builtin, "@ptrCast");
+                const arg_node = try out.addNode(.identifier, arg_tok, undefined);
+                const call_node = try out.addNode(.builtin_call_two, bi_tok, .{
+                    .opt_node_and_opt_node = .{ arg_node.toOptional(), .none },
+                });
+                const decl_node = try out.addNode(.simple_var_decl, k_const, .{
+                    .opt_node_and_opt_node = .{ .none, call_node.toOptional() },
+                });
+                try out.addDeclaration(decl_node);
+            }
+        }.build,
+        struct {
+            fn build(mem: Allocator, ctx: *AstContext) !void {
+                const out = ctx.emitter(mem);
+                const k_const = try out.token(.keyword_const, null);
+                _ = try out.token(.identifier, "val");
+                try out.syntax(.equal);
+                const lhs_tok = try out.token(.identifier, "lhs");
+                const rhs_tok = try out.token(.identifier, "rhs");
+                const eq_tok = try out.token(.equal, null);
+                const lhs_node = try out.addNode(.identifier, lhs_tok, undefined);
+                const rhs_node = try out.addNode(.identifier, rhs_tok, undefined);
+                const extra = try out.addExtra(&.{ 1, @backingInt(lhs_node) });
+                const destr = try out.addNode(.assign_destructure, eq_tok, .{
+                    .extra_and_node = .{ extra, rhs_node },
+                });
+                const decl_node = try out.addNode(.simple_var_decl, k_const, .{
+                    .opt_node_and_opt_node = .{ .none, destr.toOptional() },
+                });
+                try out.addDeclaration(decl_node);
+            }
+        }.build,
+    };
+
+    for (cases) |build_case| {
+        var ctx = try AstContext.init(alloc);
+        defer ctx.deinit(alloc);
+        try build_case(alloc, &ctx);
+        try testing.expectError(error.InvalidAstInvariant, Val.validateAstInvariants(&ctx));
+    }
+}

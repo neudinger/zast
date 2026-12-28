@@ -107,9 +107,13 @@
 //! `ParameterCountMismatch` errors can leave partial output.
 //! Checked `AstContext.emitRoot` and `emitChecked` run preflight `Validation.validate`
 //! before mutating the context (leaving `state` and buffers untouched on preflight
-//! failure) and poison `state` to `.failed` on mid-emission failure. `finishOwned`
-//! and `finish` run zero-allocation `Validation.validateAstInvariants` before
-//! transferring buffers. `Field` supplies syntax without additional emitter checks.
+//! failure) and poison `state` to `.failed` on mid-emission failure. For pipelines
+//! accepting untrusted descriptor graphs or external text, pass
+//! `Validation.Options{ .opaque_policy = .reject, .strict_unicode = true }` via
+//! `emitRoot` so custom opaque emitters, raw invalid UTF-8, and Trojan-Source Bidi
+//! controls cannot bypass validation. `finishOwned` and `finish` run zero-allocation
+//! `Validation.validateAstInvariants` before transferring buffers. `Field` supplies
+//! syntax without additional emitter checks.
 //!
 //! Input formats such as JSON belong to the calling application. These
 //! components accept Zig descriptions independently of how they were obtained.
@@ -126,8 +130,9 @@ pub const Field = @import("Field.zig");
 /// Named `const`/`var` declarations (`export`/`extern`/`threadlocal`/clauses),
 /// `Kind`, `Visibility`, `Target`, `Declaration.Local`, and `Declaration.Test`.
 pub const Declaration = @import("Declaration.zig");
-/// Statement lists for function bodies and nested scopes; exposes 9-variant
-/// `Block.Statement`, `Block.Jump`, `Block.Assignment`, and `Block.CompoundAssignOperator`.
+/// Statement lists for function bodies and nested scopes; exposes `Block.Statement`
+/// (including inline `//` `.comment` lines), `Block.Jump`, `Block.Assignment`, and
+/// `Block.CompoundAssignOperator`.
 pub const Block = @import("Block.zig");
 /// Control-flow descriptors for `if`, `for`, `while`, `switch`, and value expressions.
 pub const ControlFlow = @import("ControlFlow.zig");

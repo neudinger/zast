@@ -198,10 +198,10 @@ pub fn string(allocator: Allocator, raw_bytes: []const u8) Allocator.Error!Expre
 ///
 /// ### Errors
 ///
-/// Returns `error.InvalidLiteral` when `codepoint > 0x10ffff` (outside Unicode codepoint
-/// range accepted by Zig `0.17.0`), or `error.OutOfMemory`.
+/// Returns `error.InvalidLiteral` when `codepoint` is not a valid Unicode scalar value
+/// (`codepoint > 0x10ffff` or UTF-16 lone surrogate `0xd800..0xdfff`), or `error.OutOfMemory`.
 pub fn char(allocator: Allocator, codepoint: u21) LitError!Expression {
-    if (codepoint > 0x10ffff) return error.InvalidLiteral;
+    if (!std.unicode.utf8ValidCodepoint(codepoint)) return error.InvalidLiteral;
     const fmt = std.zig.fmtChar(codepoint);
     return .{ .char_literal = try std.fmt.allocPrint(allocator, "'{f}'", .{fmt}) };
 }

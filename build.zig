@@ -23,13 +23,13 @@ const doc_files = [_][]const u8{
 };
 
 const simple_example_slugs = [_][]const u8{
-    "declarations",             "comments",              "struct",             "enum",
-    "union",                    "function",              "function-types",     "blocks",
-    "rich-functions",           "initializers",          "type-composition",   "calls",
-    "compound-types",           "checked-lifecycle",     "operators",          "access",
-    "control-flow",             "generics",              "function-modifiers", "builder",
-    "identifiers-and-literals", "extended-control-flow", "switch-and-labels",  "validation",
-    "doc-comments-and-tests",   "qualifiers-and-abi",
+    "declarations",   "comments",                 "struct",                "enum",
+    "union",          "function",                 "function-types",        "blocks",
+    "rich-functions", "initializers",             "type-composition",      "calls",
+    "compound-types", "checked-lifecycle",        "operators",             "access",
+    "control-flow",   "generics",                 "function-modifiers",    "builder",
+    "file-builder",   "identifiers-and-literals", "extended-control-flow", "switch-and-labels",
+    "validation",     "doc-comments-and-tests",   "qualifiers-and-abi",
 };
 
 const ExampleOpts = struct {

@@ -72,6 +72,7 @@
 const std = @import("std");
 const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
+const token_check = @import("token_check.zig");
 const AstContext = @import("AstContext.zig");
 const Block = @import("Block.zig");
 const Container = @import("Container.zig");
@@ -313,11 +314,16 @@ pub const Code = Diagnostics.Code;
 
 /// Policy governing opaque custom descriptors (`Expression.fromType` and custom
 /// root emitters) whose internal structure cannot be inspected by `Validation`.
+///
+/// Set `Options.opaque_policy = .reject` in pipelines that accept untrusted or
+/// externally supplied descriptor graphs so opaque custom emitters cannot bypass
+/// preflight graph and spelling validation.
 pub const OpaquePolicy = enum {
     /// Permit opaque descriptors as unchecked leaves and count them in
     /// `Report.opaque_nodes_seen` without falsely claiming internal validation.
     allow_trusted,
     /// Reject any opaque descriptor with `error.OpaqueDescriptorUnchecked`.
+    /// Recommended for untrusted-input pipelines.
     reject,
 };
 
@@ -336,8 +342,15 @@ pub const Options = struct {
     max_emitted_bytes: usize = 64 * 1024 * 1024,
     /// Validate identifier, builtin, literal, and capture spellings when `true`.
     validate_token_spellings: bool = true,
+    /// When `true`, additionally reject raw non-UTF-8 byte sequences and Unicode
+    /// bidirectional control characters (`U+061C`, `U+200E`, `U+200F`,
+    /// `U+202A..U+202E`, `U+2066..U+2069`, Trojan Source) across validated names,
+    /// literals, multiline strings, doc comments, `extern` library names, `test`
+    /// names, and inline block comments.
+    strict_unicode: bool = false,
     /// How opaque custom descriptors (`Expression.fromType` and custom root
-    /// emitters) are treated during preflight validation.
+    /// emitters) are treated during preflight validation. Defaults to
+    /// `.allow_trusted`; set `.reject` when validating untrusted inputs.
     opaque_policy: OpaquePolicy = .allow_trusted,
 };
 
@@ -461,18 +474,30 @@ pub const AstInvariants = struct {
         destructure,
     };
 
+    const SlotKind = enum { expr, statement, member, asm_item };
+    const NodeCategory = enum { expr, var_decl, member_only, asm_item };
+
     const NodeMeta = struct {
         base: NodeTag,
         layout: ?DataField = null,
         main_tok: ?TokenTag = null,
         prev_tok: ?TokenTag = null,
         first_kind: FirstKind = .main,
+        category: NodeCategory = .expr,
         is_member: bool = false,
-        member_only: bool = false,
         is_container: bool = false,
         nonempty_subrange: bool = false,
         nonempty_two: bool = false,
         nonempty_one: bool = false,
+
+        fn allows(self: NodeMeta, slot: SlotKind) bool {
+            return switch (slot) {
+                .member => self.is_member,
+                .asm_item => self.category == .asm_item,
+                .statement => self.category == .expr or self.category == .var_decl,
+                .expr => self.category == .expr,
+            };
+        }
     };
 
     /// Verify structural AST buffer invariants on an unfinalized `AstContext`.
@@ -520,7 +545,7 @@ pub const AstInvariants = struct {
             @memset(seen[0..words], 0);
             bounds.window_base = window_base;
             bounds.parent_index = 0;
-            bounds.expect_member = true;
+            bounds.slot_kind = .member;
             try bounds.nodeWords(context.declarations.items);
             for (1..node_count) |node_index| {
                 bounds.parent_index = node_index;
@@ -604,6 +629,7 @@ pub const AstInvariants = struct {
             .@"if", .if_simple => .keyword_if,
             .@"while", .while_simple, .while_cont => .keyword_while,
             .@"for", .for_simple => .keyword_for,
+            .@"asm", .asm_simple => .keyword_asm,
             .error_value, .error_set_decl => .keyword_error,
             .array_type, .array_type_sentinel => .l_bracket,
             .fn_decl, .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => .keyword_fn,
@@ -661,9 +687,16 @@ pub const AstInvariants = struct {
             };
             const first_kind = baseFirstKind(base, layout);
             const is_container = first_kind == .container_prefix;
-            const member_only = tag == .fn_decl or tag == .test_decl or first_kind == .field_prefix;
-            const is_member = member_only or first_kind == .fn_prefix or
-                first_kind == .var_prefix or tag == .@"comptime";
+            const category: NodeCategory = if (tag == .asm_output or tag == .asm_input)
+                .asm_item
+            else if (tag == .fn_decl or tag == .test_decl or first_kind == .field_prefix)
+                .member_only
+            else if (first_kind == .var_prefix)
+                .var_decl
+            else
+                .expr;
+            const is_member = category == .member_only or category == .var_decl or
+                first_kind == .fn_prefix or tag == .@"comptime";
             const nonempty_subrange = layout == .extra_range or switch (tag) {
                 .call, .call_comma, .array_init, .array_init_comma => true,
                 .struct_init, .struct_init_comma, .container_decl_arg_trailing => true,
@@ -681,8 +714,8 @@ pub const AstInvariants = struct {
                 else
                     .period,
                 .first_kind = first_kind,
+                .category = category,
                 .is_member = is_member,
-                .member_only = member_only,
                 .is_container = is_container,
                 .nonempty_subrange = nonempty_subrange,
                 .nonempty_two = layout == .opt_node_and_opt_node and tag != base,
@@ -721,17 +754,15 @@ pub const AstInvariants = struct {
         window_base: usize = 0,
         parent_index: usize = 0,
         total_refs: usize = 0,
-        expect_member: bool = false,
+        slot_kind: SlotKind = .expr,
         require_nonempty_range: bool = false,
 
         fn nodeWord(self: *AstBounds, word: u32) ContextError!void {
             if (word == 0 or word >= self.node_tags.len or word == self.parent_index)
                 return error.InvalidAstInvariant;
             if (self.window_base == 0) {
-                const child_meta = node_meta.get(self.node_tags[word]);
-                if (self.expect_member) {
-                    if (!child_meta.is_member) return error.InvalidAstInvariant;
-                } else if (child_meta.member_only) return error.InvalidAstInvariant;
+                if (!node_meta.get(self.node_tags[word]).allows(self.slot_kind))
+                    return error.InvalidAstInvariant;
                 self.total_refs += 1;
                 if (self.total_refs >= self.node_tags.len) return error.InvalidAstInvariant;
             }
@@ -786,6 +817,9 @@ pub const AstInvariants = struct {
                 if (FieldType == ExtraIdx) {
                     comptime std.debug.assert(offset + 1 < field_types.len and
                         field_types[offset + 1] == ExtraIdx);
+                    const prev_slot = self.slot_kind;
+                    if (Extra == Ast.Node.Asm) self.slot_kind = .asm_item;
+                    defer self.slot_kind = prev_slot;
                     try self.subRange(.{
                         .start = @fromBackingInt(words[offset]),
                         .end = @fromBackingInt(words[offset + 1]),
@@ -809,6 +843,9 @@ pub const AstInvariants = struct {
                     const start: usize = @backingInt(idx);
                     const count_word = (try self.extraSlice(start, 1))[0];
                     if (count_word == 0) return error.InvalidAstInvariant;
+                    const prev_slot = self.slot_kind;
+                    self.slot_kind = .statement;
+                    defer self.slot_kind = prev_slot;
                     try self.nodeWords(try self.extraSlice(start + 1, count_word));
                 },
                 inline else => |active| {
@@ -824,7 +861,12 @@ pub const AstInvariants = struct {
             if (tag == .root) return error.InvalidAstInvariant;
             const meta = node_meta.get(tag);
             const field = meta.layout orelse return;
-            self.expect_member = meta.is_container and field != .node_and_extra;
+            self.slot_kind = if (meta.is_container and field != .node_and_extra)
+                .member
+            else if (meta.first_kind == .block_prefix)
+                .statement
+            else
+                .expr;
             self.require_nonempty_range = meta.nonempty_subrange;
             switch (field) {
                 .token_and_token => {
@@ -836,6 +878,21 @@ pub const AstInvariants = struct {
                     const first, const second = data.opt_node_and_opt_node;
                     if (meta.nonempty_two and first == .none and second == .none)
                         return error.InvalidAstInvariant;
+                    if (tag == .fn_proto_simple and second == .none)
+                        return error.InvalidAstInvariant;
+                    if (self.window_base == 0 and first == .none and second == .none and
+                        (tag == .container_decl_two or tag == .tagged_union_two))
+                    {
+                        const base_tok = self.main_tokens[self.parent_index];
+                        const min_off: usize = if (tag == .tagged_union_two) 5 else 2;
+                        if (self.token_tags.len - base_tok <= min_off)
+                            return error.InvalidAstInvariant;
+                        var end_tok: usize = base_tok + min_off;
+                        while (end_tok < self.token_tags.len and
+                            self.token_tags[end_tok] == .container_doc_comment) : (end_tok += 1)
+                        {}
+                        if (end_tok >= self.token_tags.len) return error.InvalidAstInvariant;
+                    }
                     try self.validateField(data.opt_node_and_opt_node);
                 },
                 .node_and_opt_node => {
@@ -846,9 +903,14 @@ pub const AstInvariants = struct {
                 inline .extra_and_opt_node, .extra_and_node, .node_and_extra => |active| {
                     const pair = @field(data, @tagName(active));
                     const extra_slot = comptime @intFromBool(active == .node_and_extra);
-                    self.expect_member = meta.is_container and active == .node_and_extra;
+                    if (active == .extra_and_opt_node and meta.first_kind == .fn_prefix and
+                        pair[1] == .none) return error.InvalidAstInvariant;
+                    self.slot_kind = if (meta.is_container and active == .node_and_extra)
+                        .member
+                    else
+                        .expr;
                     try self.validateExtra(tag, pair[extra_slot]);
-                    self.expect_member = false;
+                    self.slot_kind = .expr;
                     self.require_nonempty_range = false;
                     try self.validateField(pair[1 - extra_slot]);
                 },
@@ -928,7 +990,7 @@ pub const AstInvariants = struct {
                             res -= 2;
                         break :loop_blk res;
                     },
-                    .switch_case => sw_blk: {
+                    .switch_case => case_blk: {
                         const is_inl = tag == .switch_case_inline_one or tag == .switch_case_inline;
                         if (self.switchCaseFirstValue(meta.base, data)) |val_node| {
                             minus += @intFromBool(is_inl);
@@ -937,7 +999,7 @@ pub const AstInvariants = struct {
                         }
                         const sub: u32 = 1 + @as(u32, @intFromBool(is_inl));
                         if (tok < sub) return error.InvalidAstInvariant;
-                        break :sw_blk tok - sub;
+                        break :case_blk tok - sub;
                     },
                 };
                 if (resolved < minus) return error.InvalidAstInvariant;
@@ -1019,12 +1081,31 @@ pub const AstInvariants = struct {
             };
             if (sentinel == .none) {
                 const qual_start = tok + prefix_len;
-                if (qual_start <= first_clause) for (self.token_tags[qual_start..first_clause]) |qt|
-                    switch (qt) {
+                if (qual_start <= first_clause)
+                    for (self.token_tags[qual_start..first_clause]) |qual_tag| switch (qual_tag) {
                         .keyword_allowzero, .keyword_const, .keyword_volatile => {},
                         else => return error.InvalidAstInvariant,
                     };
             }
+        }
+
+        fn checkCapturePipe(
+            self: *const AstBounds,
+            start: usize,
+            allow_two: bool,
+        ) ContextError!void {
+            const tok_len = self.token_tags.len;
+            var ident_tok = start;
+            if (allow_two and ident_tok < tok_len and self.token_tags[ident_tok] == .asterisk)
+                ident_tok += 1;
+            if (ident_tok + 1 >= tok_len or self.token_tags[ident_tok] != .identifier)
+                return error.InvalidAstInvariant;
+            if (allow_two and self.token_tags[ident_tok + 1] == .comma) {
+                ident_tok += 2;
+                if (ident_tok + 1 >= tok_len or self.token_tags[ident_tok] != .identifier)
+                    return error.InvalidAstInvariant;
+            }
+            if (self.token_tags[ident_tok + 1] != .pipe) return error.InvalidAstInvariant;
         }
 
         fn checkNodeSemantics(
@@ -1037,6 +1118,7 @@ pub const AstInvariants = struct {
             const meta = node_meta.get(tag);
             const tok_tag = self.token_tags[tok];
             const tok_len = self.token_tags.len;
+            if (self.view.lastToken(node) >= tok_len) return error.InvalidAstInvariant;
             if (meta.main_tok) |want| if (tok_tag != want) return error.InvalidAstInvariant;
             if (meta.prev_tok) |want| if (!self.view.isTokenPrecededByTags(tok, &.{want}))
                 return error.InvalidAstInvariant;
@@ -1044,29 +1126,124 @@ pub const AstInvariants = struct {
                 if (tok_tag != .keyword_struct and tok_tag != .keyword_enum and
                     tok_tag != .keyword_union and tok_tag != .keyword_opaque)
                     return error.InvalidAstInvariant;
-                if (tag == .container_decl_two or tag == .tagged_union_two) {
-                    const first, const second = data.opt_node_and_opt_node;
-                    const min_end: usize = if (tag == .tagged_union_two) 5 else 2;
-                    if (first == .none and second == .none and tok + min_end >= tok_len)
-                        return error.InvalidAstInvariant;
-                }
+                var member_buf: [2]Ast.Node.Index = undefined;
+                const decl = self.view.fullContainerDecl(&member_buf, node).?;
+                const lbrace: usize = if (decl.ast.enum_token) |enum_tok|
+                    if (decl.ast.arg.unwrap()) |arg| tagged_blk: {
+                        if (@as(usize, enum_tok) + 1 >= tok_len) return error.InvalidAstInvariant;
+                        break :tagged_blk @as(usize, self.view.lastToken(arg)) + 3;
+                    } else @as(usize, enum_tok) + 2
+                else if (decl.ast.arg.unwrap()) |arg| arg_blk: {
+                    if (@as(usize, tok) + 1 >= tok_len) return error.InvalidAstInvariant;
+                    break :arg_blk @as(usize, self.view.lastToken(arg)) + 2;
+                } else @as(usize, tok) + 1;
+                if (lbrace >= self.view.lastToken(node)) return error.InvalidAstInvariant;
                 return;
             }
             switch (meta.base) {
-                .@"switch" => if (tok_tag != .keyword_switch and tok_tag != .identifier)
+                .@"switch" => {
+                    const switch_tok: usize = if (tok_tag == .identifier)
+                        @as(usize, tok) + 2
+                    else if (tok_tag == .keyword_switch)
+                        tok
+                    else
+                        return error.InvalidAstInvariant;
+                    if (switch_tok + 1 >= tok_len or
+                        self.token_tags[switch_tok] != .keyword_switch or
+                        @as(usize, self.view.lastToken(data.node_and_extra[0])) + 2 >= tok_len)
+                        return error.InvalidAstInvariant;
+                },
+                .error_value => if (tok + 2 >= tok_len) return error.InvalidAstInvariant,
+                .asm_output => {
+                    if (tok_tag != .identifier or @as(usize, tok) + 4 >= tok_len)
+                        return error.InvalidAstInvariant;
+                    if (self.token_tags[tok + 4] == .arrow) {
+                        if (data.opt_node_and_token[0] == .none) return error.InvalidAstInvariant;
+                    } else if (@as(usize, tok) + 5 >= tok_len or
+                        self.token_tags[tok + 4] != .identifier)
+                    {
+                        return error.InvalidAstInvariant;
+                    }
+                },
+                .asm_input => if (tok_tag != .identifier or @as(usize, tok) + 3 >= tok_len)
                     return error.InvalidAstInvariant,
-                .error_value, .asm_output, .asm_input => if (tok + 2 >= tok_len)
-                    return error.InvalidAstInvariant,
+                .asm_simple => {
+                    if (@as(usize, tok) + 1 >= tok_len) return error.InvalidAstInvariant;
+                    if (self.token_tags[tok + 1] == .keyword_volatile and
+                        @as(usize, tok) + 2 >= tok_len) return error.InvalidAstInvariant;
+                    if (@as(usize, self.view.lastToken(data.node_and_token[0])) + 1 !=
+                        data.node_and_token[1]) return error.InvalidAstInvariant;
+                },
+                .@"asm" => {
+                    if (@as(usize, tok) + 1 >= tok_len) return error.InvalidAstInvariant;
+                    if (self.token_tags[tok + 1] == .keyword_volatile and
+                        @as(usize, tok) + 2 >= tok_len) return error.InvalidAstInvariant;
+                    const asm_node = self.view.asmFull(node);
+                    for (asm_node.inputs) |item|
+                        if (self.node_tags[@backingInt(item)] != .asm_input)
+                            return error.InvalidAstInvariant;
+                    const rparen: usize = asm_node.ast.rparen;
+                    const colon_first: usize =
+                        @as(usize, self.view.lastToken(asm_node.ast.template)) + 1;
+                    if (asm_node.ast.items.len == 0) {
+                        if (asm_node.ast.clobbers.unwrap()) |clobbers| {
+                            try self.expectMinTok(clobbers, 3);
+                        } else if (colon_first != rparen) {
+                            if (colon_first + 1 >= tok_len) return error.InvalidAstInvariant;
+                            if (colon_first + 1 != rparen and colon_first + 2 >= tok_len)
+                                return error.InvalidAstInvariant;
+                        }
+                    } else {
+                        if (colon_first >= tok_len or colon_first == rparen)
+                            return error.InvalidAstInvariant;
+                        const colon_second: usize = if (asm_node.outputs.len != 0) out_blk: {
+                            for (asm_node.outputs[1..]) |item| try self.expectMinTok(item, 1);
+                            const last_out = asm_node.outputs[asm_node.outputs.len - 1];
+                            const after_out: usize =
+                                @as(usize, self.view.lastToken(last_out)) + 1;
+                            if (after_out >= tok_len) return error.InvalidAstInvariant;
+                            break :out_blk after_out +
+                                @intFromBool(self.token_tags[after_out] == .comma);
+                        } else colon_first + 1;
+                        if (colon_second >= tok_len) return error.InvalidAstInvariant;
+                        if (asm_node.inputs.len != 0) {
+                            if (colon_second == rparen) return error.InvalidAstInvariant;
+                            for (asm_node.inputs[1..]) |item| try self.expectMinTok(item, 1);
+                        } else if (colon_second != rparen and colon_second + 1 >= tok_len) {
+                            return error.InvalidAstInvariant;
+                        }
+                        if (asm_node.ast.clobbers.unwrap()) |clobbers| {
+                            if (colon_second == rparen) return error.InvalidAstInvariant;
+                            try self.expectMinTok(clobbers, 1);
+                        }
+                    }
+                },
                 .error_set_decl => {
                     const lbrace, const rbrace = data.token_and_token;
                     if (lbrace >= rbrace or self.token_tags[lbrace] != .l_brace or
                         self.token_tags[rbrace] != .r_brace) return error.InvalidAstInvariant;
+                    if (lbrace + 2 == rbrace) {
+                        if (self.token_tags[lbrace + 1] != .identifier)
+                            return error.InvalidAstInvariant;
+                    } else for (lbrace + 1..rbrace) |idx| switch (self.token_tags[idx]) {
+                        .identifier, .doc_comment => {},
+                        .comma => if (idx == lbrace + 1 or
+                            self.token_tags[idx - 1] != .identifier)
+                            return error.InvalidAstInvariant,
+                        else => return error.InvalidAstInvariant,
+                    };
                 },
                 .anyframe_type => if (tok + 1 >= tok_len) return error.InvalidAstInvariant,
-                .builtin_call_two => if (tag == .builtin_call_two and
-                    data.opt_node_and_opt_node[0] == .none and
-                    data.opt_node_and_opt_node[1] == .none and tok + 2 >= tok_len)
-                    return error.InvalidAstInvariant,
+                .builtin_call_two, .builtin_call => {
+                    if (tok_tag != .builtin or @as(usize, tok) + 2 >= tok_len)
+                        return error.InvalidAstInvariant;
+                    var next_tok: usize = @as(usize, tok) + 2;
+                    while (next_tok < tok_len and
+                        self.token_tags[next_tok] == .builtin) : (next_tok += 2)
+                    {
+                        if (next_tok + 2 >= tok_len) return error.InvalidAstInvariant;
+                    }
+                },
                 .array_init_dot_two, .struct_init_dot_two => {
                     const first, const second = data.opt_node_and_opt_node;
                     if (first == .none and second == .none and tok + 1 >= tok_len)
@@ -1116,6 +1293,7 @@ pub const AstInvariants = struct {
                         self.token_tags[lbl - 1] != .colon) return error.InvalidAstInvariant;
                 },
                 .assign_destructure => {
+                    if (@as(usize, tok) + 1 >= tok_len) return error.InvalidAstInvariant;
                     const first_var = self.extra[@backingInt(data.extra_and_node[0]) + 1];
                     if (node_meta.get(self.node_tags[first_var]).first_kind != .var_prefix)
                         try self.expectMinTok(@as(Ast.Node.Index, @fromBackingInt(first_var)), 1);
@@ -1154,15 +1332,14 @@ pub const AstInvariants = struct {
                     if (node_meta.get(proto_tag).first_kind != .fn_prefix or proto_tag == .fn_decl)
                         return error.InvalidAstInvariant;
                 },
-                inline .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => |active| {
+                .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
                     if (tok + 1 >= tok_len) return error.InvalidAstInvariant;
                     const lparen = tok + 1 + @intFromBool(self.token_tags[tok + 1] == .identifier);
                     if (lparen >= tok_len or self.token_tags[lparen] != .l_paren)
                         return error.InvalidAstInvariant;
-                    const ret = (if (active == .fn_proto_simple)
-                        data.opt_node_and_opt_node[1]
-                    else
-                        data.extra_and_opt_node[1]).unwrap() orelse
+                    var param_buf: [1]Ast.Node.Index = undefined;
+                    const proto = self.view.fullFnProto(&param_buf, node).?;
+                    const ret = proto.ast.return_type.unwrap() orelse
                         return error.InvalidAstInvariant;
                     const ret_first = try self.safeFirstToken(@backingInt(ret));
                     if (ret_first == 0) return error.InvalidAstInvariant;
@@ -1170,23 +1347,89 @@ pub const AstInvariants = struct {
                     const is_bang = self.token_tags[maybe_bang] == .bang;
                     if (is_bang and maybe_bang == 0) return error.InvalidAstInvariant;
                     var rparen = maybe_bang - @intFromBool(is_bang);
-                    if (active == .fn_proto_one or active == .fn_proto) {
-                        const Extra = if (active == .fn_proto_one)
-                            Ast.Node.FnProtoOne
-                        else
-                            Ast.Node.FnProto;
-                        const extra = self.view.extraData(data.extra_and_opt_node[0], Extra);
-                        inline for (.{
-                            extra.align_expr,   extra.addrspace_expr,
-                            extra.section_expr, extra.callconv_expr,
-                        }) |clause| if (clause.unwrap()) |clause_node| {
-                            const clause_first = try self.safeFirstToken(@backingInt(clause_node));
-                            if (clause_first < 3) return error.InvalidAstInvariant;
-                            rparen = @min(rparen, clause_first - 3);
-                        };
-                    }
+                    inline for (.{
+                        proto.ast.align_expr,   proto.ast.addrspace_expr,
+                        proto.ast.section_expr, proto.ast.callconv_expr,
+                    }) |clause| if (clause.unwrap()) |clause_node| {
+                        const clause_first = try self.safeFirstToken(@backingInt(clause_node));
+                        if (clause_first < 3 or
+                            @as(usize, self.view.lastToken(clause_node)) + 1 >= tok_len)
+                            return error.InvalidAstInvariant;
+                        rparen = @min(rparen, clause_first - 3);
+                    };
                     if (rparen <= lparen or self.token_tags[rparen] != .r_paren)
                         return error.InvalidAstInvariant;
+                    var param_index: usize = 0;
+                    var cur: usize = lparen;
+                    while (true) {
+                        cur += 1;
+                        if (cur >= rparen) {
+                            if (cur == rparen) break;
+                            return error.InvalidAstInvariant;
+                        }
+                        switch (self.token_tags[cur]) {
+                            .doc_comment, .comma, .keyword_anytype => continue,
+                            .ellipsis3 => break,
+                            .keyword_noalias, .keyword_comptime => {
+                                cur += 1;
+                                if (cur >= rparen) return error.InvalidAstInvariant;
+                            },
+                            else => {},
+                        }
+                        if (self.token_tags[cur] == .identifier and cur + 1 < rparen and
+                            self.token_tags[cur + 1] == .colon)
+                        {
+                            cur += 2;
+                            if (cur >= rparen) return error.InvalidAstInvariant;
+                        }
+                        if (self.token_tags[cur] == .keyword_anytype) continue;
+                        if (param_index >= proto.ast.params.len) return error.InvalidAstInvariant;
+                        const param = proto.ast.params[param_index];
+                        param_index += 1;
+                        const param_first = try self.safeFirstToken(@backingInt(param));
+                        const param_last = self.view.lastToken(param);
+                        if (param_first != cur or param_last < param_first or param_last >= rparen)
+                            return error.InvalidAstInvariant;
+                        cur = param_last;
+                    }
+                    if (param_index != proto.ast.params.len) return error.InvalidAstInvariant;
+                },
+                .for_simple, .@"for" => {
+                    if (tok + 1 >= tok_len or self.token_tags[tok + 1] != .l_paren)
+                        return error.InvalidAstInvariant;
+                    const last_input: Ast.Node.Index = if (tag == .for_simple)
+                        data.node_and_node[0]
+                    else
+                        @fromBackingInt(self.extra[
+                            @backingInt(data.@"for"[0]) +
+                                data.@"for"[1].inputs - 1
+                        ]);
+                    const last_cond = self.view.lastToken(last_input);
+                    if (last_cond >= tok_len or tok_len - last_cond <= 3)
+                        return error.InvalidAstInvariant;
+                    const payload_tok = last_cond + 3 +
+                        @intFromBool(self.token_tags[last_cond + 1] == .comma);
+                    if (payload_tok >= tok_len or self.token_tags[payload_tok - 1] != .pipe)
+                        return error.InvalidAstInvariant;
+                    var cur = payload_tok;
+                    while (true) {
+                        if (cur >= tok_len) return error.InvalidAstInvariant;
+                        if (self.token_tags[cur] == .asterisk) cur += 1;
+                        if (cur + 1 >= tok_len or self.token_tags[cur] != .identifier)
+                            return error.InvalidAstInvariant;
+                        cur += 1;
+                        if (self.token_tags[cur] == .comma) cur += 1;
+                        if (cur >= tok_len) return error.InvalidAstInvariant;
+                        if (self.token_tags[cur] == .pipe) break;
+                    }
+                    if (tag == .@"for" and data.@"for"[1].has_else) {
+                        const then_node: Ast.Node.Index = @fromBackingInt(self.extra[
+                            @backingInt(data.@"for"[0]) +
+                                data.@"for"[1].inputs
+                        ]);
+                        if (@as(usize, self.view.lastToken(then_node)) + 1 >= tok_len)
+                            return error.InvalidAstInvariant;
+                    }
                 },
                 .test_decl => if (data.opt_token_and_node[0].unwrap()) |name_tok| {
                     const name_tag = self.token_tags[name_tok];
@@ -1203,10 +1446,69 @@ pub const AstInvariants = struct {
                     try self.expectMinTok(var_decl.ast.section_node, 2);
                     try self.expectMinTok(var_decl.ast.init_node, 1);
                 },
-                inline .while_cont, .@"while" => |active| {
-                    const Extra = if (active == .while_cont) Ast.Node.WhileCont else Ast.Node.While;
-                    const extra = self.view.extraData(data.node_and_extra[1], Extra);
-                    try self.expectMinTok(extra.cont_expr, 2);
+                .if_simple, .@"if", .while_simple, .while_cont, .@"while" => {
+                    if (@as(usize, tok) + 1 >= tok_len) return error.InvalidAstInvariant;
+                    const cond_node, const then_node, const cont_opt, const has_else =
+                        switch (meta.base) {
+                            .if_simple, .while_simple => .{
+                                data.node_and_node[0],
+                                data.node_and_node[1],
+                                Ast.Node.OptionalIndex.none,
+                                false,
+                            },
+                            .@"if" => branch_blk: {
+                                const extra = self.view.extraData(
+                                    data.node_and_extra[1],
+                                    Ast.Node.If,
+                                );
+                                break :branch_blk .{
+                                    data.node_and_extra[0],
+                                    extra.then_expr,
+                                    Ast.Node.OptionalIndex.none,
+                                    true,
+                                };
+                            },
+                            .while_cont => cont_blk: {
+                                const extra = self.view.extraData(
+                                    data.node_and_extra[1],
+                                    Ast.Node.WhileCont,
+                                );
+                                break :cont_blk .{
+                                    data.node_and_extra[0],
+                                    extra.then_expr,
+                                    extra.cont_expr.toOptional(),
+                                    false,
+                                };
+                            },
+                            .@"while" => while_blk: {
+                                const extra = self.view.extraData(
+                                    data.node_and_extra[1],
+                                    Ast.Node.While,
+                                );
+                                break :while_blk .{
+                                    data.node_and_extra[0],
+                                    extra.then_expr,
+                                    extra.cont_expr,
+                                    true,
+                                };
+                            },
+                            else => unreachable,
+                        };
+                    const cond_last: usize = self.view.lastToken(cond_node);
+                    if (cond_last + 2 >= tok_len) return error.InvalidAstInvariant;
+                    if (self.token_tags[cond_last + 2] == .pipe)
+                        try self.checkCapturePipe(cond_last + 3, true);
+                    if (cont_opt.unwrap()) |cont_node| {
+                        try self.expectMinTok(cont_node, 2);
+                        if (@as(usize, self.view.lastToken(cont_node)) + 1 >= tok_len)
+                            return error.InvalidAstInvariant;
+                    }
+                    if (has_else) {
+                        const else_tok: usize = @as(usize, self.view.lastToken(then_node)) + 1;
+                        if (else_tok + 1 >= tok_len) return error.InvalidAstInvariant;
+                        if (self.token_tags[else_tok + 1] == .pipe)
+                            try self.checkCapturePipe(else_tok + 2, false);
+                    }
                 },
                 .container_field_init => try self.expectMinTok(data.node_and_opt_node[1], 1),
                 .container_field_align => try self.expectMinTok(data.node_and_node[1], 2),
@@ -1226,18 +1528,9 @@ pub const AstInvariants = struct {
                             return error.InvalidAstInvariant;
                     } else if (tok < 1 + @as(u32, @intFromBool(is_inl)))
                         return error.InvalidAstInvariant;
-                    if (tok + 1 < tok_len and self.token_tags[tok + 1] == .pipe) {
-                        var id_tok = tok + 2;
-                        if (id_tok < tok_len and self.token_tags[id_tok] == .asterisk) id_tok += 1;
-                        if (id_tok + 1 >= tok_len or self.token_tags[id_tok] != .identifier)
-                            return error.InvalidAstInvariant;
-                        if (self.token_tags[id_tok + 1] == .comma) {
-                            id_tok += 2;
-                            if (id_tok + 1 >= tok_len or self.token_tags[id_tok] != .identifier)
-                                return error.InvalidAstInvariant;
-                        }
-                        if (self.token_tags[id_tok + 1] != .pipe) return error.InvalidAstInvariant;
-                    }
+                    if (@as(usize, tok) + 1 >= tok_len) return error.InvalidAstInvariant;
+                    if (self.token_tags[tok + 1] == .pipe)
+                        try self.checkCapturePipe(@as(usize, tok) + 2, true);
                 },
                 else => {},
             }
@@ -1384,6 +1677,17 @@ const Validator = struct {
         slot.* = metrics;
     }
 
+    fn checkUnicode(
+        self: *Self,
+        segs: []const Segment,
+        text: []const u8,
+        err: errors.Error,
+        code: ?Code,
+    ) CheckError!void {
+        if (self.options.strict_unicode and !token_check.isSafeUnicode(text))
+            return self.failWithCode(segs, err, code);
+    }
+
     fn checkName(
         self: *Self,
         metrics: ?*Metrics,
@@ -1394,10 +1698,11 @@ const Validator = struct {
         const spelling = maybe orelse return;
         try self.addBytes(metrics, spelling.len);
         if (!self.options.validate_token_spellings) return;
-        check.validateNameRole(role, spelling) catch |err| {
-            const code: Code = if (role == .capture) .invalid_capture else .invalid_identifier;
-            return self.failWithCode(if (seg) |item| &.{item} else &.{}, err, code);
-        };
+        const segs: []const Segment = if (seg) |item| &.{item} else &.{};
+        const code: Code = if (role == .capture) .invalid_capture else .invalid_identifier;
+        check.validateNameRole(role, spelling) catch |err|
+            return self.failWithCode(segs, err, code);
+        try self.checkUnicode(segs, spelling, error.InvalidIdentifier, code);
     }
 
     fn checkCapture(
@@ -1434,7 +1739,7 @@ const Validator = struct {
         return check.namedOrIndexed(plural[0 .. plural.len - 1], plural, name, index);
     }
 
-    const SpellingKind = enum { doc, extern_lib };
+    const SpellingKind = enum { doc, extern_lib, comment };
 
     fn checkSpelling(
         self: *Self,
@@ -1442,15 +1747,24 @@ const Validator = struct {
         comptime kind: SpellingKind,
         value: anytype,
     ) CheckError!void {
-        const text: ?[]const u8 = if (kind == .doc) value else switch (value) {
+        const text: ?[]const u8 = if (kind != .extern_lib) value else switch (value) {
             .@"extern" => |lib| lib,
             else => null,
         };
-        if (text) |bytes| try self.addBytes(metrics, bytes.len);
+        if (text) |bytes| try self.addBytes(metrics, bytes.len + if (kind == .comment) 4 else 0);
         if (!self.options.validate_token_spellings) return;
-        const result = if (kind == .doc) check.docComment(value) else check.externLibrary(value);
-        const slot = if (kind == .doc) "doc_comment" else "modifier.extern";
+        const result = if (kind != .extern_lib)
+            check.docComment(text)
+        else
+            check.externLibrary(value);
+        const slot = switch (kind) {
+            .doc => "doc_comment",
+            .extern_lib => "modifier.extern",
+            .comment => "comment",
+        };
         result catch |err| return self.fail(&.{.{ .slot = slot }}, err);
+        if (text) |bytes|
+            try self.checkUnicode(&.{.{ .slot = slot }}, bytes, error.InvalidLiteral, null);
     }
 
     fn mergeAt(
@@ -1523,8 +1837,21 @@ const Validator = struct {
                     .none => {},
                     inline .string, .identifier => |text| try self.addBytes(metrics, text.len),
                 }
-                if (self.options.validate_token_spellings)
+                if (self.options.validate_token_spellings) {
                     try self.run(check.testName, .{field_val});
+                    switch (field_val) {
+                        .none => {},
+                        inline .string, .identifier => |text, name_tag| try self.checkUnicode(
+                            &.{.{ .slot = "name" }},
+                            text,
+                            if (name_tag == .string)
+                                error.InvalidLiteral
+                            else
+                                error.InvalidIdentifier,
+                            null,
+                        ),
+                    }
+                }
             } else if (FieldType == Container.Kind) {
                 switch (field_val) {
                     inline .@"struct", .@"enum" => |info| {
@@ -1750,6 +2077,11 @@ const Validator = struct {
                 try self.mergeChild(&metrics, slot, payload, depth);
                 return metrics;
             },
+            .comment => |text| {
+                var metrics: Metrics = .{};
+                try self.checkSpelling(&metrics, .comment, text);
+                return metrics;
+            },
             inline else => |payload| self.visitValue(payload, depth),
         };
     }
@@ -1793,8 +2125,31 @@ const Validator = struct {
                         } else if (comptime ptr.child == []const u8) {
                             for (payload) |item| try self.addBytes(&metrics, item.len + 2);
                         } else @compileError("unhandled expression slice: " ++ @tagName(tag));
-                        if (self.options.validate_token_spellings)
+                        if (self.options.validate_token_spellings) {
                             try self.run(check.exprLeaf, .{expr});
+                            if (self.options.strict_unicode) {
+                                const is_ident = tag == .identifier or tag == .enum_literal or
+                                    tag == .error_value or tag == .error_set_type;
+                                const unicode_err: errors.Error = if (is_ident)
+                                    error.InvalidIdentifier
+                                else
+                                    error.InvalidLiteral;
+                                if (comptime ptr.child == u8) {
+                                    try self.checkUnicode(&.{}, payload, unicode_err, null);
+                                } else for (payload, 0..) |item, idx| {
+                                    const seg_name = if (tag == .error_set_type)
+                                        "error_set"
+                                    else
+                                        "multiline_string_literal";
+                                    try self.checkUnicode(
+                                        &.{.{ .indexed = .{ seg_name, idx } }},
+                                        item,
+                                        unicode_err,
+                                        null,
+                                    );
+                                }
+                            }
+                        }
                     },
                     .one => try self.mergeChild(&metrics, @tagName(tag), payload, depth),
                     else => @compileError("unhandled expression pointer: " ++ @tagName(tag)),

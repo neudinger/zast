@@ -9,12 +9,13 @@
 //! ## Ownership and lifetimes
 //!
 //! `FileBuilder` stores its `backing` allocator alongside an embedded `Builder`
-//! (arena + `NameScope`) and unmanaged `AstContext`. All deduplicated import keys
-//! and descriptor slices live in `builder`'s arena and are freed together by
-//! `deinit()`. `deinit()` releases both `context` and `builder` and marks
-//! `context.state = .finalized`, so repeated `deinit()` calls are safe no-ops and
-//! post-`deinit` operations fail closed with `error.InvalidLifecycle` without
-//! allocating.
+//! (arena + `NameScope`) and unmanaged `AstContext`. Deduplicated import records
+//! live in `backing` (tracking `builder.reset_epoch` so resetting or deinitializing
+//! `file.builder` never leaves dangling import handles or emits duplicate imports),
+//! while descriptor slices live in `builder`'s arena; `deinit()` frees everything
+//! together and marks `context.state = .finalized`, so repeated `deinit()` calls are
+//! safe no-ops and post-`deinit` operations fail closed with `error.InvalidLifecycle`
+//! without allocating.
 //!
 //! Every root declaration method checks `AstContext` readiness before mutating
 //! `builder.scope` or `imports`, escapes `raw_name`, emits through checked
@@ -80,14 +81,25 @@ pub const ContainerDeclOptions = struct {
     doc_comment: ?[]const u8 = null,
 };
 
-/// Allocator passed to `AstContext` operations and backing `builder`'s arena.
+const ImportEntry = struct {
+    escaped: []u8,
+    handle: ExprPtr,
+    epoch: usize,
+};
+
+/// Allocator passed to `AstContext` operations, `imports` metadata, and `builder`'s arena.
 backing: Allocator,
 /// Arena-backed descriptor builder for expressions, blocks, containers, and switches.
 builder: Builder,
 /// Unmanaged `AstContext` receiving checked file-scope emissions.
 context: AstContext,
-/// Arena-owned map from module path to cached import identifier handle (`importDecl`).
-imports: std.StringHashMapUnmanaged(ExprPtr) = .empty,
+/// Internal backing-allocated cache of emitted imports keyed by module path; prefer `importDecl`.
+imports: std.StringHashMapUnmanaged(ImportEntry) = .empty,
+/// Internal backing-allocated set of emitted top-level/import raw names so resetting
+/// `self.builder` re-seeds `self.builder.scope` without alias collisions.
+emitted_names: std.StringHashMapUnmanaged(void) = .empty,
+/// Last `builder.reset_epoch` synchronized with `emitted_names`.
+builder_epoch: usize = 0,
 
 /// Initialize a `FileBuilder` with a fresh `.root`-initialized `AstContext` and `Builder`.
 pub fn init(backing_allocator: Allocator) InitError!Self {
@@ -98,16 +110,40 @@ pub fn init(backing_allocator: Allocator) InitError!Self {
     };
 }
 
-/// Release the underlying `AstContext` buffers and `Builder` arena.
+/// Release the underlying `AstContext` buffers, `imports` cache, and `Builder` arena.
 ///
 /// Safe to call more than once; marks `context.state = .finalized` so post-`deinit` calls
 /// fail closed with `error.InvalidLifecycle` without allocating, and invalidates all
 /// arena-backed handles previously returned through `self.builder` or `self.importDecl`.
 pub fn deinit(self: *Self) void {
+    var iter = self.imports.iterator();
+    while (iter.next()) |entry| {
+        self.backing.free(entry.key_ptr.*);
+        self.backing.free(entry.value_ptr.escaped);
+    }
+    self.imports.deinit(self.backing);
     self.imports = .empty;
+    var name_iter = self.emitted_names.keyIterator();
+    while (name_iter.next()) |key| self.backing.free(key.*);
+    self.emitted_names.deinit(self.backing);
+    self.emitted_names = .empty;
     self.context.deinit(self.backing);
     self.context = .{ .state = .finalized };
     self.builder.deinit();
+    self.builder_epoch = self.builder.reset_epoch;
+}
+
+fn syncScope(self: *Self) Allocator.Error!void {
+    if (self.builder_epoch == self.builder.reset_epoch) return;
+    const alloc = self.builder.allocator();
+    var iter = self.emitted_names.keyIterator();
+    while (iter.next()) |key| {
+        _ = self.builder.scope.reserve(alloc, key.*) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EmptyIdentifier, error.InvalidIdentifier => unreachable,
+        };
+    }
+    self.builder_epoch = self.builder.reset_epoch;
 }
 
 /// Append one or more checked `//` line comments to the file source via `AstContext.emitComment`.
@@ -122,67 +158,64 @@ pub fn doc(self: *Self, text: []const u8) FileError!void {
     return self.context.emitRoot(self.backing, .doc, text, .{});
 }
 
-fn ensureReady(self: *const Self) errors.ContextError!void {
-    const tags = self.context.tokens.items(.tag);
-    if (self.context.state != .building or (tags.len != 0 and tags[tags.len - 1] == .eof))
-        return error.InvalidLifecycle;
-    if (self.context.nodes.len == 0) return error.MissingRootNode;
-    if (self.context.nodes.items(.tag)[0] != .root) return error.InvalidRootNode;
-}
-
 /// Deduplicate and emit `const <alias> = @import("<module_name>");`, returning its identifier
 /// handle.
 ///
 /// Repeated calls with the same `module_name` return the previously emitted identifier handle
-/// without emitting a duplicate declaration. Rejects empty or NUL-containing `module_name`
-/// with `error.InvalidLiteral`. If `raw_alias` is already reserved in `self.builder.scope`
-/// (by an earlier import, top-level declaration, or `reserveName`), allocates the next
-/// deterministic fresh alias (`{raw_alias}_{n}`) and commits it only after emission succeeds.
+/// without emitting a duplicate declaration (refreshing the arena handle and re-seeding
+/// emitted top-level names automatically if `self.builder` was reset). Rejects empty or
+/// NUL-containing `module_name` with `error.InvalidLiteral`. If `raw_alias` is already
+/// reserved in `self.builder.scope` (by an earlier import, top-level declaration, or
+/// `reserveName`), allocates the next deterministic fresh alias (`{raw_alias}_{n}`) and
+/// commits it only after emission succeeds.
 pub fn importDecl(self: *Self, raw_alias: []const u8, module_name: []const u8) FileError!ExprPtr {
-    try self.ensureReady();
+    try self.context.validateReady();
     try Identifier.validateRaw(raw_alias);
-    if (self.imports.get(module_name)) |existing| return existing;
+    try self.syncScope();
+    if (self.imports.getPtr(module_name)) |entry| {
+        if (entry.epoch != self.builder.reset_epoch) {
+            entry.handle = try self.builder.identRaw(entry.escaped);
+            entry.epoch = self.builder.reset_epoch;
+        }
+        return entry.handle;
+    }
     const quoted_mod = try self.builder.externLib(module_name);
     const alloc = self.builder.allocator();
     const scope = &self.builder.scope;
-    try self.imports.ensureUnusedCapacity(alloc, 1);
-    try scope.reserved.ensureUnusedCapacity(alloc, 1);
-    const key = try alloc.dupe(u8, module_name);
-    var counter_ptr: ?*usize = null;
-    var prefix_key: ?[]u8 = null;
-    var next_counter: usize = 0;
-    const raw_key: []u8 = if (!scope.reserved.contains(raw_alias))
-        try alloc.dupe(u8, raw_alias)
-    else fresh_blk: {
-        counter_ptr = scope.counters.getPtr(raw_alias);
-        if (counter_ptr == null) {
-            try scope.counters.ensureUnusedCapacity(alloc, 1);
-            prefix_key = try alloc.dupe(u8, raw_alias);
-        }
-        var counter: usize = if (counter_ptr) |ptr| ptr.* else 0;
-        while (true) {
-            const next = std.math.add(usize, counter, 1) catch return error.IndexOverflow;
-            const cand = try std.fmt.allocPrint(alloc, "{s}_{d}", .{ raw_alias, counter });
-            if (!scope.reserved.contains(cand)) {
-                next_counter = next;
-                break :fresh_blk cand;
-            }
-            counter = next;
-        }
-    };
-    const escaped = try Identifier.escape(alloc, raw_key, .{});
+    const fresh_cand: ?Identifier.NameScope.FreshCandidate = if (scope.reserved.contains(raw_alias))
+        try scope.peekFresh(alloc, raw_alias)
+    else
+        null;
+    const chosen_raw = if (fresh_cand) |cand| cand.raw else raw_alias;
+    const escaped = try self.builder.escape(chosen_raw);
     const handle = try self.builder.identRaw(escaped);
+    const key = try self.backing.dupe(u8, module_name);
+    errdefer self.backing.free(key);
+    const owned_escaped = try self.backing.dupe(u8, escaped);
+    errdefer self.backing.free(owned_escaped);
+    const need_name = !self.emitted_names.contains(chosen_raw);
+    const owned_name: ?[]u8 = if (need_name) try self.backing.dupe(u8, chosen_raw) else null;
+    errdefer if (owned_name) |bytes| self.backing.free(bytes);
+    try self.imports.ensureUnusedCapacity(self.backing, 1);
+    if (need_name) try self.emitted_names.ensureUnusedCapacity(self.backing, 1);
+
     const mod_arg = [1]Expression{.{ .string_literal = quoted_mod }};
     const desc: Declaration = .{
         .value = .{ .builtin_call = .{ .name = "@import", .arguments = &mod_arg } },
     };
     try self.context.emitChecked(self.backing, desc, escaped, .private);
-    scope.reserved.putAssumeCapacityNoClobber(raw_key, escaped);
-    if (counter_ptr) |ptr|
-        ptr.* = next_counter
-    else if (prefix_key) |pkey|
-        scope.counters.putAssumeCapacityNoClobber(pkey, next_counter);
-    self.imports.putAssumeCapacity(key, handle);
+    // From here `context` already holds the emitted declaration; poison on any scope OOM.
+    errdefer self.context.state = .failed;
+    if (fresh_cand) |cand|
+        _ = try scope.commitFresh(alloc, raw_alias, cand)
+    else
+        _ = try scope.reserve(alloc, raw_alias);
+    if (owned_name) |bytes| self.emitted_names.putAssumeCapacityNoClobber(bytes, {});
+    self.imports.putAssumeCapacityNoClobber(key, .{
+        .escaped = owned_escaped,
+        .handle = handle,
+        .epoch = self.builder.reset_epoch,
+    });
     return handle;
 }
 
@@ -190,18 +223,34 @@ pub fn importDecl(self: *Self, raw_alias: []const u8, module_name: []const u8) F
 /// `FunctionDeclaration`, or custom root emitter) via `AstContext.emitChecked`, and reserve
 /// `raw_name` in `self.builder.scope` upon success.
 pub fn emit(self: *Self, visibility: Vis, raw_name: []const u8, descriptor: anytype) !void {
-    try self.ensureReady();
-    try Identifier.validateRaw(raw_name);
+    try self.context.validateReady();
+    try self.syncScope();
     const alloc = self.builder.allocator();
     const scope = &self.builder.scope;
-    const existing = scope.reserved.get(raw_name);
-    const raw_key = if (existing == null) try alloc.dupe(u8, raw_name) else &.{};
-    const escaped = existing orelse escape_blk: {
+    const escaped = if (scope.reserved.get(raw_name)) |existing|
+        existing
+    else escape_blk: {
+        const formatted = try Identifier.escape(alloc, raw_name, .{});
         try scope.reserved.ensureUnusedCapacity(alloc, 1);
-        break :escape_blk try Identifier.escape(alloc, raw_name, .{});
+        break :escape_blk formatted;
     };
+    const need_name = !self.emitted_names.contains(raw_name);
+    const owned_name: ?[]u8 = if (need_name) try self.backing.dupe(u8, raw_name) else null;
+    var owns_name = owned_name != null;
+    errdefer if (owns_name) self.backing.free(owned_name.?);
+    if (need_name) try self.emitted_names.ensureUnusedCapacity(self.backing, 1);
     try self.context.emitChecked(self.backing, descriptor, escaped, visibility);
-    if (existing == null) scope.reserved.putAssumeCapacityNoClobber(raw_key, escaped);
+    errdefer self.context.state = .failed;
+    if (owned_name) |bytes| {
+        if (self.emitted_names.contains(bytes)) {
+            owns_name = false;
+            self.backing.free(bytes);
+        } else {
+            try self.emitted_names.putNoClobber(self.backing, bytes, {});
+            owns_name = false;
+        }
+    }
+    _ = try scope.reserve(alloc, raw_name);
 }
 
 /// Build and emit a checked global `const`/`var` declaration with full `Builder.DeclOptions`.
@@ -213,7 +262,7 @@ pub fn decl(
     value: anytype,
     options: Builder.DeclOptions,
 ) FileError!void {
-    try self.ensureReady();
+    try self.context.validateReady();
     const desc = try self.builder.decl(type_expr, value, options);
     return self.emit(visibility, raw_name, desc);
 }
@@ -250,7 +299,7 @@ pub fn func(
     statements: anytype,
     options: Builder.FuncOptions,
 ) FileError!void {
-    try self.ensureReady();
+    try self.context.validateReady();
     const desc = try self.builder.func(params, return_type, statements, options);
     return self.emit(visibility, raw_name, desc);
 }
@@ -267,7 +316,7 @@ pub fn container(
     container_or_builder: anytype,
     options: ContainerDeclOptions,
 ) FileError!void {
-    try self.ensureReady();
+    try self.context.validateReady();
     const TargetType = @TypeOf(container_or_builder);
     const ContBuilder = Builder.ContainerBuilder;
     const ptr: *const Container = switch (TargetType) {
@@ -290,14 +339,14 @@ pub fn container(
 ///
 /// Non-null `raw_name` is quoted and escaped automatically into a Zig string literal.
 pub fn testDecl(self: *Self, raw_name: ?[]const u8, statements: anytype) FileError!void {
-    try self.ensureReady();
+    try self.context.validateReady();
     const desc = try self.builder.testDecl(raw_name, statements);
     return self.context.emitRoot(self.backing, .@"test", desc, .{});
 }
 
 /// Build and emit a checked file-scope `test <escaped raw_ident> { ... }` declaration.
 pub fn testDeclIdent(self: *Self, raw_ident: []const u8, statements: anytype) FileError!void {
-    try self.ensureReady();
+    try self.context.validateReady();
     const desc = try self.builder.testDeclIdent(raw_ident, statements);
     return self.context.emitRoot(self.backing, .@"test", desc, .{});
 }

@@ -2,11 +2,11 @@
 //!
 //! Used for function bodies and nested scopes; `Container` handles type members.
 //! No allocator is stored and no deinit is needed on the description itself.
-//! The supported statements are the 9 `Block.Statement` variants defined below,
+//! The supported statements are the 10 `Block.Statement` variants defined below,
 //! covering expressions (including `return`, `break`, `continue`, nested blocks,
 //! and `[label:] switch`), local declarations, plain and compound assignments,
 //! control-flow statements (`if`, `[label:] [inline] for`, `[label:] [inline] while`),
-//! `comptime`, `defer`, and `errdefer`.
+//! `comptime`, `defer`, `errdefer`, and inline `//` block `.comment` lines.
 //!
 //! ## Ownership and errors
 //!
@@ -173,11 +173,12 @@ pub const StatementMode = enum { block_statement, single_branch, unterminated };
 
 /// A borrowed statement description for a `Block`, not a container field.
 ///
-/// Models Zig's 9 true statement forms: expressions, local declarations,
-/// assignments, `if`, `for`, `while`, `comptime`, `defer`, and `errdefer`.
-/// Value-producing forms that Zig parses as expressions (`return`, `break`,
-/// `continue`, nested `block`, and `[label:] switch`) live on `Expression` and
-/// attach here through `.expression`.
+/// Models Zig's 9 true statement forms (expressions, local declarations,
+/// assignments, `if`, `for`, `while`, `comptime`, `defer`, and `errdefer`) plus
+/// inline `//` block `.comment` entries (which emit source comments inside `{ ... }`
+/// without allocating an AST node). Value-producing forms that Zig parses as
+/// expressions (`return`, `break`, `continue`, nested `block`, and `[label:] switch`)
+/// live on `Expression` and attach here through `.expression`.
 ///
 /// Expressions (except block/switch-ending ones at block level), declarations,
 /// and assignments end with `;`; nested `.block` and `.@"switch"` expressions
@@ -213,6 +214,9 @@ pub const Statement = union(enum) {
     @"defer": ControlFlow.Body,
     /// Error-path cleanup `errdefer { ... }` or `errdefer expr;` (block-level only).
     @"errdefer": ControlFlow.Body,
+    /// Inline `//` line comment emitted directly into `AstContext.source` inside a `{ ... }`
+    /// block (emits no AST node; disallowed as a standalone non-block branch statement).
+    comment: []const u8,
 
     comptime {
         if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(Statement) <= 96);
@@ -265,6 +269,7 @@ pub const Statement = union(enum) {
                 break :expr_blk inner;
             },
             .assignment => |payload| try payload.emit(out),
+            .comment => return error.InvalidBranchStatement,
         };
         if (mode != .unterminated) try out.syntax(.semicolon);
         return node;
@@ -284,17 +289,24 @@ statements: []const Statement = &.{},
 ///
 /// Zero through two statements use inline node slots; longer blocks reserve
 /// a contiguous `extra_data` range before children can grow that buffer.
-/// The last statement determines the AST's trailing-semicolon variant.
+/// Inline `.comment` entries write raw `//` lines into `AstContext.source`
+/// without allocating AST child slots (line-text validation runs in `Validation`,
+/// `AstContext.emitChecked`, `Builder.stmtComment`, and `BlockBuilder.comment`).
+/// The last emitted statement determines the AST's trailing-semicolon variant.
 ///
 /// ### Errors
 ///
 /// Allocation and child type errors propagate and may leave partial output.
 pub fn emit(body: @This(), out: Emitter) EmitError!NodeIndex {
-    var children = try ChildNodes.init(out, body.statements.len, 2);
+    var stmt_count: usize = 0;
+    for (body.statements) |stmt| stmt_count += @intFromBool(stmt != .comment);
+    var children = try ChildNodes.init(out, stmt_count, 2);
     _ = try out.optLabel(body.label);
     const open = try out.token(.l_brace, null);
-    for (body.statements) |stmt|
-        children.appendAssumeCapacity(out, try stmt.emit(out, .block_statement));
+    for (body.statements) |stmt| switch (stmt) {
+        .comment => |text| try out.comment(text),
+        else => children.appendAssumeCapacity(out, try stmt.emit(out, .block_statement)),
+    };
     const semi = out.lastTokenTag() == .semicolon;
     try out.syntax(.r_brace);
     const two: NodeTag = if (semi) .block_two_semicolon else .block_two;

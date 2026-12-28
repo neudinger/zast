@@ -76,3 +76,15 @@ pub fn validateLineText(text: []const u8, comptime kind: LineTextKind) bool {
         return false;
     return true;
 }
+
+/// Report whether `bytes` is valid UTF-8 free of Unicode bidirectional control characters
+/// (`U+061C`, `U+200E`, `U+200F`, `U+202A..U+202E`, `U+2066..U+2069`, Trojan Source).
+pub fn isSafeUnicode(bytes: []const u8) bool {
+    if (!std.unicode.utf8ValidateSlice(bytes)) return false;
+    var iter = std.unicode.Utf8View.initUnchecked(bytes).iterator();
+    while (iter.nextCodepoint()) |codepoint| switch (codepoint) {
+        0x061C, 0x200E, 0x200F, 0x202A...0x202E, 0x2066...0x2069 => return false,
+        else => {},
+    };
+    return true;
+}

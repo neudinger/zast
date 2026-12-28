@@ -2278,3 +2278,256 @@ test "FileBuilder unifies Builder and AstContext with deduplicated imports and O
     try testing.expectError(error.InvalidLifecycle, file.constDecl(.public, "x", null, 1));
     file.deinit();
 }
+
+fn fileBuilderResetScenario(alloc: Allocator) !void {
+    var file = try zast.FileBuilder.init(alloc);
+    defer file.deinit();
+
+    const std_first = try file.importDecl("std", "std");
+    try file.constDecl(.public, "first", null, try file.builder.field(std_first, "debug"));
+
+    // Resetting or deinitializing public `file.builder` must not leave `file.imports` dangling
+    // or cause a duplicate `@import("std")` declaration.
+    _ = file.builder.reset(.free_all);
+    const std_after_free = try file.importDecl("std", "std");
+    try testing.expectEqualStrings("std", std_after_free.identifier);
+    try file.constDecl(.public, "second", null, try file.builder.field(std_after_free, "mem"));
+
+    _ = file.builder.reset(.retain_capacity);
+    const std_after_retain = try file.importDecl("std", "std");
+    try file.constDecl(.public, "third", null, try file.builder.field(std_after_retain, "math"));
+
+    file.builder.deinit();
+    const std_after_deinit = try file.importDecl("std", "std");
+    try file.constDecl(.public, "fourth", null, try file.builder.field(std_after_deinit, "fmt"));
+
+    const rendered = try file.finishRenderAlloc();
+    defer alloc.free(rendered);
+    try testing.expectEqualStrings(
+        \\const std = @import("std");
+        \\pub const first = std.debug;
+        \\pub const second = std.mem;
+        \\pub const third = std.math;
+        \\pub const fourth = std.fmt;
+        \\
+    , rendered);
+}
+
+test "FileBuilder reset/deinit, reentrant emit, block comments, and char surrogates" {
+    try fileBuilderResetScenario(testing.allocator);
+    try helpers.checkAllocationFailures(fileBuilderResetScenario, .{});
+
+    const alloc = testing.allocator;
+
+    // Reentrant custom root emitter mutating `file.builder.scope` during `FileBuilder.emit`.
+    const ReentrantEmitter = struct {
+        file: *zast.FileBuilder,
+
+        pub fn emit(
+            self: @This(),
+            emit_alloc: Allocator,
+            ctx: *zast.AstContext,
+            name: []const u8,
+            visibility: Decl.Visibility,
+        ) !void {
+            _ = try self.file.builder.reserveName(name);
+            _ = try self.file.builder.freshName("reentrant");
+            const desc: Decl = .{ .value = Expr.int(7) };
+            _ = try ctx.emitChild(emit_alloc, .member, .{
+                .descriptor = desc,
+                .name = name,
+                .visibility = visibility,
+            });
+            const decl_idx: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(ctx.nodes.len - 1));
+            try ctx.emitter(emit_alloc).addDeclaration(decl_idx);
+        }
+    };
+    {
+        var file = try zast.FileBuilder.init(alloc);
+        defer file.deinit();
+        try file.emit(.public, "reentrant_decl", ReentrantEmitter{ .file = &file });
+        const rendered = try file.finishRenderAlloc();
+        defer alloc.free(rendered);
+        try testing.expectEqualStrings("pub const reentrant_decl = 7;\n", rendered);
+    }
+
+    // In-block `//` comments: empty block, leading, intermediate, multiline, trailing, and errors.
+    {
+        var bld = Builder.init(alloc);
+        defer bld.deinit();
+
+        var only_cmt = bld.blockBuilder(null);
+        try only_cmt.comment("empty body note");
+        const empty_fn = try bld.func(&.{}, null, &only_cmt, .{});
+        try helpers.expectRenderedNamed(empty_fn, "emptyNote", .public,
+            \\pub fn emptyNote() void {
+            \\    // empty body note
+            \\}
+        );
+
+        var body_bld = bld.blockBuilder(null);
+        try body_bld.comment("Compute doubled input.");
+        const doubled = try body_bld.let("doubled", try bld.binary(.mul, Expr.ident("input"), 2));
+        try body_bld.comment("Line one\n\nLine two");
+        try body_bld.ret(doubled);
+        try body_bld.comment("Trailing block comment");
+        const cmt_fn = try bld.func(
+            &.{try bld.param("input", u32_ty, .{})},
+            u32_ty,
+            &body_bld,
+            .{},
+        );
+        try helpers.expectRenderedNamed(cmt_fn, "commented", .public,
+            \\pub fn commented(input: u32) u32 {
+            \\    // Compute doubled input.
+            \\    const doubled = input * 2;
+            \\    // Line one
+            \\    //
+            \\    // Line two
+            \\    return doubled;
+            \\    // Trailing block comment
+            \\}
+        );
+
+        // Invalid comment text and single-branch comment rejections.
+        try testing.expectError(error.InvalidLiteral, bld.stmtComment("bad\x01"));
+        try testing.expectError(error.InvalidLiteral, bld.stmt(.comment, "bad\r"));
+        try testing.expectError(error.InvalidLiteral, body_bld.comment("bad\t"));
+        const cmt_stmt = try bld.stmtComment("valid");
+        try testing.expectError(error.InvalidBranchStatement, bld.stmtDefer(cmt_stmt));
+        try testing.expectError(
+            error.InvalidBranchStatement,
+            bld.stmtIf(Expr.ident("cond"), cmt_stmt, null, .{}),
+        );
+        var raw_ctx = try zast.AstContext.init(alloc);
+        defer raw_ctx.deinit(alloc);
+        try testing.expectError(
+            error.InvalidBranchStatement,
+            raw_ctx.emitChild(alloc, .node, cmt_stmt),
+        );
+
+        // Lone UTF-16 surrogates rejected by Literal.char and Builder.char (SEC-P3-1).
+        try testing.expectError(error.InvalidLiteral, Literal.char(alloc, 0xd800));
+        try testing.expectError(error.InvalidLiteral, Literal.char(alloc, 0xdfff));
+        try testing.expectError(error.InvalidLiteral, bld.char(0xd800));
+        try testing.expectError(error.InvalidLiteral, bld.char(0xdfff));
+        const below = try bld.char(0xd7ff);
+        const above = try bld.char(0xe000);
+        try testing.expect(below.* == .char_literal and above.* == .char_literal);
+    }
+
+    // NameScope peekFresh / commitFresh abort + OOM coverage.
+    {
+        const peekCommit = struct {
+            fn run(step_alloc: Allocator) !void {
+                var scope: Identifier.NameScope = .empty;
+                defer scope.deinit(step_alloc);
+                _ = try scope.reserve(step_alloc, "item_0");
+                const aborted = try scope.peekFresh(step_alloc, "item");
+                try testing.expectEqualStrings("item_1", aborted.raw);
+                step_alloc.free(aborted.raw);
+                try testing.expect(!scope.contains("item_1"));
+                const chosen = try scope.peekFresh(step_alloc, "item");
+                const committed = try scope.commitFresh(step_alloc, "item", chosen);
+                try testing.expectEqualStrings("item_1", committed);
+                try testing.expectEqualStrings("item_2", try scope.fresh(step_alloc, "item"));
+            }
+        }.run;
+        try peekCommit(alloc);
+        try helpers.checkAllocationFailures(peekCommit, .{});
+    }
+}
+
+test "FileBuilder prevents post-reset alias collisions and poisons context on post-emit OOM" {
+    const alloc = testing.allocator;
+
+    // B3: resetting or deinitializing `file.builder` re-seeds previously emitted names so
+    // subsequent `importDecl` calls never emit duplicate top-level bindings.
+    {
+        var file = try zast.FileBuilder.init(alloc);
+        defer file.deinit();
+        const mod_first = try file.importDecl("std", "std");
+        try file.constDecl(.public, "alias_a", null, try file.builder.field(mod_first, "debug"));
+        try file.constDecl(.public, "shared", null, 1);
+
+        _ = file.builder.reset(.free_all);
+        const mod_second = try file.importDecl("std", "other_std");
+        const mod_shared = try file.importDecl("shared", "shared_mod");
+        try file.constDecl(.public, "alias_b", null, try file.builder.field(mod_second, "mem"));
+        try file.constDecl(.public, "alias_c", null, try file.builder.field(mod_shared, "val"));
+
+        file.builder.deinit();
+        const mod_third = try file.importDecl("std", "third_std");
+        try file.constDecl(.public, "alias_d", null, try file.builder.field(mod_third, "fmt"));
+
+        const rendered = try file.finishRenderAlloc();
+        defer alloc.free(rendered);
+        try testing.expectEqualStrings(
+            \\const std = @import("std");
+            \\pub const alias_a = std.debug;
+            \\pub const shared = 1;
+            \\const std_0 = @import("other_std");
+            \\const shared_0 = @import("shared_mod");
+            \\pub const alias_b = std_0.mem;
+            \\pub const alias_c = shared_0.val;
+            \\const std_1 = @import("third_std");
+            \\pub const alias_d = std_1.fmt;
+            \\
+        , rendered);
+
+        const sentinel = try alloc.dupeSentinel(u8, rendered, 0);
+        defer alloc.free(sentinel);
+        var tree = try std.zig.Ast.parse(alloc, sentinel, .{});
+        defer tree.deinit(alloc);
+        try testing.expectEqual(@as(usize, 0), tree.errors.len);
+        var zir = try std.zig.AstGen.generate(alloc, tree);
+        defer zir.deinit(alloc);
+        try testing.expect(!zir.hasCompileErrors());
+    }
+
+    // B4: any OOM after `emitChecked` mutates `context` poisons `context.state = .failed`.
+    {
+        var long_alias_buf: [5000]u8 = @splat('a');
+        long_alias_buf[1] = '-';
+        const long_alias: []const u8 = &long_alias_buf;
+        for (0..128) |fail_idx| {
+            var failing = testing.FailingAllocator.init(alloc, .{
+                .fail_index = fail_idx,
+                .resize_fail_index = 0,
+            });
+            const fail_alloc = failing.allocator();
+            var file = zast.FileBuilder.init(fail_alloc) catch continue;
+            defer file.deinit();
+            if (file.importDecl(long_alias, "some_mod")) |_| {
+                break;
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                if (file.context.declarations.items.len > 0)
+                    try testing.expectEqual(
+                        zast.AstContext.LifecycleState.failed,
+                        file.context.state,
+                    );
+            }
+        }
+        for (0..64) |fail_idx| {
+            var failing = testing.FailingAllocator.init(alloc, .{
+                .fail_index = fail_idx,
+                .resize_fail_index = 0,
+            });
+            const fail_alloc = failing.allocator();
+            var file = zast.FileBuilder.init(fail_alloc) catch continue;
+            defer file.deinit();
+            const desc: Decl = .{ .value = Expr.int(1) };
+            if (file.emit(.public, "const", desc)) |_| {
+                break;
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                if (file.context.declarations.items.len > 0)
+                    try testing.expectEqual(
+                        zast.AstContext.LifecycleState.failed,
+                        file.context.state,
+                    );
+            }
+        }
+    }
+}

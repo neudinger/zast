@@ -33,7 +33,7 @@
 //! - `emitter(allocator)` returns a stack-local `Emitter` cursor exposing all
 //!   low-level buffer operations (`addNode`, `token`, `syntax`, `syntaxList`,
 //!   `addExtra`, `addExtraStruct`, `addDeclaration`, `optLabel`, `captures`,
-//!   `optCapture`, `lineToken`, `docComment`, and `lastTokenTag`).
+//!   `optCapture`, `lineToken`, `docComment`, `comment`, and `lastTokenTag`).
 //!
 //! ## Ownership and errors
 //!
@@ -103,6 +103,7 @@
 const std = @import("std");
 const descriptor_check = @import("descriptor_check.zig");
 const errors = @import("errors.zig");
+const token_check = @import("token_check.zig");
 const Block = @import("Block.zig");
 const Container = @import("Container.zig");
 const ControlFlow = @import("ControlFlow.zig");
@@ -337,7 +338,13 @@ fn ensureTokenWritable(self: *const Self) Error!void {
         return error.InvalidLifecycle;
 }
 
-fn validateReady(self: *const Self) Error!void {
+/// Verify that this context is in `.building` state, not `.eof`-terminated, and starts
+/// with a `.root` node, without mutating any buffers.
+///
+/// ### Errors
+///
+/// Returns `error.InvalidLifecycle`, `error.MissingRootNode`, or `error.InvalidRootNode`.
+pub fn validateReady(self: *const Self) Error!void {
     try self.ensureTokenWritable();
     if (self.nodes.len == 0) return error.MissingRootNode;
     if (self.nodes.items(.tag)[0] != .root) return error.InvalidRootNode;
@@ -419,6 +426,9 @@ pub fn emitRoot(
                 error.InvalidLifecycle
             else if (doc_bytes.len > base_opts.max_emitted_bytes)
                 error.ByteBudgetExceeded
+            else if (base_opts.validate_token_spellings and base_opts.strict_unicode and
+                !token_check.isSafeUnicode(doc_bytes))
+                error.InvalidLiteral
             else
                 null;
             if (doc_err) |err| {
@@ -647,6 +657,11 @@ pub fn emitComment(
 ) (ResultError || errors.LiteralError)!void {
     try context.ensureTokenWritable();
     try descriptor_check.docComment(text);
+    return context.appendCommentRaw(allocator, text);
+}
+
+fn appendCommentRaw(context: *Self, allocator: Allocator, text: []const u8) ResultError!void {
+    try context.ensureTokenWritable();
     const src = &context.source;
     const src_len = src.items.len;
     const need_nl = src_len != 0 and src.items[src_len - 1] != '\n';
@@ -907,6 +922,11 @@ pub const Emitter = struct {
     /// No nodes are created; the declaration is still incomplete.
     pub fn token(self: Emitter, tag: Token.Tag, spelling: ?[]const u8) ResultError!Ast.TokenIndex {
         return self.appendToken(tag, false, "", spelling, if (tag == .eof) null else ' ');
+    }
+
+    /// Append one or more raw `//` line comments to `source` without creating tokens.
+    pub fn comment(self: Emitter, text: []const u8) ResultError!void {
+        return self.context.appendCommentRaw(self.allocator, text);
     }
 
     /// Append a fixed-lexeme syntax token and discard its index.

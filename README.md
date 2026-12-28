@@ -43,17 +43,19 @@ Build Zig source with composable descriptions backed by `std.zig.Ast`.
 Click an illustration or its **Copy code** link to open the matching example
 in [Examples guide](docs/examples.md). Sections 1–13 include copyable **zast**
 snippets for the shared [complete runner](docs/examples.md#complete-runner),
-sections 14–15 use their linked JSON generators and inputs, and sections 16–29
+sections 14–15 use their linked JSON generators and inputs, and sections 16–30
 document standalone runnable examples (`examples/*.zig`) with their expected
 output and `zig build run-...` commands.
 
 Descriptions provide values and types; `AstContext.emitChecked` (or
 `AstContext.emitRoot` for `.decl`, `.@"test"`, and `.doc`, `AstContext.emitComment`
 for ordinary `//` lines, and `AstContext.emitChild` for `.node`, `.type_expr`,
-and `.member`) adds declarations, tests, comments, and doc comments to the file.
-`Validation.Diagnostics` (re-exported as `zast.Diagnostics`) provides structured
-diagnostic codes and graph paths. Call `finishRenderAlloc` for one-shot
-finalization and formatting, or `finishOwned` + `renderAlloc` to inspect the AST.
+and `.member`) adds declarations, tests, comments, and doc comments to the file,
+and `FileBuilder` layers a single-file facade (`Builder` + `AstContext` +
+deduplicated `importDecl`) on top. `Validation.Diagnostics` (re-exported as
+`zast.Diagnostics`) provides structured diagnostic codes and graph paths. Call
+`finishRenderAlloc` for one-shot finalization and formatting, or `finishOwned` +
+`renderAlloc` to inspect the AST.
 
 ```mermaid
 flowchart LR
@@ -348,11 +350,12 @@ combinators (`ptr`, `slice`, `manyPtr`, `cPtr`, `array`, `arraySentinel`,
 `path`, `foldBinary`, `structInit` with anonymous structs or pairs, `arrayInit`,
 `ifExpr`, `tryExpr`, `orelseExpr`, `catchExpr`, `breakExpr`, `continueExpr`,
 `errorVal`, `unreachableExpr`, `comptimeExpr`, `blockExpr`, `importExpr`,
-`thisExpr`, `stmt*`, `body`, `cap`, `contAssign`, `contOpAssign`, `forExpr`,
-`forRange`, `param`, `decl`, `func`, `testDecl`, `externLib`), comptime
-`typeOf`, `reset`, and leaf helpers (`float`, `int`, `uint`, `bigUint*`,
-`string`, `char`). It escapes keywords, punctuation, and captures via
-`escape`/`escapeCapture` (note: `Builder.ident("u32")` escapes primitives to
+`thisExpr`, `stmt*` (including `stmtComment` and `BlockBuilder.comment` for
+inline `//` block comments), `body`, `cap`, `contAssign`, `contOpAssign`,
+`forExpr`, `forRange`, `param`, `decl`, `func`, `testDecl`, `externLib`),
+comptime `typeOf`, `reset`, and leaf helpers (`float`, `int`, `uint`,
+`bigUint*`, `string`, `char`). It escapes keywords, punctuation, and captures
+via `escape`/`escapeCapture` (note: `Builder.ident("u32")` escapes primitives to
 `@"u32"`; use `Expression.ident("u32")`, `Builder.identRaw("u32")`, or
 `Builder.typeOf(u32)` for primitive types) and generates deterministic
 collision-free names via `NameScope` (`reserveName`, `freshName`, `identRaw`).
@@ -368,10 +371,13 @@ Inspect shared expression DAGs, opaque `Expression.fromType` descriptors
 concrete `Validation.Target` and `Options.declaration_name` for named root
 declarations), reject cycles, malformed spellings, invalid declaration/field
 qualifiers (`InvalidDeclaration`, `InvalidFieldQualifier`), custom `max_depth` /
-`max_emitted_nodes` limits, and `.reject` opaque policies through
-`AstContext.emitRoot` with `Validation.Diagnostics.Diagnostic.formatAlloc`,
-`codeFromError`, and `errorDetail` without mutating `AstContext`, and verify
-AST buffers via `Validation.AstInvariants.validate` before `finishOwned`.
+`max_emitted_nodes` / `max_emitted_bytes` (64 MiB default, `ByteBudgetExceeded`)
+limits, optional `strict_unicode` (rejecting raw invalid UTF-8 and Trojan-Source
+Bidi controls), and `.reject` opaque policies (recommended for untrusted-input
+pipelines) through `AstContext.emitRoot` with
+`Validation.Diagnostics.Diagnostic.formatAlloc`, `codeFromError`, and
+`errorDetail` without mutating `AstContext`, and verify AST buffers via
+`Validation.AstInvariants.validate` before `finishOwned`.
 
 ## 25. Extended control flow and statements
 
@@ -430,6 +436,17 @@ layouts (global and local aligned bindings), and `FunctionDeclaration` variadic
 (`...`), `addrspace(...)`, `linksection(...)`, and `doc_comment` clauses via
 `Builder` (`containerBuilder`, `blockBuilder`, `typeOf`, `ptr`, `decl`, and `func`).
 
+## 30. FileBuilder one-stop file generation
+
+[Example guide](docs/examples.md#30-filebuilder-one-stop-file-generation) ·
+[Runnable example](examples/file_builder.zig) · [Builder tests](tests/test_builder.zig)
+
+Unify `Builder` and `AstContext` in one single-file facade (`FileBuilder`) with
+header `comment`/`doc`, deduplicated `importDecl`, documented `container`,
+`errSet`, `errUnion`, `fieldPath`, `unwrap`, anonymous-struct `structInit`,
+inline block `//` comments (`BlockBuilder.comment`), `testDecl`, and
+`finishRenderAlloc`.
+
 ## Complete runner
 
 [Runnable example](examples/declarations.zig) · [AST lifecycle tests](tests/test_ast_context.zig)
@@ -457,7 +474,7 @@ converting external names or building expressions dynamically in loops.
 ## Runnable examples and schema input
 
 Run these commands from this directory (or `zig build install-examples` to
-install all 29 binaries):
+install all 30 binaries):
 
 | Command | Example | Related tests |
 | --- | --- | --- |
@@ -481,6 +498,7 @@ install all 29 binaries):
 | `zig build run-generics` | [Generic `comptime`, `noalias`, and `anytype` function signatures](examples/generics.zig) | [Functions](tests/test_function_declaration.zig) |
 | `zig build run-identifiers-and-literals` | [Standalone `Identifier`, `Identifier.NameScope`, and `Literal` APIs without `Builder`](examples/identifiers_and_literals.zig) | [Builder and identifiers](tests/test_builder.zig) |
 | `zig build run-builder` | [Arena-backed `Builder` (combinators, scoped builders, `typeOf`, `create`/`make`/`reset`), escaping, literals, and `NameScope`](examples/builder.zig) | [Builder and identifiers](tests/test_builder.zig) |
+| `zig build run-file-builder` | [One-stop `FileBuilder` with deduplicated `importDecl`, `structInit`, `fieldPath`, `errUnion`, `unwrap`, block `//` comments, and `testDecl`](examples/file_builder.zig) | [Builder and identifiers](tests/test_builder.zig) |
 | `zig build run-validation` | [Preflight DAG validation, `Validation.Target`, formatted diagnostics, qualifier errors, and `AstInvariants`](examples/validation.zig) | [Validation and diagnostics](tests/test_validation.zig) |
 | `zig build run-extended-control-flow` | [Compound assignments, `comptime` blocks/exprs/vars, labeled blocks, `orelse`/`catch`, `defer`/`errdefer`](examples/extended_control_flow.zig) | [Control flow](tests/test_control_flow.zig) |
 | `zig build run-switch-and-labels` | [Labeled `switch`, `switch` statements with `inline`/`inline else`/captures, labeled loops, and labeled jumps](examples/switch_and_labels.zig) | [Control flow](tests/test_control_flow.zig) |
@@ -518,7 +536,7 @@ const generated_mod = b.createModule(.{
 ## Stress testing and benchmarks
 
 Run the verification suites (including compile-time rejection checks and
-extracted doc tests), install all 29 examples, or run the opt-in stress,
+extracted doc tests), install all 30 examples, or run the opt-in stress,
 determinism, seeded property, and compiled 1,000-statement qualification suite
 and local performance baselines:
 

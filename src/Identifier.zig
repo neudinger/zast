@@ -237,6 +237,72 @@ pub const NameScope = struct {
         return self.insertDecodedOwned(allocator, decoded);
     }
 
+    /// Uncommitted deterministic fresh-name candidate returned by `NameScope.peekFresh`.
+    ///
+    /// Pass to `commitFresh` to reserve the candidate and advance the prefix counter, or
+    /// release `raw` with `allocator.free(candidate.raw)` if emission is aborted.
+    pub const FreshCandidate = struct {
+        /// Unescaped raw candidate name (`"{raw_prefix}_{counter}"`), owned until commit/free.
+        raw: []u8,
+        /// Next counter value to store for `raw_prefix` when committed.
+        next_counter: usize,
+    };
+
+    /// Compute the next deterministic unused `{raw_prefix}_{counter}` candidate without
+    /// mutating this scope.
+    ///
+    /// Release `candidate.raw` with `allocator.free` if you do not pass it to `commitFresh`.
+    ///
+    /// ### Errors
+    ///
+    /// Returns `error.EmptyIdentifier`, `error.InvalidIdentifier`, `error.IndexOverflow`,
+    /// or `error.OutOfMemory`.
+    pub fn peekFresh(
+        self: *const Self,
+        allocator: Allocator,
+        raw_prefix: []const u8,
+    ) FreshError!FreshCandidate {
+        try validateRaw(raw_prefix);
+        var counter: usize = self.counters.get(raw_prefix) orelse 0;
+        while (true) {
+            const next = std.math.add(usize, counter, 1) catch return error.IndexOverflow;
+            const raw = try std.fmt.allocPrint(allocator, "{s}_{d}", .{ raw_prefix, counter });
+            if (!self.reserved.contains(raw)) return .{ .raw = raw, .next_counter = next };
+            allocator.free(raw);
+            counter = next;
+        }
+    }
+
+    /// Commit a `FreshCandidate` previously returned by `peekFresh` into this scope,
+    /// transferring ownership of `candidate.raw` and advancing `raw_prefix`'s counter.
+    ///
+    /// Frees `candidate.raw` automatically on error. Returns the stored canonical escaped slice.
+    pub fn commitFresh(
+        self: *Self,
+        allocator: Allocator,
+        raw_prefix: []const u8,
+        candidate: FreshCandidate,
+    ) IdError![]const u8 {
+        var owns_raw = true;
+        errdefer if (owns_raw) allocator.free(candidate.raw);
+        try self.reserved.ensureUnusedCapacity(allocator, 1);
+        const existing = self.counters.getPtr(raw_prefix);
+        if (existing == null) try self.counters.ensureUnusedCapacity(allocator, 1);
+        const prefix_key = if (existing == null) try allocator.dupe(u8, raw_prefix) else undefined;
+        errdefer if (existing == null) allocator.free(prefix_key);
+
+        owns_raw = false;
+        const stored = if (self.reserved.get(candidate.raw)) |prev| prev_blk: {
+            allocator.free(candidate.raw);
+            break :prev_blk prev;
+        } else try self.insertDecodedOwned(allocator, candidate.raw);
+        if (existing) |ptr|
+            ptr.* = @max(ptr.*, candidate.next_counter)
+        else
+            self.counters.putAssumeCapacityNoClobber(prefix_key, candidate.next_counter);
+        return stored;
+    }
+
     /// Generate the next deterministic unused identifier `{raw_prefix}_{counter}` (escaped).
     ///
     /// Starts at `0` for each distinct `raw_prefix`, skipping any candidate whose decoded
@@ -249,31 +315,8 @@ pub const NameScope = struct {
     /// `raw_prefix` contains a NUL byte, `error.IndexOverflow` if the prefix counter would
     /// overflow `usize`, or `error.OutOfMemory`.
     pub fn fresh(self: *Self, allocator: Allocator, raw_prefix: []const u8) FreshError![]const u8 {
-        try validateRaw(raw_prefix);
-        // Pre-reserve map capacity so counter and reserved updates commit cleanly on OOM.
-        try self.reserved.ensureUnusedCapacity(allocator, 1);
-        const existing = self.counters.getPtr(raw_prefix);
-        if (existing == null) try self.counters.ensureUnusedCapacity(allocator, 1);
-
-        const prefix_key = if (existing == null) try allocator.dupe(u8, raw_prefix) else undefined;
-        errdefer if (existing == null) allocator.free(prefix_key);
-
-        var counter: usize = if (existing) |ptr| ptr.* else 0;
-        while (true) {
-            const next = std.math.add(usize, counter, 1) catch return error.IndexOverflow;
-            const raw = try std.fmt.allocPrint(allocator, "{s}_{d}", .{ raw_prefix, counter });
-            if (self.reserved.contains(raw)) {
-                allocator.free(raw);
-                counter = next;
-                continue;
-            }
-            const stored = try self.insertDecodedOwned(allocator, raw);
-            if (existing) |ptr|
-                ptr.* = next
-            else
-                self.counters.putAssumeCapacityNoClobber(prefix_key, next);
-            return stored;
-        }
+        const cand = try self.peekFresh(allocator, raw_prefix);
+        return self.commitFresh(allocator, raw_prefix, cand);
     }
 
     fn insertDecodedOwned(self: *Self, allocator: Allocator, owned_raw: []u8) IdError![]const u8 {
