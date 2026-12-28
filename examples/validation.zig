@@ -1,12 +1,14 @@
 //! Run with `zig build run-validation`.
 //! `Validation.validate` measures shared expression DAGs, opaque custom types,
 //! and relaxed spelling checks (`validate_token_spellings = false`),
-//! `AstContext.emitRoot` rejects cycles, depth/node-budget limits, opaque
-//! descriptors under `.reject`, malformed spellings, and invalid declaration or
-//! field qualifiers (`InvalidDeclaration`, `InvalidFieldQualifier`) using
-//! `Validation.Diagnostics.Diagnostic.formatAlloc`, `codeFromError`, and
-//! `errorDetail` without mutating `AstContext`, and the untouched context then
-//! emits, runs `Validation.AstInvariants.validate`, and finalizes a valid function.
+//! `AstContext.emitRoot` rejects cycles, depth/node/byte-budget limits
+//! (`max_depth`, `max_emitted_nodes`, `max_emitted_bytes`), `strict_unicode`
+//! Trojan-Source Bidi controls, opaque descriptors under `.reject`, malformed
+//! spellings, and invalid declaration or field qualifiers (`InvalidDeclaration`,
+//! `InvalidFieldQualifier`) using `Validation.Diagnostics.Diagnostic.formatAlloc`,
+//! `codeFromError`, and `errorDetail` without mutating `AstContext`, and the
+//! untouched context then emits, runs `Validation.validateAstInvariants`, and
+//! finalizes a valid function.
 //!
 //! Expected output:
 //! ```zig
@@ -18,6 +20,8 @@
 //! // [invalid_descriptor] declaration("BadEnum") -> field("first"): invalid comptime or align field qualifier
 //! // [depth_limit_exceeded] declaration("deep") -> value -> binary.left: descriptor nesting exceeds max_depth
 //! // [node_budget_exceeded] declaration("wide") -> value -> binary.left -> binary.right: estimated emitted AST nodes exceed max_emitted_nodes
+//! // [byte_budget_exceeded] declaration("byte_cap") -> value -> binary.left -> binary.left: estimated emitted source bytes exceed max_emitted_bytes
+//! // [invalid_literal] declaration("untrusted") -> value: invalid Zig literal spelling
 //! // [opaque_descriptor_unchecked] declaration("alias") -> value: opaque Expression.fromType descriptor cannot be validated under reject policy
 //! // ast_invariants: ok
 //! pub fn evaluate(wire: u32) u32 {
@@ -146,6 +150,7 @@ pub fn main(init: std.process.Init) !void {
         .members = &.{.{ .field = .{ .is_comptime = true, .name = "first" } }},
     };
     const squared_decl: zast.Declaration = .{ .value = squared };
+    const bidi_decl: zast.Declaration = .{ .value = .{ .string_literal = "\"safe\xe2\x80\xae\"" } };
 
     try printRejected(init, &context, .{ .declaration = &cyclic_decl }, "loop", .{});
     try printRejected(init, &context, .{ .function = &invalid_fn }, "eval", .{});
@@ -154,6 +159,12 @@ pub fn main(init: std.process.Init) !void {
     try printRejected(init, null, .{ .declaration = &squared_decl }, "deep", .{ .max_depth = 1 });
     try printRejected(init, &context, .{ .declaration = &squared_decl }, "wide", .{
         .max_emitted_nodes = 4,
+    });
+    try printRejected(init, &context, .{ .declaration = &squared_decl }, "byte_cap", .{
+        .max_emitted_bytes = 12,
+    });
+    try printRejected(init, &context, .{ .declaration = &bidi_decl }, "untrusted", .{
+        .strict_unicode = true,
     });
     try printRejected(init, &context, .{ .declaration = &opaque_alias }, "alias", .{
         .opaque_policy = .reject,
@@ -166,7 +177,7 @@ pub fn main(init: std.process.Init) !void {
         .body = .{ .statements = &.{Stmt.ret(&squared)} },
     };
     try context.emitChecked(allocator, &evaluate_fn, "evaluate", .public);
-    try zast.Validation.AstInvariants.validate(&context);
+    try zast.Validation.validateAstInvariants(&context);
     try std.Io.File.stdout().writeStreamingAll(init.io, "// ast_invariants: ok\n");
 
     var owned = try context.finishOwned(allocator);

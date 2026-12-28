@@ -54,7 +54,7 @@
 //! | `Declaration` | `const`/`var` (`export`/`extern`/`threadlocal`/clauses) & `Test` |
 //! | `Container` | Structs, unions, and enums with `//!` doc comments, fields, decls, `test` |
 //! | `FunctionDeclaration` | Functions & function types (`...`, `align`/`addrspace`/`linksection`) |
-//! | `Block` | Statement blocks (9 statement forms), compound assign, `comptime`, `defer` |
+//! | `Block` | Statement blocks (10 statement forms, including inline `//` comments) |
 //! | `ControlFlow` | `if`, value `if`, `for`, `inline for`, `while`, `switch`, and labels |
 //! | `Identifier` | Safe identifier escaping, validation, and deterministic `NameScope` |
 //! | `Literal` | Wide/signed int, `float`, bigint, string, char, and primitive literal helpers |
@@ -68,9 +68,10 @@
 //! `noinline`, `export`, `extern`), `...` varargs, `noalias` parameters,
 //! `align`/`addrspace`/`linksection`/`callconv` clauses, and inferred error sets
 //! (`!T`). `Container` supports `packed struct(T)` explicit backing types,
-//! tagged/untagged unions, and enums. `Block.Statement` covers the 9 true Zig
-//! statement forms; `return`, `break`, `continue`, `block`, and `switch` live on
-//! `Expression` (and embed via `Block.Statement.expression`).
+//! tagged/untagged unions, and enums. `Block.Statement` covers the 10 Zig block
+//! statement forms (including inline `//` `.comment` lines); `return`, `break`,
+//! `continue`, `block`, and `switch` live on `Expression` (and embed via
+//! `Block.Statement.expression`).
 //!
 //! ## Ownership and scope
 //!

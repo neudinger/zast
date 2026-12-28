@@ -115,10 +115,11 @@ without a type has a `void` payload.
 [Copy code](docs/examples.md#5-a-function) ·
 [Runnable example](examples/function.zig) · [Related tests](tests/test_function_declaration.zig)
 
-Parameters describe the signature. `Block.Statement` models the 9 true Zig
-statement forms (expressions, declarations, assignments, `if`, `for`, `while`,
-`comptime`, `defer`, `errdefer`); `return`, `break`, `continue`, nested blocks,
-and `switch` are `Expression` variants embedded via `Block.Statement.expression`.
+Parameters describe the signature. `Block.Statement` models 10 block statement
+forms (expressions, declarations, assignments, `if`, `for`, `while`, `comptime`,
+`defer`, `errdefer`, and inline `//` `.comment` lines); `return`, `break`,
+`continue`, nested blocks, and `switch` are `Expression` variants embedded via
+`Block.Statement.expression`.
 
 ## 6. Reuse a function inside a struct
 
@@ -377,7 +378,7 @@ Bidi controls), and `.reject` opaque policies (recommended for untrusted-input
 pipelines) through `AstContext.emitRoot` with
 `Validation.Diagnostics.Diagnostic.formatAlloc`, `codeFromError`, and
 `errorDetail` without mutating `AstContext`, and verify AST buffers via
-`Validation.AstInvariants.validate` before `finishOwned`.
+`Validation.validateAstInvariants` before `finishOwned`.
 
 ## 25. Extended control flow and statements
 
@@ -444,8 +445,8 @@ layouts (global and local aligned bindings), and `FunctionDeclaration` variadic
 Unify `Builder` and `AstContext` in one single-file facade (`FileBuilder`) with
 header `comment`/`doc`, deduplicated `importDecl`, documented `container`,
 `errSet`, `errUnion`, `fieldPath`, `unwrap`, anonymous-struct `structInit`,
-inline block `//` comments (`BlockBuilder.comment`), `testDecl`, and
-`finishRenderAlloc`.
+inline block `//` comments (`BlockBuilder.comment`), `testDecl`,
+`testDeclIdent`, and `finishRenderAlloc`.
 
 ## Complete runner
 
@@ -482,7 +483,7 @@ install all 30 binaries):
 | `zig build run-comments` | [Generated headers, file documentation, and declaration documentation](examples/comments.zig) | [AST lifecycle](tests/test_ast_context.zig) |
 | `zig build run-struct` | [Fields, defaults, a receiver method, and struct layouts](examples/struct.zig) | [Containers](tests/test_container.zig) |
 | `zig build run-enum` | [Non-exhaustive enum with explicit backing type and values](examples/enum.zig) | [Containers](tests/test_container.zig) |
-| `zig build run-union` | [Union tag variants](examples/union.zig) | [Containers](tests/test_container.zig) |
+| `zig build run-union` | [Union tag variants and explicit `union(enum(u8))` tag values](examples/union.zig) | [Containers](tests/test_container.zig) |
 | `zig build run-function` | [Function](examples/function.zig) | [Functions](tests/test_function_declaration.zig) |
 | `zig build run-function-types` | [Anonymous function signatures and callback pointers](examples/function_types.zig) | [Prototypes](tests/test_function_declaration.zig), [type composition](tests/test_type_composition.zig) |
 | `zig build run-blocks` | [Nested blocks, expression statements, and bare returns](examples/blocks.zig) | [Functions and blocks](tests/test_function_declaration.zig) |
@@ -498,8 +499,8 @@ install all 30 binaries):
 | `zig build run-generics` | [Generic `comptime`, `noalias`, and `anytype` function signatures](examples/generics.zig) | [Functions](tests/test_function_declaration.zig) |
 | `zig build run-identifiers-and-literals` | [Standalone `Identifier`, `Identifier.NameScope`, and `Literal` APIs without `Builder`](examples/identifiers_and_literals.zig) | [Builder and identifiers](tests/test_builder.zig) |
 | `zig build run-builder` | [Arena-backed `Builder` (combinators, scoped builders, `typeOf`, `create`/`make`/`reset`), escaping, literals, and `NameScope`](examples/builder.zig) | [Builder and identifiers](tests/test_builder.zig) |
-| `zig build run-file-builder` | [One-stop `FileBuilder` with deduplicated `importDecl`, `structInit`, `fieldPath`, `errUnion`, `unwrap`, block `//` comments, and `testDecl`](examples/file_builder.zig) | [Builder and identifiers](tests/test_builder.zig) |
-| `zig build run-validation` | [Preflight DAG validation, `Validation.Target`, formatted diagnostics, qualifier errors, and `AstInvariants`](examples/validation.zig) | [Validation and diagnostics](tests/test_validation.zig) |
+| `zig build run-file-builder` | [One-stop `FileBuilder` with deduplicated `importDecl`, `structInit`, `fieldPath`, `errUnion`, `unwrap`, block `//` comments, `testDecl`, and `testDeclIdent`](examples/file_builder.zig) | [Builder and identifiers](tests/test_builder.zig) |
+| `zig build run-validation` | [Preflight DAG validation, `Validation.Target`, `max_emitted_bytes`, `strict_unicode`, formatted diagnostics, qualifier errors, and `validateAstInvariants`](examples/validation.zig) | [Validation and diagnostics](tests/test_validation.zig) |
 | `zig build run-extended-control-flow` | [Compound assignments, `comptime` blocks/exprs/vars, labeled blocks, `orelse`/`catch`, `defer`/`errdefer`](examples/extended_control_flow.zig) | [Control flow](tests/test_control_flow.zig) |
 | `zig build run-switch-and-labels` | [Labeled `switch`, `switch` statements with `inline`/`inline else`/captures, labeled loops, and labeled jumps](examples/switch_and_labels.zig) | [Control flow](tests/test_control_flow.zig) |
 | `zig build run-function-modifiers` | [`inline`/`noinline`/`export`/`extern`, `noalias`, `!T`, `align`, `callconv`, and `packed struct(T)`](examples/function_modifiers.zig) | [Functions](tests/test_function_declaration.zig), [containers](tests/test_container.zig) |

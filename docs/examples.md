@@ -3,7 +3,7 @@
 Examples accompanying the [README overview](../README.md#reading-the-examples).
 Sections 1–13 provide copyable **zast** snippets for the [complete runner](#complete-runner),
 sections 14–15 show JSON excerpts using their linked generators, and sections
-16–29 document standalone runnable examples (`examples/*.zig`) with their
+16–30 document standalone runnable examples (`examples/*.zig`) with their
 complete expected output. See [ownership and formatting](../README.md#ownership-and-formatting)
 for allocation, borrowing, and rendering rules.
 
@@ -252,9 +252,10 @@ pub fn identity(value: u32) u32 {
 }
 ```
 
-Parameters describe the signature. `Block.Statement` models the 9 true Zig
-statement forms; `return`, `break`, `continue`, nested blocks, and `switch`
-are `Expression` variants embedded via `Block.Statement.expression`.
+Parameters describe the signature. `Block.Statement` models 10 block statement
+forms (including inline `//` `.comment` lines); `return`, `break`, `continue`,
+nested blocks, and `switch` are `Expression` variants embedded via
+`Block.Statement.expression`.
 
 ## 6. Reuse a function inside a struct
 
@@ -901,6 +902,7 @@ pub const TokenDemo = struct {
     pub const hex_tag: u64 = 0xfeed_face_cafe_beef;
     pub const small_hex: u16 = 0x2a;
     pub const count: u8 = 4;
+    pub const ratio: f64 = 1.5;
     pub const message: []const u8 = "tab\tline";
     pub const newline_byte: u8 = '\n';
 };
@@ -916,8 +918,8 @@ Run with `zig build run-identifiers-and-literals`. Calls `Identifier`
 (`escape`, `validateRaw`, `decode`, `validate`),
 `Identifier.NameScope` (`reserve`, `reserveRaw`, `contains`, `fresh`), and
 `Literal` (`boolean`, `null_value`, `undefined_value`, `uint`, `int`,
-`bigUint`, `string`, `char`, and `validate`) directly with a caller-managed
-arena and borrowed descriptors, without `Builder`.
+`float`, `bigUint`, `string`, `char`, and `validate`) directly with a
+caller-managed arena and borrowed descriptors, without `Builder`.
 
 ## 23. Owning builder
 
@@ -934,6 +936,7 @@ pub const Literals = struct {
     pub const decimal_wide: u256 = 123456789012345678901234567890;
     pub const wide: u256 = 0x100000000000000000000000000000001;
     pub const min_signed: i64 = -9223372036854775808;
+    pub const scale: f64 = 1.5;
     pub const label: []const u8 = "line1\nline2";
     pub const separator: u8 = '\n';
 };
@@ -957,7 +960,7 @@ together with `AstContext` via `FileBuilder`). This example combines
 `containerBuilder`, `blockBuilder` (with SSA-returning `varDecl`, `letFresh`,
 and `ifStmt`), `typeOf`, combinators (`index`, `binary`, `unary`, `stmtAssign`,
 `param`, `func`), `reset`, keyword/punctuation/capture escaping (`escape`,
-`escapeCapture`), wide decimal/hex, signed `minInt`, string, char, and
+`escapeCapture`), wide decimal/hex, signed `minInt`, float, string, char, and
 `undefined` literals (`Literal`), deterministic collision-free temporary names
 (`NameScope` via `reserveName`/`freshName`), and shared DAG expression reuse
 (`values[0]`) inside a dynamic loop.
@@ -978,6 +981,8 @@ and `ifStmt`), `typeOf`, combinators (`index`, `binary`, `unary`, `stmtAssign`,
 // [invalid_descriptor] declaration("BadEnum") -> field("first"): invalid comptime or align field qualifier
 // [depth_limit_exceeded] declaration("deep") -> value -> binary.left: descriptor nesting exceeds max_depth
 // [node_budget_exceeded] declaration("wide") -> value -> binary.left -> binary.right: estimated emitted AST nodes exceed max_emitted_nodes
+// [byte_budget_exceeded] declaration("byte_cap") -> value -> binary.left -> binary.left: estimated emitted source bytes exceed max_emitted_bytes
+// [invalid_literal] declaration("untrusted") -> value: invalid Zig literal spelling
 // [opaque_descriptor_unchecked] declaration("alias") -> value: opaque Expression.fromType descriptor cannot be validated under reject policy
 // ast_invariants: ok
 pub fn evaluate(wire: u32) u32 {
@@ -993,12 +998,12 @@ metrics (`OpaqueMarker` also demonstrates `AstContext.emitChild(.type_expr, ...)
 `AstContext.emitRoot` rejects cyclic, malformed, invalid declaration/field
 qualifier (`InvalidDeclaration`, `InvalidFieldQualifier`), depth-limited,
 node-budget-limited, byte-budget-limited (`max_emitted_bytes`, 64 MiB default,
-`ByteBudgetExceeded`), optional `strict_unicode` (invalid UTF-8 and Trojan-Source
-Bidi controls), and `.reject`-policy opaque descriptors (recommended for
+`ByteBudgetExceeded`), `strict_unicode` (invalid UTF-8 and Trojan-Source Bidi
+controls), and `.reject`-policy opaque descriptors (recommended for
 untrusted-input pipelines) with owned `Validation.Diagnostics.Diagnostic`
 (`formatAlloc`, `codeFromError`, `errorDetail`) while leaving `AstContext` in
 `.building` state with zero bytes written, so the same context can emit a valid
-function, check `Validation.AstInvariants.validate`, and finalize through
+function, check `Validation.validateAstInvariants`, and finalize through
 `finishOwned`.
 
 ## 25. Extended control flow and statements
@@ -1269,10 +1274,14 @@ test "packet defaults" {
     const pkt = try makePacket(1, 4);
     try std.testing.expectEqual(@as(u32, 4), pkt.len);
 }
+test Packet {
+    const empty: Packet = .{ .tag = 0 };
+    try std.testing.expectEqual(@as(u32, 0), empty.len);
+}
 ```
 
 Run with `zig build run-file-builder`. Demonstrates the single-file `FileBuilder`
 facade unifying `Builder` and `AstContext` with file-level `comment`/`doc`,
 deduplicated `importDecl`, documented `container`, `errSet`, `errUnion`,
 `fieldPath`, `unwrap`, anonymous-struct `structInit`, inline `//` block comments
-(`BlockBuilder.comment`), `testDecl`, and `finishRenderAlloc`.
+(`BlockBuilder.comment`), `testDecl`, `testDeclIdent`, and `finishRenderAlloc`.

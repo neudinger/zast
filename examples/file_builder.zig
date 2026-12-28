@@ -29,6 +29,10 @@
 //!     const pkt = try makePacket(1, 4);
 //!     try std.testing.expectEqual(@as(u32, 4), pkt.len);
 //! }
+//! test Packet {
+//!     const empty: Packet = .{ .tag = 0 };
+//!     try std.testing.expectEqual(@as(u32, 0), empty.len);
+//! }
 //! ```
 
 const std = @import("std");
@@ -94,6 +98,21 @@ pub fn main(init: std.process.Init) !void {
         },
     )));
     try file.testDecl("packet defaults", &test_body);
+
+    var ident_test = bld.blockBuilder(null);
+    const empty_pkt = try ident_test.letTyped(
+        "empty",
+        Expr.ident("Packet"),
+        try bld.structInit(null, .{ .tag = 0 }, .{}),
+    );
+    try ident_test.expr(try bld.tryExpr(try bld.call(
+        try bld.fieldPath(std_mod, &.{ "testing", "expectEqual" }),
+        .{
+            try bld.builtinCall("@as", .{ Expr.typeOf(u32), 0 }),
+            try bld.field(empty_pkt, "len"),
+        },
+    )));
+    try file.testDeclIdent("Packet", &ident_test);
 
     const rendered = try file.finishRenderAlloc();
     defer alloc.free(rendered);

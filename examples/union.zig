@@ -22,9 +22,9 @@
 //!     boolean: bool,
 //! };
 //! pub const SizedPayload = union(enum(u8)) {
-//!     none,
-//!     number: u32,
-//!     boolean: bool,
+//!     none = 0,
+//!     number: u32 = 1,
+//!     boolean: bool = 2,
 //! };
 //! ```
 
@@ -37,6 +37,19 @@ pub fn main(init: std.process.Init) !void {
         .{ .field = .{ .name = "none" } },
         .{ .field = .{ .name = "number", .type_expression = .{ .identifier = "u32" } } },
         .{ .field = .{ .name = "boolean", .type_expression = .{ .identifier = "bool" } } },
+    };
+    const sized_members = [_]zast.Container.Member{
+        .{ .field = .{ .name = "none", .value = .{ .integer_literal = "0" } } },
+        .{ .field = .{
+            .name = "number",
+            .type_expression = .{ .identifier = "u32" },
+            .value = .{ .integer_literal = "1" },
+        } },
+        .{ .field = .{
+            .name = "boolean",
+            .type_expression = .{ .identifier = "bool" },
+            .value = .{ .integer_literal = "2" },
+        } },
     };
     const tags = [_]zast.Container.Member{
         .{ .field = .{ .name = "none" } },
@@ -60,7 +73,7 @@ pub fn main(init: std.process.Init) !void {
         }, "NamedPayload", .public },
         .{ zast.Container{
             .kind = .{ .@"union" = .{ .backing_type = .{ .identifier = "u8" } } },
-            .members = &members,
+            .members = &sized_members,
         }, "SizedPayload", .public },
     });
 }

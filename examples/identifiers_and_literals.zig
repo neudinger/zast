@@ -14,6 +14,7 @@
 //!     pub const hex_tag: u64 = 0xfeed_face_cafe_beef;
 //!     pub const small_hex: u16 = 0x2a;
 //!     pub const count: u8 = 4;
+//!     pub const ratio: f64 = 1.5;
 //!     pub const message: []const u8 = "tab\tline";
 //!     pub const newline_byte: u8 = '\n';
 //! };
@@ -50,6 +51,7 @@ pub fn main(init: std.process.Init) !void {
     const escaped_error = try Ident.escape(desc, "error", cap_flags);
     const decoded_lane = try Ident.decode(desc, escaped_lane);
 
+    try Ident.validateRaw("slot_0");
     try Ident.validate(.identifier, escaped_const);
     const kw_rejected = Ident.validate(.identifier, "const") == error.InvalidIdentifier;
     const builtin_ok = !std.meta.isError(Ident.validate(.builtin, "@sizeOf"));
@@ -87,6 +89,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .type_expression = Expr.ident("u64"), .value = hex_tag },
         .{ .type_expression = Expr.ident("u16"), .value = try Lit.uint(desc, .hex, @as(u16, 42)) },
         .{ .type_expression = u8_ty, .value = try Lit.uint(desc, .decimal, @as(u8, 4)) },
+        .{ .type_expression = Expr.ident("f64"), .value = try Lit.float(desc, @as(f64, 1.5)) },
         .{ .type_expression = Expr.typeOf([]const u8), .value = try Lit.string(desc, "tab\tline") },
         .{ .type_expression = u8_ty, .value = try Lit.char(desc, '\n') },
     };
@@ -98,8 +101,9 @@ pub fn main(init: std.process.Init) !void {
         Member.pubConst("hex_tag", &decls[2]),
         Member.pubConst("small_hex", &decls[3]),
         Member.pubConst("count", &decls[4]),
-        Member.pubConst("message", &decls[5]),
-        Member.pubConst("newline_byte", &decls[6]),
+        Member.pubConst("ratio", &decls[5]),
+        Member.pubConst("message", &decls[6]),
+        Member.pubConst("newline_byte", &decls[7]),
     } };
 
     const return_slot: Expr = .{ .identifier = fresh_slot };

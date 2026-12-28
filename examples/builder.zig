@@ -2,7 +2,7 @@
 //! `Builder` owns generated descriptors in an arena (`containerBuilder`,
 //! `blockBuilder`, `typeOf`, `reset`), escapes keywords, punctuation, and
 //! captures (`escape`, `escapeCapture`), formats wide typed literals
-//! (`bigUintDecimal`, `bigUintHex`, `int`, `string`, `char`, `boolean`,
+//! (`bigUintDecimal`, `bigUintHex`, `int`, `float`, `string`, `char`, `boolean`,
 //! `undefExpr`), and produces deterministic fresh names via `NameScope`.
 //!
 //! Expected output:
@@ -14,6 +14,7 @@
 //!     pub const decimal_wide: u256 = 123456789012345678901234567890;
 //!     pub const wide: u256 = 0x100000000000000000000000000000001;
 //!     pub const min_signed: i64 = -9223372036854775808;
+//!     pub const scale: f64 = 1.5;
 //!     pub const label: []const u8 = "line1\nline2";
 //!     pub const separator: u8 = '\n';
 //! };
@@ -59,6 +60,7 @@ pub fn main(init: std.process.Init) !void {
         try bld.bigUintHex("100000000000000000000000000000001"),
     );
     try literals.constDecl(.public, "min_signed", Expr.ident("i64"), std.math.minInt(i64));
+    try literals.constDecl(.public, "scale", Expr.ident("f64"), try bld.float(@as(f64, 1.5)));
     const label_val = try bld.string("line1\nline2");
     try literals.constDecl(.public, "label", try bld.typeOf([]const u8), label_val);
     try literals.constDecl(.public, "separator", Expr.ident("u8"), try bld.char('\n'));
